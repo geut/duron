@@ -104,11 +104,15 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
   protected override async _notify(event: string, data: any): Promise<void> {
     if (!this._allowNotification(event, data)) return
     this.logger?.debug({ event, data }, `[PostgresAdapter] Notify ${event}`)
-    await this.db.$client
-      .notify(`${this.schema}.${event}`, JSON.stringify(data))
-      .catch((err: Error) => {
-        this.logger?.error({ err, data }, `[PostgresAdapter] Failed to notify ${event}`)
-      })
+    let stage: 'preparation' | 'submission' = 'preparation'
+    try {
+      const channel = `${this.schema}.${event}`
+      const payload = JSON.stringify(data)
+      stage = 'submission'
+      await this.db.$client.notify(channel, payload)
+    } catch (err) {
+      this._reportNotificationFailure(event, data, stage, err)
+    }
   }
 
   /**

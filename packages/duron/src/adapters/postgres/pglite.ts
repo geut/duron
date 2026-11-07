@@ -98,7 +98,15 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
    */
   protected override async _notify(event: string, data: any): Promise<void> {
     if (!this._allowNotification(event, data)) return
-    await this.db?.$client.query(`NOTIFY "${this.schema}.${event}", '${JSON.stringify(data)}'`)
+    let stage: 'preparation' | 'submission' = 'preparation'
+    try {
+      const channel = `${this.schema}.${event}`
+      const payload = JSON.stringify(data)
+      stage = 'submission'
+      await this.db.$client.query('SELECT pg_notify($1, $2)', [channel, payload])
+    } catch (err) {
+      this._reportNotificationFailure(event, data, stage, err)
+    }
   }
 
   /**

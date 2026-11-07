@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
 import { type SQL, sql } from 'drizzle-orm'
 
+import type { GetJobsOptions } from '../src/adapters/schemas.js'
 import {
   JOB_STATUS_ACTIVE,
   JOB_STATUS_CANCELLED,
@@ -624,6 +625,574 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         await adapter.start()
       })
 
+      // Native fixture seam for listing precision/order cases. All IDs come from public creation;
+      // archives use public cancellation. SQL seeds are labeled at each test, never public-only.
+      async function createListingJobs(count: number) {
+        const ids: string[] = []
+        for (let index = 0; index < count; index++) {
+          const id = await adapter.createJob({
+            queue: 'listing-order',
+            groupKey: 'test-group',
+            input: { marker: 'input', payload: 'i'.repeat(16_384) },
+            timeoutMs: 60_000,
+            checksum: 'abc123',
+            concurrencyLimit: 10,
+            concurrencyStepLimit: 1,
+          })
+          expectToBeDefined(id)
+          ids.push(id)
+        }
+        // Rank fixture IDs, never sort the returned listing before asserting it.
+        return ids.toSorted()
+      }
+
+      async function seedListingJob(id: string, storage: 'active' | 'archive', fields: SQL) {
+        const { db } = adapter as unknown as {
+          db: { execute: (query: SQL) => Promise<unknown> }
+        }
+        await db.execute(sql`UPDATE duron.${sql.identifier(`jobs_${storage}`)}
+          SET ${fields} WHERE id = ${id}`)
+      }
+
+      it('should paginate the globally interleaved population (seeded creation times)', async () => {
+        const ids = await createListingJobs(6)
+        for (const [rank, id] of ids.entries()) {
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          await seedListingJob(
+            id,
+            storage,
+            sql`created_at = ${`2026-01-0${6 - rank}T00:00:00Z`}::timestamptz`,
+          )
+        }
+        for (const [page, ranks] of [[0, 1], [2, 3], [4, 5], [], []].entries()) {
+          const result = await adapter.getJobs({
+            page: page + 1,
+            pageSize: 2,
+            sort: { field: 'createdAt', order: 'desc' },
+          })
+          expect(result.jobs.map((job) => job.id)).toEqual(ranks.map((rank) => ids[rank]!))
+          expect(result.total).toBe(6)
+          expect(result.page).toBe(page + 1)
+          expect(result.pageSize).toBe(2)
+          for (const job of result.jobs) {
+            expect(job.input).toEqual({ marker: 'input', payload: 'i'.repeat(16_384) })
+            expect(job.createdAt).toBeInstanceOf(Date)
+          }
+        }
+      })
+
+      it('should preserve secondary keys and final ID ties, including empty sorts (seeded keys)', async () => {
+        const ids = await createListingJobs(4)
+        for (const [rank, id] of ids.entries()) {
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          await seedListingJob(
+            id,
+            storage,
+            sql`
+            description = 'equal',
+            created_at = ${`2026-01-0${[1, 3, 2, 2][rank]}T00:00:00Z`}::timestamptz`,
+          )
+        }
+        const secondary = await adapter.getJobs({
+          sort: [
+            { field: 'description', order: 'asc' },
+            { field: 'createdAt', order: 'desc' },
+          ],
+        })
+        expect(secondary.jobs.map((job) => job.id)).toEqual([ids[1]!, ids[2]!, ids[3]!, ids[0]!])
+        expect(secondary.total).toBe(4)
+        for (const sort of [
+          [],
+          [{ field: 'description', order: 'desc' }],
+          [
+            { field: 'description', order: 'asc' },
+            { field: 'description', order: 'desc' },
+          ],
+        ] as const) {
+          for (const page of [1, 2, 2, 3]) {
+            const result = await adapter.getJobs({ page, pageSize: 2, sort: [...sort] })
+            expect(result.jobs.map((job) => job.id)).toEqual(ids.slice((page - 1) * 2, page * 2))
+            expect(result.total).toBe(4)
+          }
+        }
+      })
+
+      for (const field of ['description', 'actionName'] as const) {
+        it(`should order ${field} by UTF-16 units with prefixes and nulls (seeded text)`, async () => {
+          const values = [
+            '\uE000',
+            '\u{10000}',
+            'a\uE000',
+            'a\u{10000}',
+            '',
+            'a',
+            null,
+            '\uFFFF',
+            '\uD7FF',
+            '\u{10FFFF}',
+            'é',
+            'e\u0301',
+            'A',
+          ]
+          const ids = await createListingJobs(values.length)
+          for (const [rank, id] of ids.entries()) {
+            const storage = rank % 2 === 0 ? 'active' : 'archive'
+            if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+            const value = field === 'actionName' && values[rank] === null ? 'z' : values[rank]
+            await seedListingJob(
+              id,
+              storage,
+              sql`${sql.identifier(field === 'actionName' ? 'action_name' : field)} = ${value}`,
+            )
+          }
+          const ascending =
+            field === 'description'
+              ? [4, 12, 5, 3, 2, 11, 10, 8, 1, 9, 0, 7, 6]
+              : [4, 12, 5, 3, 2, 11, 6, 10, 8, 1, 9, 0, 7]
+          for (const order of ['asc', 'desc'] as const) {
+            const expected = order === 'asc' ? ascending : ascending.toReversed()
+            for (let page = 1; page <= 6; page++) {
+              const result = await adapter.getJobs({ page, pageSize: 3, sort: { field, order } })
+              expect(result.jobs.map((job) => job.id)).toEqual(
+                expected.slice((page - 1) * 3, page * 3).map((rank) => ids[rank]!),
+              )
+              expect(result.total).toBe(values.length)
+              for (const job of result.jobs) {
+                const value = values[ids.indexOf(job.id)] ?? null
+                expect(job[field]).toBe(field === 'actionName' && value === null ? 'z' : value)
+              }
+            }
+          }
+        })
+      }
+
+      for (const [field, column] of [
+        ['createdAt', 'created_at'],
+        ['startedAt', 'started_at'],
+        ['finishedAt', 'finished_at'],
+        ['expiresAt', 'expires_at'],
+      ] as const) {
+        it(`should order ${field} by public Date milliseconds (seeded native precision)`, async () => {
+          const timestamps = [
+            '1970-01-01T00:00:00.000900Z',
+            '1970-01-01T00:00:00.000100Z',
+            '1970-01-01T00:00:00.001000Z',
+            '1969-12-31T23:59:59.999900Z',
+            '1969-12-31T23:59:59.999100Z',
+            '1970-01-01T00:00:00.000000Z',
+            '1969-12-31T23:59:59.998900Z',
+            ...(field === 'createdAt' ? [] : [null, null]),
+          ]
+          const milliseconds = [0, 0, 1, -1, -1, 0, -2, null, null]
+          const ids = await createListingJobs(timestamps.length)
+          for (const [rank, id] of ids.entries()) {
+            const storage = rank % 2 === 0 ? 'active' : 'archive'
+            if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+            await seedListingJob(
+              id,
+              storage,
+              sql`${sql.identifier(column)} = ${timestamps[rank]}::timestamptz`,
+            )
+          }
+          for (const order of ['asc', 'desc'] as const) {
+            const nulls = field === 'createdAt' ? [] : [7, 8]
+            const expected =
+              order === 'asc' ? [6, 3, 4, 0, 1, 5, 2, ...nulls] : [...nulls, 2, 0, 1, 5, 3, 4, 6]
+            for (let page = 1; page <= 4; page++) {
+              const result = await adapter.getJobs({ page, pageSize: 3, sort: { field, order } })
+              expect(result.jobs.map((job) => job.id)).toEqual(
+                expected.slice((page - 1) * 3, page * 3).map((rank) => ids[rank]!),
+              )
+              expect(result.total).toBe(timestamps.length)
+              for (const job of result.jobs) {
+                const expectedMs = milliseconds[ids.indexOf(job.id)] ?? null
+                expect(job[field]?.getTime() ?? null).toBe(expectedMs)
+              }
+            }
+          }
+        })
+      }
+
+      it('should order numeric duration and Number-rounded ties (seeded native durations)', async () => {
+        const durations = [100, 10, 2, 2.5, null, -1.25, 94670899200000, 94670899200000]
+        const ids = await createListingJobs(durations.length)
+        for (const [rank, id] of ids.entries()) {
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          const finish =
+            rank < 6
+              ? sql`'2000-01-01T00:00:00Z'::timestamptz + ${durations[rank]} * interval '1 millisecond'`
+              : sql`${rank === 6 ? '5000-01-01T00:00:00.000001Z' : '5000-01-01T00:00:00.000000Z'}::timestamptz`
+          await seedListingJob(
+            id,
+            storage,
+            sql`
+            description = 'same', started_at = '2000-01-01T00:00:00Z'::timestamptz,
+            finished_at = ${finish}`,
+          )
+        }
+        for (const order of ['asc', 'desc'] as const) {
+          const expected = order === 'asc' ? [5, 2, 3, 1, 0, 6, 7, 4] : [4, 6, 7, 0, 1, 3, 2, 5]
+          for (const sort of [
+            [{ field: 'duration', order }],
+            [
+              { field: 'description', order: 'asc' },
+              { field: 'duration', order },
+            ],
+          ] as const) {
+            const result = await adapter.getJobs({ sort: [...sort] })
+            expect(result.jobs.map((job) => job.id)).toEqual(expected.map((rank) => ids[rank]!))
+            expect(result.total).toBe(durations.length)
+            expect(result.jobs.map((job) => job.durationMs)).toEqual(
+              expected.map((rank) => durations[rank] ?? null),
+            )
+            for (const job of result.jobs) {
+              if (job.durationMs !== null) expect(typeof job.durationMs).toBe('number')
+            }
+          }
+        }
+      })
+
+      it('should sort contrary to creation order in each population (seeded keys)', async () => {
+        const ids = await createListingJobs(6)
+        for (const [rank, id] of ids.entries()) {
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          await seedListingJob(
+            id,
+            storage,
+            sql`
+            created_at = ${`2026-01-0${6 - rank}T00:00:00Z`}::timestamptz,
+            description = ${String(6 - rank)}`,
+          )
+        }
+        for (const [status, expected] of [
+          [undefined, [5, 4, 3, 2, 1, 0]],
+          [JOB_STATUS_CREATED, [4, 2, 0]],
+          [JOB_STATUS_CANCELLED, [5, 3, 1]],
+        ] as const) {
+          for (let page = 1; page <= 4; page++) {
+            const result = await adapter.getJobs({
+              filters: { status },
+              page,
+              pageSize: 2,
+              sort: { field: 'description', order: 'asc' },
+            })
+            expect(result.jobs.map((job) => job.id)).toEqual(
+              expected.slice((page - 1) * 2, page * 2).map((rank) => ids[rank]!),
+            )
+            expect(result.total).toBe(expected.length)
+          }
+        }
+        const defaults = await adapter.getJobs()
+        expect(defaults.jobs.map((job) => job.id)).toEqual(ids)
+        expect(defaults).toMatchObject({ total: 6, page: 1, pageSize: 10 })
+        const statuses = await adapter.getJobs({ sort: { field: 'status', order: 'asc' } })
+        expect(statuses.jobs.map((job) => job.id)).toEqual([
+          ids[1]!,
+          ids[3]!,
+          ids[5]!,
+          ids[0]!,
+          ids[2]!,
+          ids[4]!,
+        ])
+      })
+
+      it('should return only the global page payload from the real driver (observed driver boundary)', async () => {
+        const ids = await createListingJobs(6)
+        for (const [rank, id] of ids.entries()) {
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          await seedListingJob(
+            id,
+            storage,
+            sql`output = ${JSON.stringify({ payload: 'o'.repeat(16_384) })}::jsonb`,
+          )
+        }
+        const payloadBatches: number[] = []
+        const scalarBatches: number[] = []
+        function observe(fields: { name: string }[], rows: unknown[]) {
+          if (fields.some((field) => field.name === 'input')) {
+            expect(fields.some((field) => field.name === 'output')).toBe(true)
+            payloadBatches.push(rows.length)
+          } else {
+            scalarBatches.push(rows.length)
+          }
+        }
+        // Observe actual driver results before ORM mapping. Never fabricate, truncate or sort them.
+        const {
+          db: { $client: driver },
+        } = adapter as unknown as {
+          db: { $client: Record<string, unknown> }
+        }
+        const method = adapterFactory.name === 'postgres' ? 'unsafe' : 'query'
+        const descriptor = Object.getOwnPropertyDescriptor(driver, method)
+        if (adapterFactory.name === 'postgres') {
+          type Rows = unknown[] & { columns: { name: string }[] }
+          type Pending = Promise<Rows> & { values(): Pending }
+          const unsafe = driver[method] as (...args: unknown[]) => Pending
+          driver[method] = (...args: unknown[]) => {
+            const pending = unsafe.apply(driver, args)
+            const then = pending.then.bind(pending)
+            let observed = false
+            // Keep the actual lazy Query (including .values()); delegate to its original then.
+            // oxlint-disable-next-line unicorn/no-thenable -- Observe an existing driver Promise, not a new thenable.
+            pending.then = (fulfilled, rejected) =>
+              then((rows) => {
+                if (!observed) {
+                  observe(rows.columns, rows)
+                  observed = true
+                }
+                return rows
+              }).then(fulfilled, rejected)
+            return pending
+          }
+        } else {
+          const query = driver[method] as (...args: unknown[]) => Promise<{
+            fields: { name: string }[]
+            rows: unknown[]
+          }>
+          driver[method] = async (...args: unknown[]) => {
+            const result = await query.apply(driver, args)
+            observe(result.fields, result.rows)
+            return result
+          }
+        }
+        try {
+          for (const [page, expected] of [
+            [1, [ids[0]!, ids[1]!]],
+            [2, [ids[2]!, ids[3]!]],
+            [9, []],
+          ] as const) {
+            payloadBatches.length = 0
+            scalarBatches.length = 0
+            const result = await adapter.getJobs({ page, pageSize: 2, sort: [] })
+            expect(payloadBatches.length).toBeGreaterThan(0)
+            expect(payloadBatches.reduce((sum, rows) => sum + rows, 0)).toBe(expected.length)
+            expect(scalarBatches).toEqual([1])
+            expect(result.jobs.map((job) => job.id)).toEqual([...expected])
+            expect(result.total).toBe(6)
+            for (const job of result.jobs) {
+              expect(job.input).toEqual({ marker: 'input', payload: 'i'.repeat(16_384) })
+              expect(job.output).toEqual({ payload: 'o'.repeat(16_384) })
+              expect(job.createdAt).toBeInstanceOf(Date)
+              expect(Object.keys(job).toSorted()).toEqual(
+                [
+                  'id',
+                  'actionName',
+                  'groupKey',
+                  'description',
+                  'input',
+                  'output',
+                  'error',
+                  'status',
+                  'timeoutMs',
+                  'expiresAt',
+                  'startedAt',
+                  'finishedAt',
+                  'createdAt',
+                  'updatedAt',
+                  'concurrencyLimit',
+                  'concurrencyStepLimit',
+                  'clientId',
+                  'durationMs',
+                ].toSorted(),
+              )
+            }
+          }
+        } finally {
+          if (descriptor) Object.defineProperty(driver, method, descriptor)
+          else delete driver[method]
+        }
+      })
+
+      for (const storage of ['active', 'archive'] as const) {
+        it(`should preserve listing filters and errors in ${storage} storage (seeded payloads and dates)`, async () => {
+          const ids = await createListingJobs(3)
+          const inputs = [
+            {
+              nested: { value: 'MiXeD_needle' },
+              object: { 0: 'object-zero' },
+              array: ['array-zero'],
+              optional: null,
+              number: 2,
+              tags: ['red', 2, null, { x: 1 }],
+              undefinedText: 'undefined',
+              nanText: 'NaN',
+            },
+            {
+              nested: { value: 'haystack' },
+              object: { 0: 'alternate' },
+              array: ['array-zero'],
+              number: 10,
+              tags: ['green'],
+            },
+            {
+              nested: { value: 'MiXeDXneedle' },
+              object: { 0: 'object-zero' },
+              array: ['array-zero'],
+              optional: 'null',
+              number: '2',
+              tags: ['blue'],
+            },
+          ]
+          for (const [rank, id] of ids.entries()) {
+            if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+            await seedListingJob(
+              id,
+              storage,
+              sql`
+              input = ${JSON.stringify(inputs[rank])}::jsonb,
+              output = ${JSON.stringify({ text: rank === 1 ? 'running foxes' : 'unrelated' })}::jsonb,
+              group_key = ${rank === 1 ? 'elsewhere' : 'MiXeD-group'},
+              description = ${rank === 1 ? 'haystack' : 'MiXeD-needle'},
+              client_id = ${rank === 1 ? 'client-b' : 'client-a'},
+              created_at = ${`2026-01-01T00:00:0${rank}.999999Z`}::timestamptz,
+              started_at = ${`2026-01-01T00:00:0${rank}.999999Z`}::timestamptz,
+              finished_at = ${`2026-01-01T00:00:0${rank}.999999Z`}::timestamptz,
+              updated_at = ${`2026-01-01T00:00:00.12${rank + 3}999Z`}::timestamptz`,
+            )
+          }
+          const cases: [NonNullable<GetJobsOptions['filters']>, number[]][] = [
+            [{ groupKey: 'mixed%' }, [0, 2]],
+            [{ groupKey: ['mixed-group'] }, []],
+            [{ groupKey: ['MiXeD-group'] }, [0, 2]],
+            [{ actionName: 'listing-order' }, [0, 1, 2]],
+            [{ actionName: 'listing%' }, []],
+            [{ actionName: [] }, []],
+            [{ clientId: ['client-a'] }, [0, 2]],
+            [{ description: 'mixed_ne%' }, [0, 2]],
+            [{ search: 'run fox' }, [1]],
+            [{ search: 'needle' }, [0, 2]],
+            [{ search: '   ' }, [0, 1, 2]],
+            [{ search: "' OR true --" }, []],
+            [{ inputFilter: { 'nested.value': 'mixed_needle' } }, [0, 2]],
+            [{ inputFilter: { 'object.0': 'object-zero' } }, [0, 2]],
+            [{ inputFilter: { 'array.0': 'array-zero' } }, []],
+            [{ inputFilter: { optional: null } }, [2]],
+            [{ inputFilter: { optional: '' } }, [0, 1, 2]],
+            [{ inputFilter: { number: 2 } }, [0, 2]],
+            [{ inputFilter: { undefinedText: undefined } }, [0]],
+            [{ inputFilter: { nanText: NaN } }, [0]],
+            [{ inputFilter: { tags: ['RED', 'green'] } }, [0, 1]],
+            [{ inputFilter: { tags: [2, null, { x: 1 }] } }, [0]],
+            [{ inputFilter: { tags: [] } }, [0, 1, 2]],
+            [{ inputFilter: { 'object.0': 'object-zero', tags: ['blue'] } }, [2]],
+            [{ outputFilter: { text: 'running' } }, [1]],
+            [{ updatedAfter: new Date('2026-01-01T00:00:00.124Z') }, [2]],
+            [{ status: [] }, []],
+          ]
+          for (const field of ['createdAt', 'startedAt', 'finishedAt'] as const) {
+            cases.push([
+              { [field]: [new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:01Z')] },
+              [0, 1],
+            ])
+            cases.push([{ [field]: new Date('2026-01-01T00:00:01Z') }, [1, 2]])
+          }
+          for (const [filters, expected] of cases) {
+            const result = await adapter.getJobs({ filters, sort: [], pageSize: 2 })
+            expect(result.jobs.map((job) => job.id)).toEqual(
+              expected.slice(0, 2).map((rank) => ids[rank]!),
+            )
+            expect(result.total).toBe(expected.length)
+            const empty = await adapter.getJobs({ filters, sort: [], page: 9, pageSize: 2 })
+            expect(empty.jobs).toEqual([])
+            expect(empty.total).toBe(expected.length)
+          }
+          // Wrong-shaped JSON string-array expansion is an error, not a no-match result.
+          await expect(
+            adapter.getJobs({ filters: { inputFilter: { number: ['2'] } } }),
+          ).rejects.toThrow()
+          await expect(adapter.getJobs({ page: 0 })).rejects.toThrow()
+          await expect(
+            adapter.getJobs({ sort: { field: 'id' as 'createdAt', order: 'asc' } }),
+          ).rejects.toThrow()
+        })
+      }
+
+      it('should retain ORM Date validation before public listing validation (seeded exceptional timestamps)', async () => {
+        const [id] = await createListingJobs(1)
+        expectToBeDefined(id)
+        await seedListingJob(
+          id,
+          'active',
+          sql`created_at = '5000-01-01T00:00:00+05:45'::timestamptz`,
+        )
+        const valid = await adapter.getJobs({ sort: { field: 'createdAt', order: 'asc' } })
+        expect(valid.jobs[0]?.createdAt).toEqual(new Date('5000-01-01T00:00:00+05:45'))
+        for (const timestamp of ['infinity', '-infinity', '294000-01-01T00:00:00Z']) {
+          await seedListingJob(id, 'active', sql`created_at = ${timestamp}::timestamptz`)
+          // The existing detail path also decodes before parsing. No string transform may
+          // accidentally admit Invalid Date in the new union projection.
+          await expect(adapter.getJobById(id)).rejects.toThrow()
+          await expect(
+            adapter.getJobs({ sort: { field: 'createdAt', order: 'asc' } }),
+          ).rejects.toThrow()
+        }
+      })
+
+      for (const status of [JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED]) {
+        it(`should list ${status} jobs after false restoration (public operations)`, async () => {
+          const jobId = await adapter.createJob({
+            queue: 'listing-restoration',
+            groupKey: 'test-group',
+            input: { retained: 'input' },
+            timeoutMs: 60_000,
+            checksum: 'abc123',
+            concurrencyLimit: 1,
+            concurrencyStepLimit: 1,
+          })
+          expectToBeDefined(jobId)
+          expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
+          if (status === JOB_STATUS_COMPLETED) {
+            expect(await adapter.completeJob({ jobId, output: { retained: 'output' } })).toBe(true)
+          } else if (status === JOB_STATUS_FAILED) {
+            expect(
+              await adapter.failJob({
+                jobId,
+                error: serializeError(new Error('retained failure')),
+              }),
+            ).toBe(true)
+          } else {
+            expect(await adapter.cancelJob({ jobId })).toBe(true)
+          }
+          const before = await adapter.getJobs({ filters: { status } })
+          expect(before.total).toBe(1)
+          expect(before.jobs.map((job) => job.id)).toEqual([jobId])
+          const missingStepId = crypto.randomUUID()
+          expect(await adapter.getJobStepById(missingStepId)).toBeNull()
+          expect(await adapter.timeTravelJob({ jobId, stepId: missingStepId })).toBe(false)
+
+          const restored = await adapter.getJobs({ filters: { status } })
+          expect(restored).toEqual(before)
+          expect(restored.jobs[0]).toMatchObject({ status, input: { retained: 'input' } })
+          if (status === JOB_STATUS_COMPLETED) {
+            expect(restored.jobs[0]?.output).toEqual({ retained: 'output' })
+          } else if (status === JOB_STATUS_FAILED) {
+            expect(restored.jobs[0]?.error).toMatchObject({ message: 'retained failure' })
+          }
+          for (const filters of [{ status: [JOB_STATUS_CREATED, status] }, {}]) {
+            const result = await adapter.getJobs({ filters })
+            expect(result.jobs.map((job) => job.id)).toEqual([jobId])
+            expect(result.total).toBe(1)
+          }
+          for (const filters of [
+            { status: [JOB_STATUS_CREATED, JOB_STATUS_ACTIVE] },
+            { status: [] },
+            { status, description: 'not-present' },
+          ]) {
+            const result = await adapter.getJobs({ filters })
+            expect(result.jobs).toEqual([])
+            expect(result.total).toBe(0)
+          }
+          await expect(
+            adapter.getJobs({ filters: { status: 'unknown' as typeof status } }),
+          ).rejects.toThrow()
+        })
+      }
+
       it('should get jobs with pagination', async () => {
         // Create multiple jobs
         for (let i = 0; i < 5; i++) {
@@ -671,13 +1240,20 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         })
 
         expectToBeDefined(jobId1)
+        expectToBeDefined(jobId2)
 
-        // Fetch and complete one job
-        await adapter.fetch({ batch: 1 })
-        await adapter.completeJob({
-          jobId: jobId1,
-          output: { result: 'done' },
-        })
+        // Creation times can tie; complete the actual claimed job, not an assumed FIFO winner.
+        const fetched = await adapter.fetch({ batch: 1 })
+        expect(fetched).toHaveLength(1)
+        const completedId = fetched[0]!.id
+        expect([jobId1, jobId2]).toContain(completedId)
+        const createdId = completedId === jobId1 ? jobId2 : jobId1
+        expect(
+          await adapter.completeJob({
+            jobId: completedId,
+            output: { result: 'done' },
+          }),
+        ).toBe(true)
 
         // Filter by completed status
         const completedJobs = await adapter.getJobs({
@@ -686,8 +1262,8 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           },
         })
 
-        expect(completedJobs.jobs.length).toBe(1)
-        expect(completedJobs.jobs[0]?.id).toBe(jobId1)
+        expect(completedJobs.jobs.map((job) => job.id)).toEqual([completedId])
+        expect(completedJobs.total).toBe(1)
 
         // Filter by created status
         const createdJobs = await adapter.getJobs({
@@ -696,7 +1272,8 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           },
         })
 
-        expect(createdJobs.jobs.some((job) => job.id === jobId2)).toBe(true)
+        expect(createdJobs.jobs.map((job) => job.id)).toEqual([createdId])
+        expect(createdJobs.total).toBe(1)
       })
 
       it('should filter jobs by action name', async () => {

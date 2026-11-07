@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { defineAction } from '../src/action.js'
@@ -518,6 +519,43 @@ function runClientTests(adapterFactory: AdapterFactory) {
     describe('Query Methods', () => {
       beforeEach(async () => {
         await client.start()
+      })
+
+      it('should preserve global listing pages and complete projection (seeded creation times)', async () => {
+        const ids: string[] = []
+        for (let index = 0; index < 6; index++) {
+          ids.push(await client.runAction('testAction', { message: `Listing ${index}` }))
+        }
+        expect((await database.fetch({ batch: 6 })).length).toBe(6)
+        const { db } = database as unknown as { db: { execute: (query: SQL) => Promise<unknown> } }
+        for (const [index, id] of ids.entries()) {
+          const storage = index % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') {
+            expect(
+              await database.completeJob({ jobId: id, output: { result: `Saved ${index}` } }),
+            ).toBe(true)
+          }
+          await db.execute(sql`UPDATE duron.${sql.identifier(`jobs_${storage}`)}
+            SET created_at = ${`2026-01-0${6 - index}T00:00:00Z`}::timestamptz
+            WHERE id = ${id}`)
+        }
+        for (let page = 1; page <= 4; page++) {
+          const result = await client.getJobs({
+            page,
+            pageSize: 2,
+            sort: { field: 'createdAt', order: 'desc' },
+          })
+          expect(result.jobs.map((job) => job.id)).toEqual(ids.slice((page - 1) * 2, page * 2))
+          expect(result).toMatchObject({ total: 6, page, pageSize: 2 })
+          for (const job of result.jobs) {
+            const index = ids.indexOf(job.id)
+            expect(job.input).toEqual({ message: `Listing ${index}` })
+            expect(job.output).toEqual(index % 2 === 0 ? null : { result: `Saved ${index}` })
+            expect(job.status).toBe(index % 2 === 0 ? JOB_STATUS_ACTIVE : JOB_STATUS_COMPLETED)
+            expect(job.createdAt).toEqual(new Date(`2026-01-0${6 - index}T00:00:00Z`))
+            if (index % 2 !== 0) expect(typeof job.durationMs).toBe('number')
+          }
+        }
       })
 
       it('should get jobs with pagination', async () => {

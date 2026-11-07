@@ -415,7 +415,21 @@ const job = await client.getJobById(jobId)
 
 ### `getJobs(options?)`
 
-Get jobs with pagination, filtering, and sorting.
+Get matching jobs from active and archive storage with global sorting and pagination.
+Job records include input, output, and error, but not steps. A terminal job restored to
+active storage remains visible under its status filter.
+
+SQL adapters apply every requested sort key in order, then use job ID ascending to
+break ties. An empty sort array uses only ID ascending. The default is `startedAt`
+descending. Nulls sort last ascending and first descending; text uses JavaScript
+UTF-16 lexical order, dates use public millisecond precision, and `duration` sorts
+numeric `durationMs` (including fractional or negative values).
+
+`total` counts all matching jobs even for an empty or out-of-range page. Count and
+page queries do not share a method-wide snapshot, and separate page requests do
+not promise a stable snapshot during concurrent changes. At most `pageSize` job
+payloads return from the database; this does not bound payload size, database
+filtering/sorting work, or latency.
 
 ```ts
 const result = await client.getJobs({
@@ -445,7 +459,7 @@ const result = await client.getJobs({
 **Parameters:**
 
 - `options.page` - Page number (default: 1)
-- `options.pageSize` - Number of items per page (default: 20)
+- `options.pageSize` - Number of items per page (default: 10)
 - `options.filters` - Filter options (see below)
 - `options.sort` - Sort options (see below)
 
@@ -466,10 +480,11 @@ const result = await client.getJobs({
 
 **Sort Options:**
 
-- `field` - Field to sort by: `'createdAt'`, `'startedAt'`, `'finishedAt'`, `'updatedAt'`, `'status'`, `'actionName'`, `'description'`
+- `field` - Field to sort by: `'createdAt'`, `'startedAt'`, `'finishedAt'`, `'status'`, `'actionName'`, `'expiresAt'`, `'duration'`, `'description'`
 - `order` - Sort order: `'asc'` or `'desc'`
 
-**Returns:** Promise resolving to jobs result with pagination info
+**Returns:** Promise resolving to `{ jobs, total, page, pageSize }`. Job timestamps are
+`Date` values; `durationMs` is a number or `null`.
 
 ### `getJobSteps(options)`
 

@@ -770,8 +770,8 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   }
 
   /**
-   * Get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Get jobs with global pagination, filtering, and sorting across active and archive storage.
+   * Includes job output, but not step information.
    *
    * @param options - Query options including pagination, filters, and sort
    * @returns Promise resolving to jobs result with pagination info
@@ -885,8 +885,8 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   protected abstract _getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult>
 
   /**
-   * Internal method to get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Internal method to get jobs with global pagination, filtering, and sorting.
+   * Includes job output, but not step information.
    *
    * @param options - Validated query options including pagination, filters, and sort
    * @returns Promise resolving to jobs result with pagination info

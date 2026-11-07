@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
 import { ActionStatsSchema, JobSchema, JobStepSchema } from '../src/adapters/schemas.js'
 import { Client } from '../src/client.js'
 import {
+  JOB_STATUS_ACTIVE,
   JOB_STATUS_CANCELLED,
   JOB_STATUS_COMPLETED,
   JOB_STATUS_CREATED,
@@ -21,7 +23,7 @@ import {
   RetryJobResponseSchema,
 } from '../src/server.js'
 
-import { type AdapterFactory, pgliteFactory, postgresFactory } from './adapters.js'
+import { type Adapter, type AdapterFactory, pgliteFactory, postgresFactory } from './adapters.js'
 import { expectToBeDefined } from './asserts.js'
 
 // Helper schemas for JSON responses (dates come as strings in JSON)
@@ -78,6 +80,7 @@ function runServerTests(adapterFactory: AdapterFactory) {
   describe(`Server Tests with ${adapterFactory.name}`, () => {
     let client: Client<any, any>
     let server: ReturnType<typeof createServer>
+    let database: Adapter
     let deleteDb: () => Promise<void>
 
     const testAction = defineAction()({
@@ -121,6 +124,7 @@ function runServerTests(adapterFactory: AdapterFactory) {
       async () => {
         const adapterInstance = await adapterFactory.create({})
         deleteDb = adapterInstance.deleteDb
+        database = adapterInstance.adapter
 
         client = new Client({
           database: adapterInstance.adapter,
@@ -269,6 +273,44 @@ function runServerTests(adapterFactory: AdapterFactory) {
     })
 
     describe('GET /api/jobs', () => {
+      it('should serve global listing pages with output and serialized dates (seeded creation times)', async () => {
+        const ids: string[] = []
+        for (let index = 0; index < 6; index++) {
+          ids.push(await client.runAction('testAction', { message: `Listing ${index}` }))
+        }
+        expect((await database.fetch({ batch: 6 })).length).toBe(6)
+        const { db } = database as unknown as { db: { execute: (query: SQL) => Promise<unknown> } }
+        for (const [index, id] of ids.entries()) {
+          const storage = index % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') {
+            expect(
+              await database.completeJob({ jobId: id, output: { result: `Saved ${index}` } }),
+            ).toBe(true)
+          }
+          await db.execute(sql`UPDATE duron.${sql.identifier(`jobs_${storage}`)}
+            SET created_at = ${`2026-01-0${6 - index}T00:00:00Z`}::timestamptz
+            WHERE id = ${id}`)
+        }
+        for (let page = 1; page <= 4; page++) {
+          const response = await server.handle(
+            new Request(`http://localhost/api/jobs?page=${page}&pageSize=2&sort=createdAt:desc`),
+          )
+          expect(response.status).toBe(200)
+          const result = GetJobsResponseParsedSchema.parse(await response.json())
+          expect(result.jobs.map((job) => job.id)).toEqual(ids.slice((page - 1) * 2, page * 2))
+          expect(result).toMatchObject({ total: 6, page, pageSize: 2 })
+          for (const job of result.jobs) {
+            const index = ids.indexOf(job.id)
+            expect(job.input).toEqual({ message: `Listing ${index}` })
+            expect(job.output).toEqual(index % 2 === 0 ? null : { result: `Saved ${index}` })
+            expect(job.status).toBe(index % 2 === 0 ? JOB_STATUS_ACTIVE : JOB_STATUS_COMPLETED)
+            expect(job.createdAt).toBe(`2026-01-0${6 - index}T00:00:00.000Z`)
+            if (index % 2 !== 0) expect(typeof job.durationMs).toBe('number')
+            expect(job).not.toHaveProperty('steps')
+          }
+        }
+      })
+
       it('should get jobs with pagination', async () => {
         // Create multiple jobs
         for (let i = 0; i < 5; i++) {

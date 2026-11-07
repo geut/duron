@@ -201,25 +201,41 @@ export abstract class PostgresBaseAdapter<
 
   protected _allowNotification(event: string, data: unknown): boolean {
     if (lifecycleFor(this).ordinaryOpen) return true
+    this._reportNotificationFailure(
+      event,
+      data,
+      'lifecycle cutoff',
+      new Error('Notification omitted after lifecycle drain'),
+    )
+    return false
+  }
+
+  protected _reportNotificationFailure(
+    event: string,
+    data: unknown,
+    stage: 'preparation' | 'submission' | 'lifecycle cutoff',
+    err: unknown,
+  ): void {
     const ids =
       data !== null && typeof data === 'object'
         ? (data as { jobId?: unknown; clientId?: unknown })
         : undefined
     this.logger?.error(
       {
-        err: new Error('Notification omitted after lifecycle drain'),
+        err,
         backend: this.constructor.name,
         event,
         channel: `${this.schema}.${event}`,
-        stage: 'lifecycle cutoff',
+        stage,
         jobId: typeof ids?.jobId === 'string' ? ids.jobId : undefined,
         clientId: typeof ids?.clientId === 'string' ? ids.clientId : this.id,
         mutationResult: 'unchanged',
         delivery: 'unconfirmed',
       },
-      'Notification omitted: mutation result unchanged; delivery unconfirmed',
+      stage === 'lifecycle cutoff'
+        ? 'Notification omitted: mutation result unchanged; delivery unconfirmed'
+        : 'Notification attempt failed: mutation result unchanged; delivery unconfirmed',
     )
-    return false
   }
 
   private async _listenForEvents(

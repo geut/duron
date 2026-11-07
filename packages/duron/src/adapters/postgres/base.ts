@@ -647,16 +647,18 @@ export abstract class PostgresBaseAdapter<
             AND s.job_id = ${jobId}
             AND EXISTS (SELECT 1 FROM locked_job)
         ),
-      -- Find all ancestor steps recursively (from target up to root)
+      -- Find ancestors within this job only; stop at any foreign parent
       ancestors AS (
         SELECT s.id, s.parent_step_id, 0 AS depth
         FROM ${this.tables.jobStepsActiveTable} s
         WHERE s.id = (SELECT parent_step_id FROM target_step)
+          AND s.job_id = ${jobId}
           AND EXISTS (SELECT 1 FROM target_step)
         UNION ALL
         SELECT s.id, s.parent_step_id, a.depth + 1
         FROM ${this.tables.jobStepsActiveTable} s
         INNER JOIN ancestors a ON s.id = a.parent_step_id
+        WHERE s.job_id = ${jobId}
       ),
       -- Steps to keep: completed steps created before target + completed parallel siblings of target and ancestors + their descendants
       parallel_siblings AS (
@@ -741,7 +743,7 @@ export abstract class PostgresBaseAdapter<
           AND id != (SELECT id FROM target_step)
         RETURNING id
       ),
-      -- Reset ancestor steps to active
+      -- Reset ancestor steps to active, confined to the requested job
       reset_ancestors AS (
         UPDATE ${this.tables.jobStepsActiveTable}
         SET
@@ -756,6 +758,7 @@ export abstract class PostgresBaseAdapter<
           history_failed_attempts = '{}'::jsonb,
           updated_at = now()
         WHERE id IN (SELECT id FROM ancestors)
+          AND job_id = ${jobId}
         RETURNING id
       ),
       -- Reset target step to active

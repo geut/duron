@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
 import {
   JOB_STATUS_ACTIVE,
+  JOB_STATUS_CANCELLED,
   JOB_STATUS_COMPLETED,
   JOB_STATUS_CREATED,
   JOB_STATUS_FAILED,
@@ -14,6 +16,7 @@ import {
 } from '../src/constants.js'
 
 import {
+  type Adapter,
   type AdapterFactory,
   type AdapterInstance,
   pgliteFactory,
@@ -530,16 +533,18 @@ function runTests(name: string, factory: AdapterFactory) {
       it('should preserve sibling parallel steps AND their children when time traveling to nested step in a parallel step', async () => {
         // This tests the edge case from processOrder: time traveling to a step inside
         // a parallel step should preserve sibling parallel steps AND all their nested children
-        const jobId = await client.runAction('nestedBranchAction', { failAtStep: 'child-b-2' })
+        // Complete the graph first: an early parallel failure can fail unfinished
+        // siblings, which are not covered by the completed-sibling retention rule.
+        const jobId = await client.runAction('nestedBranchAction', {})
         await client.fetch({ batchSize: 1 })
         const job = await client.waitForJob(jobId, { timeout: 10000 })
         expectToBeDefined(job)
-        expect(job?.status).toBe(JOB_STATUS_FAILED)
+        expect(job?.status).toBe(JOB_STATUS_COMPLETED)
 
         // Get steps before time travel
         const { steps } = await client.getJobSteps({ jobId })
 
-        // Verify initial state: parallel step a and c completed with children, parallel step b failed
+        // Verify initial state: parallel siblings and their children are completed
         const branchA = steps.find((s) => s.name === 'branch-a')
         const childA1 = steps.find((s) => s.name === 'child-a-1')
         const childA2 = steps.find((s) => s.name === 'child-a-2')
@@ -555,6 +560,10 @@ function runTests(name: string, factory: AdapterFactory) {
         expectToBeDefined(childC1)
         expectToBeDefined(childB1)
         expectToBeDefined(childB2)
+        // Preservation requires completed siblings, not merely existing steps.
+        for (const step of [branchA, childA1, childA2, branchC, childC1]) {
+          expect(step.status).toBe(STEP_STATUS_COMPLETED)
+        }
 
         // Time travel to child-b-2 (nested inside parallel step b)
         const success = await client.timeTravelJob(jobId, childB2!.id)
@@ -641,12 +650,160 @@ function runTests(name: string, factory: AdapterFactory) {
   })
 }
 
+// Public Adapter fixtures: foreign parent IDs are accepted inputs, not StepManager graphs.
+async function createActiveJob(adapter: Adapter, groupKey: string) {
+  const jobId = await adapter.createJob({
+    queue: 'time-travel-isolation',
+    groupKey,
+    input: {},
+    timeoutMs: 60000,
+    checksum: 'isolation',
+    concurrencyLimit: 10,
+    concurrencyStepLimit: 10,
+  })
+  expectToBeDefined(jobId)
+  expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
+  return jobId
+}
+
+async function createCompletedStep(
+  adapter: Adapter,
+  jobId: string,
+  name: string,
+  parentStepId: string | null = null,
+  parallel = false,
+) {
+  const step = await adapter.createOrRecoverJobStep({
+    jobId,
+    name,
+    parentStepId,
+    parallel,
+    timeoutMs: 60000,
+    retriesLimit: 3,
+  })
+  expectToBeDefined(step)
+  expect(await adapter.completeJobStep({ stepId: step.id, output: { saved: name } })).toBe(true)
+  return step.id
+}
+
+// Agreed native observation seam: public detail lookup intentionally hides storage
+// membership. Read only the default test schema; all fixture mutations remain public.
+async function getJobStorage(adapter: Adapter, jobId: string) {
+  type Membership = { active: boolean; archived: boolean }
+  const { db } = adapter as unknown as {
+    db: { execute: (query: SQL) => Promise<Membership[] | { rows: Membership[] }> }
+  }
+  const result = await db.execute(sql`
+    SELECT
+      EXISTS(SELECT 1 FROM duron.jobs_active WHERE id = ${jobId}) AS active,
+      EXISTS(SELECT 1 FROM duron.jobs_archive WHERE id = ${jobId}) AS archived
+  `)
+  return ('rows' in result ? result.rows : result)[0]
+}
+
+function runIsolationTests(factory: AdapterFactory) {
+  describe(`Time Travel Job Isolation (${factory.name})`, () => {
+    it.each(['direct parent', 'ancestor after a same-job hop'])(
+      'stops at a foreign %s without changing its job or step',
+      async (relationship) => {
+        const { adapter, deleteDb } = await factory.create({ logger: 'silent' })
+        try {
+          adapter.setId(crypto.randomUUID())
+          const foreignJobId = await createActiveJob(adapter, 'foreign')
+          const foreignStepId = await createCompletedStep(adapter, foreignJobId, 'foreign-root')
+          const foreignJobBefore = await adapter.getJobById(foreignJobId)
+          const foreignStepBefore = await adapter.getJobStepById(foreignStepId)
+          expect(foreignJobBefore?.status).toBe(JOB_STATUS_ACTIVE)
+          expect(foreignStepBefore?.output).toEqual({ saved: 'foreign-root' })
+          expect(foreignStepBefore?.finishedAt).toBeInstanceOf(Date)
+
+          const jobId = await createActiveJob(adapter, 'requested')
+          const parentId =
+            relationship === 'direct parent'
+              ? foreignStepId
+              : await createCompletedStep(adapter, jobId, 'same-job-parent', foreignStepId)
+          const targetId = await createCompletedStep(adapter, jobId, 'target', parentId)
+          // This later root is NOT a sibling of target. Traversing the foreign root
+          // would incorrectly preserve it as that ancestor's parallel sibling,
+          // even if the ancestor UPDATE alone were guarded by job_id.
+          const laterRootId = await createCompletedStep(adapter, jobId, 'later-root', null, true)
+          expect(await adapter.completeJob({ jobId, output: { saved: 'requested-job' } })).toBe(
+            true,
+          )
+
+          expect(await adapter.timeTravelJob({ jobId, stepId: targetId })).toBe(true)
+          expect(await adapter.getJobById(foreignJobId)).toEqual(foreignJobBefore)
+          expect(await adapter.getJobStepById(foreignStepId)).toEqual(foreignStepBefore)
+          expect(await adapter.getJobStepById(laterRootId)).toBeNull()
+          expect(await adapter.getJobStepById(targetId)).toMatchObject({
+            status: STEP_STATUS_ACTIVE,
+            output: null,
+            finishedAt: null,
+            parentStepId: parentId,
+          })
+          if (relationship !== 'direct parent') {
+            expect(await adapter.getJobStepById(parentId)).toMatchObject({
+              status: STEP_STATUS_ACTIVE,
+              output: null,
+              finishedAt: null,
+              parentStepId: foreignStepId,
+            })
+          }
+          expect(await adapter.getJobById(jobId)).toMatchObject({
+            status: JOB_STATUS_CREATED,
+            output: null,
+            finishedAt: null,
+          })
+        } finally {
+          await adapter.stop()
+          await deleteDb()
+        }
+      },
+    )
+
+    it.each([JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED])(
+      'restores an archived %s job before returning false for a missing target',
+      async (status) => {
+        const { adapter, deleteDb } = await factory.create({ logger: 'silent' })
+        try {
+          adapter.setId(crypto.randomUUID())
+          const jobId = await createActiveJob(adapter, 'invalid-target')
+          const stepId = await createCompletedStep(adapter, jobId, 'saved-step')
+          if (status === JOB_STATUS_COMPLETED) {
+            expect(await adapter.completeJob({ jobId, output: { saved: 'job-output' } })).toBe(true)
+          } else if (status === JOB_STATUS_FAILED) {
+            expect(await adapter.failJob({ jobId, error: { message: 'saved-error' } })).toBe(true)
+          } else {
+            expect(await adapter.cancelJob({ jobId })).toBe(true)
+          }
+          const jobBefore = await adapter.getJobById(jobId)
+          const stepBefore = await adapter.getJobStepById(stepId)
+          expect(jobBefore?.status).toBe(status)
+          expect(await getJobStorage(adapter, jobId)).toEqual({ active: false, archived: true })
+          const missingStepId = crypto.randomUUID()
+          expect(await adapter.getJobStepById(missingStepId)).toBeNull()
+
+          expect(await adapter.timeTravelJob({ jobId, stepId: missingStepId })).toBe(false)
+          expect(await adapter.getJobById(jobId)).toEqual(jobBefore)
+          expect(await adapter.getJobStepById(stepId)).toEqual(stepBefore)
+          expect(await getJobStorage(adapter, jobId)).toEqual({ active: true, archived: false })
+        } finally {
+          await adapter.stop()
+          await deleteDb()
+        }
+      },
+    )
+  })
+}
+
 // =============================================================================
 // Run Tests for Each Adapter
 // =============================================================================
 
 runTests('pglite', pgliteFactory)
+runIsolationTests(pgliteFactory)
 // oxlint-disable-next-line useLiteralKeys
 if (process.env['POSTGRES_TEST'] === 'true') {
   runTests('postgres', postgresFactory)
+  runIsolationTests(postgresFactory)
 }

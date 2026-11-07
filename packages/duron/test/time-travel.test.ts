@@ -4,6 +4,7 @@ import { type SQL, sql } from 'drizzle-orm'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
+import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
 import { Client } from '../src/client.js'
 import {
   JOB_STATUS_ACTIVE,
@@ -23,6 +24,7 @@ import {
   postgresFactory,
 } from './adapters.js'
 import { expectToBeDefined } from './asserts.js'
+import { getPostgresConnection } from './docker.js'
 
 // =============================================================================
 // Test Actions for Time Travel
@@ -289,6 +291,18 @@ function runTests(name: string, factory: AdapterFactory) {
     // =========================================================================
 
     describe('Basic Time Travel', () => {
+      it.each([false, true])('preserves custom Adapter time-travel result %s', async (result) => {
+        const jobId = crypto.randomUUID()
+        const stepId = crypto.randomUUID()
+        // The Adapter is a public extension boundary. Client must not bypass a
+        // custom implementation or reinterpret its result as a built-in SQL operation.
+        adapterInstance.adapter.timeTravelJob = async (options) => {
+          expect(options).toEqual({ jobId, stepId })
+          return result
+        }
+        expect(await client.timeTravelJob(jobId, stepId)).toBe(result)
+      })
+
       it('should time travel from a root step in completed job', async () => {
         // Run a successful job
         const jobId = await client.runAction('linearAction', {})
@@ -796,14 +810,241 @@ function runIsolationTests(factory: AdapterFactory) {
   })
 }
 
+// Seeded/native precision seam: Date results cannot expose the sub-millisecond
+// differences under test. Keep PostgreSQL on one query session for SET/reset;
+// provisioning and normal database deletion use the existing factory helper.
+async function createElapsedFixture(factory: AdapterFactory): Promise<AdapterInstance> {
+  if (factory.name === 'pglite') return factory.create()
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
+    containerName: 'duron-postgres-test',
+    port: 5440,
+  })
+  const connection = new URL(CONNECTION_URL)
+  return {
+    adapter: new PostgresAdapter({
+      connection: {
+        host: connection.hostname,
+        port: Number(connection.port),
+        database: connection.pathname.slice(1),
+        username: connection.username,
+        password: connection.password,
+        max: 1,
+      },
+    }),
+    connectionUrl: CONNECTION_URL,
+    deleteDb,
+  }
+}
+
+async function elapsedSql<Row>(adapter: Adapter, query: SQL): Promise<Row[]> {
+  const { db } = adapter as unknown as {
+    db: { execute: (query: SQL) => Promise<Row[] | { rows: Row[] }> }
+  }
+  const result = await db.execute(query)
+  return 'rows' in result ? result.rows : result
+}
+
+type RetainedTimes = {
+  id: string
+  start: string
+  finish: string | null
+  created: string
+  expires: string | null
+  history: unknown
+  status: string
+  output: unknown
+  updated: string
+}
+
+function runElapsedTests(factory: AdapterFactory) {
+  describe(`Time Travel Elapsed Shift (${factory.name}; seeded/native precision)`, () => {
+    const transitions = [
+      {
+        zone: 'UTC',
+        start: '2024-03-10 06:30:00.123456+00',
+        finish: '2024-03-10 07:30:00.654321+00',
+      },
+      {
+        zone: 'UTC',
+        start: '2024-11-03 05:30:00.123456+00',
+        finish: '2024-11-03 06:30:00.654321+00',
+      },
+      {
+        zone: 'America/New_York',
+        start: '2024-03-10 06:30:00.123456+00',
+        finish: '2024-03-10 07:30:00.654321+00',
+      },
+      {
+        zone: 'America/New_York',
+        start: '2024-11-03 05:30:00.123456+00',
+        finish: '2024-11-03 06:30:00.654321+00',
+      },
+      {
+        zone: 'Australia/Lord_Howe',
+        start: '2024-10-05 15:00:00.123456+00',
+        finish: '2024-10-05 16:00:00.654321+00',
+      },
+      {
+        zone: 'Australia/Lord_Howe',
+        start: '2024-04-06 14:30:00.123456+00',
+        finish: '2024-04-06 15:30:00.654321+00',
+      },
+    ]
+    it.each(
+      transitions.flatMap((transition) => [
+        { ...transition, storage: 'active' },
+        { ...transition, storage: 'archive' },
+      ]),
+    )(
+      'preserves elapsed endpoints in $zone from $start ($storage)',
+      async ({ zone, start, finish, storage }) => {
+        const { adapter, deleteDb } = await createElapsedFixture(factory)
+        let originalZone: string | undefined
+        try {
+          adapter.setId(crypto.randomUUID())
+          const jobId = await createActiveJob(adapter, 'elapsed-shift')
+          const retainedId = await createCompletedStep(adapter, jobId, 'retained', null, true)
+          const unfinished = await adapter.createOrRecoverJobStep({
+            jobId,
+            name: 'unfinished-descendant',
+            parentStepId: retainedId,
+            timeoutMs: 60000,
+            retriesLimit: 3,
+          })
+          expectToBeDefined(unfinished)
+          const targetId = await createCompletedStep(adapter, jobId, 'target')
+          expect(await adapter.completeJob({ jobId, output: { saved: 'elapsed-job' } })).toBe(true)
+          if (storage === 'active') {
+            // Public false restoration supplies an eligible terminal graph in active storage.
+            expect(await adapter.timeTravelJob({ jobId, stepId: crypto.randomUUID() })).toBe(false)
+          }
+          expect(await getJobStorage(adapter, jobId)).toEqual({
+            active: storage === 'active',
+            archived: storage === 'archive',
+          })
+          const table = sql.identifier(`job_steps_${storage}`)
+          const [session] = await elapsedSql<{ zone: string; pid: number }>(
+            adapter,
+            sql`
+          SELECT current_setting('TimeZone') AS zone, pg_backend_pid() AS pid
+        `,
+          )
+          originalZone = session!.zone
+          await elapsedSql(adapter, sql`SELECT set_config('TimeZone', ${zone}, false)`)
+          await elapsedSql(
+            adapter,
+            sql`
+          UPDATE duron.${table} SET
+            started_at = CASE WHEN id = ${retainedId} THEN ${start}::timestamptz
+              ELSE ${finish}::timestamptz + interval '1.580246 seconds' END,
+            finished_at = CASE WHEN id = ${retainedId} THEN ${finish}::timestamptz ELSE NULL END,
+            history_failed_attempts = '{"opaque":"retained-history"}'::jsonb
+          WHERE id IN (${retainedId}, ${unfinished!.id})
+        `,
+          )
+          const readTimes = (
+            source: ReturnType<typeof sql.identifier>,
+            afterDateConversion = false,
+          ) => {
+            // Archive restoration passes through Date. Compare the shift against that
+            // millisecond-normalized input, not an unsupported lossless-restoration promise.
+            const timestamp = (column: string) =>
+              afterDateConversion
+                ? sql`date_trunc('milliseconds', ${sql.identifier(column)})`
+                : sql`${sql.identifier(column)}`
+            return elapsedSql<RetainedTimes>(
+              adapter,
+              sql`
+            SELECT id, (extract(epoch FROM ${timestamp('started_at')}) * 1000000)::bigint::text AS start,
+              (extract(epoch FROM ${timestamp('finished_at')}) * 1000000)::bigint::text AS finish,
+              ${timestamp('created_at')}::text AS created, ${timestamp('expires_at')}::text AS expires,
+              history_failed_attempts AS history, status, output,
+              (extract(epoch FROM updated_at) * 1000000)::bigint::text AS updated
+            FROM duron.${source}
+            WHERE id IN (${retainedId}, ${unfinished!.id}) ORDER BY id
+          `,
+            )
+          }
+          const before = await readTimes(table, storage === 'archive')
+          expect(before).toHaveLength(2)
+          expect(await adapter.timeTravelJob({ jobId, stepId: targetId })).toBe(true)
+          const after = await readTimes(sql.identifier('job_steps_active'))
+          expect(after).toHaveLength(2)
+          const retained = after.find((step) => step.id === retainedId)!
+          // Independent literals: one elapsed hour plus the original fractional
+          // difference (or its Date-normalized value after archive restoration).
+          expect(BigInt(retained.finish!) - BigInt(retained.start)).toBe(
+            storage === 'archive' ? 3600531000n : 3600530865n,
+          )
+          const [reference] = await elapsedSql<{ time: string; zone: string; pid: number }>(
+            adapter,
+            sql`
+          SELECT (extract(epoch FROM started_at) * 1000000)::bigint::text AS time,
+            current_setting('TimeZone') AS zone, pg_backend_pid() AS pid
+          FROM duron.job_steps_active WHERE id = ${targetId}
+        `,
+          )
+          expect(reference!.zone).toBe(zone)
+          expect(reference!.pid).toBe(session!.pid)
+          expect(retained.start).toBe(reference!.time)
+          const earliest = BigInt(before.find((step) => step.id === retainedId)!.start)
+          for (const [index, step] of after.entries()) {
+            const previous = before[index]!
+            expect(step.id).toBe(previous.id)
+            expect(BigInt(step.start) - BigInt(reference!.time)).toBe(
+              BigInt(previous.start) - earliest,
+            )
+            if (previous.finish === null) expect(step.finish).toBeNull()
+            else
+              expect(BigInt(step.finish!) - BigInt(reference!.time)).toBe(
+                BigInt(previous.finish) - earliest,
+              )
+            expect(step).toMatchObject({
+              created: previous.created,
+              expires: previous.expires,
+              history: previous.history,
+              status: previous.status,
+              output: previous.output,
+              updated: reference!.time,
+            })
+          }
+          expect(await adapter.getJobById(jobId)).toMatchObject({ status: JOB_STATUS_CREATED })
+          expect(await adapter.getJobStepById(targetId)).toMatchObject({
+            status: STEP_STATUS_ACTIVE,
+            output: null,
+            finishedAt: null,
+          })
+        } finally {
+          try {
+            if (originalZone !== undefined) {
+              const [restored] = await elapsedSql<{ zone: string }>(
+                adapter,
+                sql`
+              SELECT set_config('TimeZone', ${originalZone}, false) AS zone
+            `,
+              )
+              expect(restored!.zone).toBe(originalZone)
+            }
+          } finally {
+            await adapter.stop()
+            await deleteDb()
+          }
+        }
+      },
+    )
+  })
+}
+
 // =============================================================================
 // Run Tests for Each Adapter
 // =============================================================================
 
 runTests('pglite', pgliteFactory)
 runIsolationTests(pgliteFactory)
+runElapsedTests(pgliteFactory)
 // oxlint-disable-next-line useLiteralKeys
 if (process.env['POSTGRES_TEST'] === 'true') {
   runTests('postgres', postgresFactory)
   runIsolationTests(postgresFactory)
+  runElapsedTests(postgresFactory)
 }

@@ -725,10 +725,11 @@ export abstract class PostgresBaseAdapter<
         -- All parallel siblings and their descendants
         SELECT id FROM parallel_descendants
       ),
-      -- Calculate time offset: shift preserved steps to start from "now"
+      -- One elapsed delta from the transaction-frozen SQL time and earliest retained start.
+      -- UTC intermediates avoid calendar-day/DST shifts; prior Date restoration may lose fractions.
       time_offset AS (
         SELECT
-          now() - MIN(s.started_at) AS offset_interval
+          (now() AT TIME ZONE 'UTC') - (MIN(s.started_at) AT TIME ZONE 'UTC') AS offset_interval
         FROM ${this.tables.jobStepsActiveTable} s
         WHERE s.id IN (SELECT id FROM steps_to_keep)
       ),
@@ -736,10 +737,10 @@ export abstract class PostgresBaseAdapter<
       shift_preserved_times AS (
         UPDATE ${this.tables.jobStepsActiveTable}
         SET
-          started_at = started_at + (SELECT offset_interval FROM time_offset),
+          started_at = ((started_at AT TIME ZONE 'UTC') + (SELECT offset_interval FROM time_offset)) AT TIME ZONE 'UTC',
           finished_at = CASE
             WHEN finished_at IS NOT NULL
-            THEN finished_at + (SELECT offset_interval FROM time_offset)
+            THEN ((finished_at AT TIME ZONE 'UTC') + (SELECT offset_interval FROM time_offset)) AT TIME ZONE 'UTC'
             ELSE NULL
           END,
           updated_at = now()

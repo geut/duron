@@ -26,6 +26,7 @@ import {
   STEP_STATUS_COMPLETED,
   STEP_STATUS_FAILED,
 } from '../../constants.js'
+import { lifecycleFor } from '../../lifecycle.js'
 import {
   Adapter,
   type ArchiveStats,
@@ -98,6 +99,9 @@ export abstract class PostgresBaseAdapter<
   private pruneTimer: ReturnType<typeof setInterval> | null = null
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
+  private initialized = false
+  protected ownedClosed = false
+  private listenerObligations: Array<{ done: boolean }> = []
 
   // ============================================================================
   // Constructor
@@ -119,12 +123,34 @@ export abstract class PostgresBaseAdapter<
     this.tables = createSchema(this.schema)
 
     this._initDb()
+    this._guardTransactions()
+    lifecycleFor(this).onQuiesce(() => this._stopScheduler())
   }
 
   /**
    * Initialize the database connection and Drizzle instance.
    */
   protected abstract _initDb(): void
+
+  protected _assertSql(): void {
+    lifecycleFor(this).assertContinuation()
+    if (!this._canCleanup()) throw new Error('Lifecycle SQL resources are unavailable')
+  }
+
+  private _guardTransactions(): void {
+    const transaction = this.db.transaction.bind(this.db)
+    this.db.transaction = (work, config) => {
+      this._assertSql()
+      return transaction(async (tx) => {
+        this._assertSql()
+        const result = await work(tx)
+        // The driver owns COMMIT/ROLLBACK outside Drizzle's statement logger.
+        // Reject here so it can roll back instead of committing a late callback.
+        this._assertSql()
+        return result
+      }, config)
+    }
+  }
 
   // ============================================================================
   // Lifecycle Methods
@@ -137,6 +163,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected async _start() {
+    if (!lifecycleFor(this).accepting) return
     // Prune ancient client liveness rows (garbage collection for instances
     // that died long ago without a graceful release). The threshold is
     // deliberately generous — recovery uses its own much smaller threshold,
@@ -146,30 +173,93 @@ export abstract class PostgresBaseAdapter<
         DELETE FROM ${this.tables.clientsTable}
         WHERE last_seen_at < now() - interval '24 hours'
       `)
-    } catch {
-      // Table may not exist yet (before migration) — skip pruning
+    } catch (error) {
+      if (!this._isUninitializedLivenessAbsence(error)) throw error
     }
 
-    await this._listen(`job-status-changed`, (payload: string) => {
-      if (this.listenerCount('job-status-changed') > 0) {
+    if (!lifecycleFor(this).accepting) return
+    await this._listenForEvents(`job-status-changed`, (payload: string) => {
+      if (lifecycleFor(this).accepting && this.listenerCount('job-status-changed') > 0) {
         const { jobId, status, clientId } = JSON.parse(payload)
         this.emit('job-status-changed', { jobId, status, clientId })
       }
     })
 
-    await this._listen(`job-available`, (payload: string) => {
-      if (this.listenerCount('job-available') > 0) {
+    if (!lifecycleFor(this).accepting) return
+    await this._listenForEvents(`job-available`, (payload: string) => {
+      if (lifecycleFor(this).accepting && this.listenerCount('job-available') > 0) {
         const { jobId } = JSON.parse(payload)
         this.emit('job-available', { jobId })
       }
     })
 
     // Start archive prune scheduler if configured
+    if (!lifecycleFor(this).accepting) return
     this._startScheduler()
+    this.initialized = true
+  }
+
+  protected _allowNotification(event: string, data: unknown): boolean {
+    if (lifecycleFor(this).ordinaryOpen) return true
+    const ids =
+      data !== null && typeof data === 'object'
+        ? (data as { jobId?: unknown; clientId?: unknown })
+        : undefined
+    this.logger?.error(
+      {
+        err: new Error('Notification omitted after lifecycle drain'),
+        backend: this.constructor.name,
+        event,
+        channel: `${this.schema}.${event}`,
+        stage: 'lifecycle cutoff',
+        jobId: typeof ids?.jobId === 'string' ? ids.jobId : undefined,
+        clientId: typeof ids?.clientId === 'string' ? ids.clientId : this.id,
+        mutationResult: 'unchanged',
+        delivery: 'unconfirmed',
+      },
+      'Notification omitted: mutation result unchanged; delivery unconfirmed',
+    )
+    return false
+  }
+
+  private async _listenForEvents(
+    event: string,
+    callback: (payload: string) => void,
+  ): Promise<void> {
+    const handle = await this._listen(event, callback)
+    this._registerListenerCleanup(event, async () => {
+      await handle.unlisten()
+    })
+  }
+
+  protected _registerListenerCleanup(event: string, cleanup: () => Promise<void>): void {
+    const obligation = lifecycleFor(this).obligation(
+      `listener ${event}`,
+      'database cleanup',
+      cleanup,
+      () => this._canCleanup(),
+    )
+    // A handle returned late after confirmed owned closure has no live SQL resource.
+    obligation.done = this.ownedClosed
+    this.listenerObligations.push(obligation)
+  }
+
+  protected override _canCleanup(): boolean {
+    return !this.ownedClosed && super._canCleanup()
+  }
+
+  protected override async _close(): Promise<void> {
+    this.ownedClosed = true
+    for (const obligation of this.listenerObligations) obligation.done = true
   }
 
   protected async _stop() {
     this._stopScheduler()
+    // A constructed adapter without an identity could never register liveness.
+    if (this.id === undefined) return
+    if (!lifecycleFor(this).drained) {
+      throw new Error('Liveness release withheld because admitted work did not drain')
+    }
 
     // Release liveness record so other instances can recover this
     // instance's jobs immediately instead of waiting for staleness.
@@ -177,26 +267,40 @@ export abstract class PostgresBaseAdapter<
       await this.db
         .delete(this.tables.clientsTable)
         .where(eq(this.tables.clientsTable.client_id, this.id))
-    } catch {
-      // Table may not exist yet (before migration) — skip release
+    } catch (error) {
+      if (!this._isUninitializedLivenessAbsence(error)) throw error
     }
+  }
+
+  private _isUninitializedLivenessAbsence(error: unknown): boolean {
+    if (this.initialized) return false
+    let cause = error
+    const seen = new Set<unknown>()
+    while (cause instanceof Error && !seen.has(cause)) {
+      seen.add(cause)
+      if (
+        'code' in cause &&
+        cause.code === '42P01' &&
+        cause.message === `relation "${this.schema}.clients" does not exist`
+      ) {
+        return true
+      }
+      cause = cause.cause
+    }
+    return false
   }
 
   /**
    * Renew this instance's liveness record (upsert).
    */
   protected async _heartbeat(): Promise<void> {
-    try {
-      await this.db
-        .insert(this.tables.clientsTable)
-        .values({ client_id: this.id, last_seen_at: new Date() })
-        .onConflictDoUpdate({
-          target: this.tables.clientsTable.client_id,
-          set: { last_seen_at: new Date() },
-        })
-    } catch {
-      // Table may not exist yet (before migration) — skip heartbeat
-    }
+    await this.db
+      .insert(this.tables.clientsTable)
+      .values({ client_id: this.id, last_seen_at: sql`now()` })
+      .onConflictDoUpdate({
+        target: this.tables.clientsTable.client_id,
+        set: { last_seen_at: sql`now()` },
+      })
   }
 
   // ============================================================================
@@ -220,35 +324,39 @@ export abstract class PostgresBaseAdapter<
    */
   private _startScheduler(): void {
     const config = this.pruneConfig
-    if (!config) return
+    const lifecycle = lifecycleFor(this)
+    if (!config || !lifecycle.accepting) return
 
-    const run = async () => {
-      try {
-        // Try to acquire advisory lock
-        const lockResult = await this.db.execute<{ pg_try_advisory_lock: boolean }>(
-          sql`SELECT pg_try_advisory_lock(${this._advisoryLockKey()})`,
-        )
-
-        if (!lockResult[0]?.pg_try_advisory_lock) {
-          this.logger?.debug('Another process holds the prune lock, skipping')
-          return
-        }
-
+    const run = () => {
+      if (!lifecycle.accepting) return Promise.resolve()
+      return lifecycle.run(async () => {
         try {
-          this.logger?.info('Running scheduled archive prune')
-          const deleted = await this._pruneArchive({
-            olderThan: config.olderThan,
-            batchSize: config.batchSize,
-            maxBatches: config.maxBatches,
-          })
-          this.lastPrunedAt = new Date()
-          this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
-        } finally {
-          await this.db.execute(sql`SELECT pg_advisory_unlock(${this._advisoryLockKey()})`)
+          // Try to acquire advisory lock
+          const lockResult = await this.db.execute<{ pg_try_advisory_lock: boolean }>(
+            sql`SELECT pg_try_advisory_lock(${this._advisoryLockKey()})`,
+          )
+
+          if (!lockResult[0]?.pg_try_advisory_lock) {
+            this.logger?.debug('Another process holds the prune lock, skipping')
+            return
+          }
+
+          try {
+            this.logger?.info('Running scheduled archive prune')
+            const deleted = await this._pruneArchive({
+              olderThan: config.olderThan,
+              batchSize: config.batchSize,
+              maxBatches: config.maxBatches,
+            })
+            this.lastPrunedAt = new Date()
+            this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
+          } finally {
+            await this.db.execute(sql`SELECT pg_advisory_unlock(${this._advisoryLockKey()})`)
+          }
+        } catch (error) {
+          this.logger?.error(error, 'Error in prune scheduler')
         }
-      } catch (error) {
-        this.logger?.error(error, 'Error in prune scheduler')
-      }
+      })
     }
 
     // Run immediately on start, then on interval

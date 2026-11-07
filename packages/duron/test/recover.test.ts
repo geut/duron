@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import postgres from 'postgres'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
@@ -344,6 +345,7 @@ function runRecoverTests(adapterFactory: AdapterFactory) {
         'should recover jobs from a crashed worker process',
         async () => {
           const workerId = `worker-${Date.now()}`
+          const heartbeatTimeout = 1_000
 
           // 1. Create host client to create jobs
           const hostClient = new Client({
@@ -371,12 +373,35 @@ function runRecoverTests(adapterFactory: AdapterFactory) {
           expectToBeDefined(job)
           expect(job.status).toBe(JOB_STATUS_ACTIVE)
 
-          // 5. Kill the worker process abruptly (simulating a crash)
-          workerProcess.kill(9) // SIGKILL - immediate termination
+          // 5. Kill this owned worker and confirm actual process exit, not just signal delivery.
+          const crashedWorker = workerProcess
+          crashedWorker.kill(9)
+          await crashedWorker.exited
           workerProcess = null
 
-          // 6. Wait a moment for the worker to die
-          await new Promise((resolve) => setTimeout(resolve, 100))
+          // 6. A crash does not delete its still-fresh heartbeat. Wait for the
+          // existing SQL staleness predicate instead of assuming 100ms is enough.
+          const observer = postgres(connectionUrl, {
+            max: 1,
+            connect_timeout: 2,
+            connection: { statement_timeout: 2_000 },
+          })
+          try {
+            const deadline = performance.now() + 5_000
+            while (true) {
+              const [heartbeat] = await observer<{ stale: boolean }[]>`
+                SELECT last_seen_at <= now() - (${heartbeatTimeout} * interval '1 millisecond') AS stale
+                FROM duron.clients WHERE client_id = ${workerId}
+              `
+              expectToBeDefined(heartbeat)
+              if (heartbeat.stale) break
+              if (performance.now() >= deadline)
+                throw new Error('Worker heartbeat did not become stale within five seconds')
+              await Bun.sleep(25)
+            }
+          } finally {
+            await observer.end({ timeout: 5 })
+          }
 
           // 7. Create a recovery client that will recover jobs from dead processes
           const recoveryClient = new Client({
@@ -386,7 +411,7 @@ function runRecoverTests(adapterFactory: AdapterFactory) {
             syncPattern: false,
             recoverJobsOnStart: true,
             heartbeatInterval: 500,
-            heartbeatTimeout: 1_000,
+            heartbeatTimeout,
             logger: 'error',
           })
           clientsToStop.push(recoveryClient)

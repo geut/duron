@@ -1108,10 +1108,14 @@ function runClientTests(adapterFactory: AdapterFactory) {
         expect(job1.status).toBe(JOB_STATUS_ACTIVE)
 
         // Manually expire the job by setting expires_at to the past
-        const adapter = databaseInstance.adapter as any
-        await adapter.db.execute(
-          `UPDATE jobs_active SET expires_at = NOW() - INTERVAL '1 minute', client_id = 'concurrency-client-2' WHERE id = '${jobId1}'`,
-        )
+        const adapter = databaseInstance.adapter as Adapter & {
+          db: { execute: (query: SQL) => Promise<unknown> }
+        }
+        await adapter.db.execute(sql`
+          UPDATE duron.jobs_active
+          SET expires_at = NOW() - INTERVAL '1 minute', client_id = 'concurrency-client-2'
+          WHERE id = ${jobId1}
+        `)
 
         // Create another job for the same group
         const jobId2 = await concurrencyClient.runAction('expiredConcurrencyAction', {

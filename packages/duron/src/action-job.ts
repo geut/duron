@@ -17,6 +17,7 @@ import {
   isTimeoutError,
   serializeError,
 } from './errors.js'
+import { lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
 import { StepManager } from './step-manager.js'
 import waitForAbort from './utils/wait-for-abort.js'
@@ -127,6 +128,11 @@ export class ActionJob<TAction extends Action<any, any, any>> {
         jobLogger,
       )
 
+      if (!lifecycleFor(this.#database).accepting) {
+        throw new ActionCancelError(this.#action.name, this.#job.id)
+      }
+      this.#abortController.signal.throwIfAborted()
+
       this.#timeoutId = setTimeout(() => {
         const timeoutError = new ActionTimeoutError(
           this.#action.name,
@@ -146,8 +152,17 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       const spanContext = trace.setSpan(context.active(), this.#jobSpan)
 
       await Promise.race([
-        context
-          .with(spanContext, () => this.#action.handler(ctx))
+        lifecycleFor(this.#database)
+          .run(() =>
+            context.with(spanContext, () => {
+              // The tracked invocation is deferred. Stop can win after preparation.
+              if (!lifecycleFor(this.#database).accepting) {
+                throw new ActionCancelError(this.#action.name, this.#job.id)
+              }
+              this.#abortController.signal.throwIfAborted()
+              return this.#action.handler(ctx)
+            }),
+          )
           .then((res) => {
             if (res !== undefined) {
               result = res

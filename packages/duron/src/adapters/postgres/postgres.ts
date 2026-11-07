@@ -5,6 +5,8 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
 import type { Options as PostgresOptions } from 'postgres'
 
+import { lifecycleFor } from '../../lifecycle.js'
+
 import { type AdapterOptions, PostgresBaseAdapter } from './base.js'
 import type createSchema from './schema.js'
 
@@ -49,6 +51,9 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
         },
       },
       relations,
+      // Pinned Drizzle no-cache statement gate, including migration/session SQL.
+      // Keep the driver's debug callback observational, never a query veto.
+      logger: { logQuery: () => this._assertSql() },
     })
   }
 
@@ -79,10 +84,10 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    *
    * @returns Promise resolving to `true` if stopped successfully, `false` otherwise
    */
-  protected override async _stop() {
-    await this.db.$client.end({
-      timeout: 5_000,
-    })
+  protected override async _close() {
+    if (this.ownedClosed) return
+    await this.db.$client.end({ timeout: 5 })
+    await super._close()
   }
 
   // ============================================================================
@@ -97,6 +102,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    * @returns Promise resolving to `void`
    */
   protected override async _notify(event: string, data: any): Promise<void> {
+    if (!this._allowNotification(event, data)) return
     this.logger?.debug({ event, data }, `[PostgresAdapter] Notify ${event}`)
     await this.db.$client
       .notify(`${this.schema}.${event}`, JSON.stringify(data))
@@ -116,8 +122,9 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     event: string,
     callback: (payload: string) => void,
   ): Promise<{ unlisten: () => void }> {
+    this._assertSql()
     return await this.db.$client.listen(`${this.schema}.${event}`, (payload: string) => {
-      callback(payload)
+      if (lifecycleFor(this).accepting) callback(payload)
     })
   }
 }

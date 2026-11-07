@@ -206,6 +206,46 @@ function runServerTests(adapterFactory: AdapterFactory) {
         expect(result.steps.length).toBe(result.total)
       })
 
+      it('should expose the same nonpaginated filtered step contract through Client and REST', async () => {
+        const jobId = await client.runAction('testAction', { message: 'Step list contract' })
+        await client.fetch({ batchSize: 1 })
+        expect((await client.waitForJob(jobId, { timeout: 5000 }))?.status).toBe(
+          JOB_STATUS_COMPLETED,
+        )
+
+        const outputMatches = await client.getJobSteps({ jobId, search: 'processed' })
+        expect(outputMatches.steps.map((step) => step.name)).toEqual(['step-1'])
+        expect(outputMatches.total).toBe(1)
+        expect(outputMatches.steps[0]).not.toHaveProperty('output')
+        const boundary = outputMatches.steps[0]!.updatedAt
+
+        for (const search of ['processed', 'step-1']) {
+          for (const updatedAfter of [new Date(0), boundary]) {
+            const expectedTotal = updatedAfter === boundary ? 0 : 1
+            const direct = await client.getJobSteps({ jobId, search, updatedAfter })
+            expect(Object.keys(direct).toSorted()).toEqual(['steps', 'total'])
+            expect(direct.total).toBe(expectedTotal)
+            expect(direct.steps.map((step) => step.name)).toEqual(expectedTotal ? ['step-1'] : [])
+
+            const query = new URLSearchParams({ search, fUpdatedAfter: updatedAfter.toISOString() })
+            const response = await server.handle(
+              new Request(`http://localhost/api/jobs/${jobId}/steps?${query}`),
+            )
+            expect(response.status).toBe(200)
+            // Check the raw response: schema parsing could hide extra pagination/output fields.
+            const body = (await response.json()) as {
+              steps: Record<string, unknown>[]
+              total: number
+            }
+            expect(body).toEqual(JSON.parse(JSON.stringify(direct)))
+            expect(Object.keys(body).toSorted()).toEqual(['steps', 'total'])
+            for (const step of body.steps) {
+              expect(step).not.toHaveProperty('output')
+            }
+          }
+        }
+      })
+
       it('should filter steps by search query', async () => {
         const jobId = await client.runAction('testAction', {
           message: 'Search steps',

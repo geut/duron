@@ -818,12 +818,12 @@ export class Client<
   }
 
   /**
-   * Get steps for a job with pagination and fuzzy search.
-   * Steps are always ordered by created_at ASC.
-   * Steps do not include output data.
+   * Get all matching steps for a job, ordered by created_at ASC, without pagination.
+   * Search matches step names or output; results omit output.
+   * updatedAfter applies a strict millisecond boundary to every match.
    *
-   * @param options - Query options including jobId, pagination, and search
-   * @returns Promise resolving to steps result with pagination info
+   * @param options - Query options including jobId, search, and updatedAfter
+   * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
     await this.start()

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
+
 import {
   JOB_STATUS_ACTIVE,
   JOB_STATUS_CANCELLED,
@@ -728,7 +730,164 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         expect(result.jobs[0]?.actionName).toBe('action-1')
       })
 
-      it('should get job steps with pagination', async () => {
+      for (const storage of ['active', 'archive'] as const) {
+        it(`should apply the strict millisecond step-search boundary in ${storage} storage (seeded timestamps)`, async () => {
+          const jobId = await adapter.createJob({
+            queue: 'step-search-boundary',
+            groupKey: 'test-group',
+            input: {},
+            timeoutMs: 60_000,
+            checksum: 'abc123',
+            concurrencyLimit: 1,
+            concurrencyStepLimit: 10,
+          })
+          expectToBeDefined(jobId)
+          expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId!])
+
+          const fixtures = [
+            { name: 'needle-old', output: null, updated: '2026-01-01T00:00:00.122999Z' },
+            { name: 'old-output', output: 'needle', updated: '2026-01-01T00:00:00.122999Z' },
+            { name: 'needle-equal', output: null, updated: '2026-01-01T00:00:00.123000Z' },
+            { name: 'equal-output', output: 'needle', updated: '2026-01-01T00:00:00.123000Z' },
+            { name: 'needle-submillisecond', output: null, updated: '2026-01-01T00:00:00.123999Z' },
+            {
+              name: 'submillisecond-output',
+              output: 'needle',
+              updated: '2026-01-01T00:00:00.123999Z',
+            },
+            { name: 'needle-new', output: null, updated: '2026-01-01T00:00:00.124000Z' },
+            { name: 'new-output', output: 'needle', updated: '2026-01-01T00:00:00.124000Z' },
+            { name: 'unrelated-new', output: 'haystack', updated: '2026-01-01T00:00:00.124000Z' },
+          ]
+          const ids: string[] = []
+          for (const fixture of fixtures) {
+            const step = await adapter.createOrRecoverJobStep({
+              jobId: jobId!,
+              parentStepId: null,
+              name: fixture.name,
+              timeoutMs: 60_000,
+              retriesLimit: 0,
+            })
+            expectToBeDefined(step)
+            ids.push(step!.id)
+            expect(
+              await adapter.completeJobStep({ stepId: step!.id, output: fixture.output }),
+            ).toBe(true)
+          }
+          if (storage === 'archive') {
+            expect(await adapter.completeJob({ jobId: jobId!, output: null })).toBe(true)
+          }
+
+          // Native SQL fixture seam: public writers cannot supply microsecond timestamps.
+          // Seed after public archival so Date conversion cannot hide the precision case.
+          const { db } = adapter as unknown as {
+            db: {
+              execute: (
+                query: SQL,
+              ) => Promise<{ timestamp: string }[] | { rows: { timestamp: string }[] }>
+            }
+          }
+          const table = sql.identifier(`job_steps_${storage}`)
+          for (const [index, fixture] of fixtures.entries()) {
+            const seeded = await db.execute(sql`
+              UPDATE duron.${table}
+              SET updated_at = ${fixture.updated}::timestamptz,
+                  created_at = '2026-01-01T00:00:00Z'::timestamptz + ${index} * interval '1 second'
+              WHERE id = ${ids[index]}
+              RETURNING to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS timestamp
+            `)
+            // Verify native microseconds and actual storage membership, not a JS Date round trip.
+            expect(Array.isArray(seeded) ? seeded : seeded.rows).toEqual([
+              { timestamp: fixture.updated },
+            ])
+          }
+
+          const withoutBoundary = await adapter.getJobSteps({ jobId: jobId!, search: 'needle' })
+          expect(withoutBoundary.steps.map((step) => step.id)).toEqual(ids.slice(0, 8))
+          expect(withoutBoundary.total).toBe(8)
+
+          const updatedAfter = new Date('2026-01-01T00:00:00.123Z')
+          const result = await adapter.getJobSteps({
+            jobId: jobId!,
+            search: 'needle',
+            updatedAfter,
+          })
+          expect(result.steps.map((step) => step.id)).toEqual([ids[6]!, ids[7]!])
+          expect(result.total).toBe(2)
+          for (const step of result.steps) {
+            expect(step).not.toHaveProperty('output')
+            expect(step.updatedAt).toEqual(new Date('2026-01-01T00:00:00.124Z'))
+          }
+
+          for (const search of [undefined, '   ']) {
+            const unsearched = await adapter.getJobSteps({ jobId: jobId!, search, updatedAfter })
+            expect(unsearched.steps.map((step) => step.id)).toEqual([ids[6]!, ids[7]!, ids[8]!])
+            expect(unsearched.total).toBe(3)
+          }
+        })
+
+        it(`should preserve wildcard names and plain English output search in ${storage} storage`, async () => {
+          const jobId = await adapter.createJob({
+            queue: 'step-search-semantics',
+            groupKey: 'test-group',
+            input: {},
+            timeoutMs: 60_000,
+            checksum: 'abc123',
+            concurrencyLimit: 1,
+            concurrencyStepLimit: 10,
+          })
+          expectToBeDefined(jobId)
+          await adapter.fetch({ batch: 1 })
+          const nameMatch = await adapter.createOrRecoverJobStep({
+            jobId: jobId!,
+            parentStepId: null,
+            name: 'MiXeD-alphaZtail',
+            timeoutMs: 60_000,
+            retriesLimit: 0,
+          })
+          const outputMatch = await adapter.createOrRecoverJobStep({
+            jobId: jobId!,
+            parentStepId: null,
+            name: 'payload',
+            timeoutMs: 60_000,
+            retriesLimit: 0,
+          })
+          expectToBeDefined(nameMatch)
+          expectToBeDefined(outputMatch)
+          expect(await adapter.completeJobStep({ stepId: nameMatch!.id, output: null })).toBe(true)
+          expect(
+            await adapter.completeJobStep({
+              stepId: outputMatch!.id,
+              output: { text: 'running foxes' },
+            }),
+          ).toBe(true)
+          if (storage === 'archive') {
+            expect(await adapter.completeJob({ jobId: jobId!, output: null })).toBe(true)
+          }
+
+          // Public-only fixture: SQL wildcards/casing and English stemming remain native.
+          for (const [search, expectedIds] of [
+            ['  MIXED%tail  ', [nameMatch!.id]],
+            ['alpha_tail', [nameMatch!.id]],
+            ['runs fox', [outputMatch!.id]],
+            ['fox | absent', []], // Plain text, not a raw tsquery OR operator.
+            ["' OR 1=1 --", []],
+          ] as const) {
+            const result = await adapter.getJobSteps({
+              jobId: jobId!,
+              search,
+              updatedAfter: new Date(0),
+            })
+            expect(result.steps.map((step) => step.id)).toEqual([...expectedIds])
+            expect(result.total).toBe(expectedIds.length)
+            for (const step of result.steps) {
+              expect(step).not.toHaveProperty('output')
+            }
+          }
+        })
+      }
+
+      it('should get all job steps without pagination', async () => {
         const jobId = await adapter.createJob({
           queue: 'test-action',
           groupKey: 'test-group',

@@ -473,27 +473,28 @@ const result = await client.getJobs({
 
 ### `getJobSteps(options)`
 
-Get steps for a job with pagination and fuzzy search.
+Get all matching steps for a job from active and archive storage, ordered by `createdAt` ascending.
+There are no `page` or `pageSize` options.
 
 ```ts
 const result = await client.getJobSteps({
   jobId,
-  page: 1,
-  pageSize: 20,
   search: 'fetch',
   updatedAfter: new Date('2024-01-01'),
 })
+// result: { steps, total }
 ```
 
 **Parameters:**
 
 - `options.jobId` - The ID of the job
-- `options.page` - Page number (default: 1)
-- `options.pageSize` - Number of items per page (default: 20)
-- `options.search` - Fuzzy search in step names (optional)
-- `options.updatedAfter` - Steps updated after this date (optional)
+- `options.search` - Optional search in step names or output. SQL adapters use case-insensitive
+  name matching (including SQL `%` and `_` wildcards) or English full-text output search.
+- `options.updatedAfter` - Optional strict boundary: only steps whose `updatedAt`, truncated to
+  milliseconds, is greater than this date. Applies to both name and output matches.
 
-**Returns:** Promise resolving to steps result with pagination info
+**Returns:** Promise resolving to `{ steps, total }`, where `total` equals `steps.length` after filtering.
+Step output is searchable but omitted from list results. Use `getJobStepById` to retrieve output.
 
 ### `getJobStepById(stepId)`
 

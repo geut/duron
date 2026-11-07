@@ -349,37 +349,43 @@ Delete multiple jobs using the same query parameters as `GET /jobs`. Active jobs
 
 #### `GET /jobs/:id/steps`
 
-Get steps for a job with pagination and search.
+Get all matching steps from active and archive storage, ordered by `createdAt` ascending.
+This endpoint has no pagination.
 
 **Query Parameters:**
 
-- `page` - Page number (default: 1)
-- `pageSize` - Items per page (default: 20, max: 1000)
-- `search` - Fuzzy search in step names
-- `fUpdatedAfter` - Steps updated after this date (ISO string)
+- `search` - Optional search in step names or output. SQL adapters use case-insensitive
+  name matching (including SQL `%` and `_` wildcards) or English full-text output search.
+- `fUpdatedAfter` - Optional ISO date string. Only steps whose `updatedAt`, truncated to
+  milliseconds, is strictly greater than this date are returned, for either search branch.
 
-**Response:**
+**Response:** `{ steps, total }`, where `total` equals the number of returned steps after filtering.
+Output is searchable but omitted from this response; use `GET /steps/:id` to retrieve it.
 
 ```json
 {
-  "data": [
+  "steps": [
     {
       "id": "uuid",
       "jobId": "job-uuid",
+      "parentStepId": null,
+      "parallel": false,
       "name": "fetchUser",
       "status": "completed",
+      "error": null,
+      "timeoutMs": 30000,
+      "expiresAt": "2024-01-01T00:00:31Z",
+      "retriesLimit": 3,
+      "retriesCount": 0,
+      "delayedMs": null,
+      "historyFailedAttempts": {},
       "createdAt": "2024-01-01T00:00:00Z",
       "startedAt": "2024-01-01T00:00:01Z",
       "finishedAt": "2024-01-01T00:00:02Z",
       "updatedAt": "2024-01-01T00:00:02Z"
     }
   ],
-  "pagination": {
-    "page": 1,
-    "pageSize": 20,
-    "total": 5,
-    "totalPages": 1
-  }
+  "total": 1
 }
 ```
 

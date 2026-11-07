@@ -1470,8 +1470,8 @@ export abstract class PostgresBaseAdapter<
         ) s
         ${
           fuzzySearch && fuzzySearch.length > 0
-            ? sql`WHERE s.name ILIKE ${`%${fuzzySearch}%`}
-              OR to_tsvector('english', s.output::text) @@ plainto_tsquery('english', ${fuzzySearch})`
+            ? sql`WHERE (s.name ILIKE ${`%${fuzzySearch}%`}
+              OR to_tsvector('english', s.output::text) @@ plainto_tsquery('english', ${fuzzySearch}))`
             : sql``
         }
         ${

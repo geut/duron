@@ -584,12 +584,15 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
     >
     let database: Adapter
     let deleteDb: () => Promise<void>
+    let testVariables: typeof variables
 
     beforeEach(
       async () => {
         const adapterInstance = await adapterFactory.create({})
         database = adapterInstance.adapter
         deleteDb = adapterInstance.deleteDb
+        // Retry steps mutate the counter; do not share it across tests or engines.
+        testVariables = { ...variables, counter: 0 }
 
         client = new Client({
           database,
@@ -609,7 +612,7 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
             sameNameDifferentParentsAction,
             fullContextNameAction,
           },
-          variables,
+          variables: testVariables,
           syncPattern: false,
           recoverJobsOnStart: false,
           logger: 'error',
@@ -812,7 +815,7 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
 
       it('should retry step definition before failing action', async () => {
         // Reset the counter
-        variables.counter = 0
+        testVariables.counter = 0
 
         const jobId = await client.runAction('failingWithRetryAction', {
           message: 'retry test',
@@ -835,7 +838,7 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
         // The step should have been called 4 times (1 initial + 3 retries)
         // Note: counter is reset in the action handler before calling run
         // But the step handler increments it each time
-        expect(variables.counter).toBe(4)
+        expect(testVariables.counter).toBe(4)
 
         // Verify the step also failed
         const stepsResult = await client.getJobSteps({ jobId })

@@ -32,6 +32,7 @@ import {
   JOB_STATUS_FAILED,
   type JobStatus,
 } from './constants.js'
+import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
 
 /**
@@ -346,9 +347,7 @@ export class Client<
   #tracer: Tracer
   #variables: Record<string, unknown>
   #logger: Logger
-  #started: boolean = false
-  #stopped: boolean = false
-  #starting: Promise<boolean> | null = null
+  #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
   #pullInterval: NodeJS.Timeout | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
@@ -384,6 +383,8 @@ export class Client<
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
     this.#database = options.database
+    this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#actions = options.actions ?? null
     this.#variables = options?.variables ?? {}
     this.#logger = this.#normalizeLogger(options?.logger)
@@ -499,63 +500,68 @@ export class Client<
       ? StandardSchemaV1.InferInput<NonNullable<TActions[TActionName]['input']>>
       : never,
   ): Promise<string> {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
 
-    const action = this.#actions?.[actionName]
-    if (!action) {
-      throw new Error(`Action ${String(actionName)} not found`)
-    }
+      const action = this.#actions?.[actionName]
+      if (!action) {
+        throw new Error(`Action ${String(actionName)} not found`)
+      }
 
-    // Validate input if schema is provided
-    let validatedInput: any = input ?? {}
-    if (action.input) {
-      validatedInput = await validateSchema(action.input, validatedInput)
-    }
+      // Validate input if schema is provided
+      let validatedInput: any = input ?? {}
+      if (action.input) {
+        validatedInput = await validateSchema(action.input, validatedInput)
+      }
 
-    // Determine groupKey and concurrency limit using concurrency handler or defaults
-    const concurrencyCtx: ConcurrencyHandlerContext<typeof action.input, TVariables> = {
-      input: validatedInput,
-      var: this.#variables as TVariables,
-    }
+      // Determine groupKey and concurrency limit using concurrency handler or defaults
+      const concurrencyCtx: ConcurrencyHandlerContext<typeof action.input, TVariables> = {
+        input: validatedInput,
+        var: this.#variables as TVariables,
+      }
 
-    let groupKey = '@default'
-    if (action.groups?.groupKey) {
-      groupKey = await action.groups.groupKey(concurrencyCtx)
-    }
+      let groupKey = '@default'
+      if (action.groups?.groupKey) {
+        groupKey = await action.groups.groupKey(concurrencyCtx)
+      }
 
-    let concurrencyLimit = this.#options.groupConcurrencyLimit
-    if (action.groups?.concurrency) {
-      concurrencyLimit = await action.groups.concurrency(concurrencyCtx)
-    }
+      let concurrencyLimit = this.#options.groupConcurrencyLimit
+      if (action.groups?.concurrency) {
+        concurrencyLimit = await action.groups.concurrency(concurrencyCtx)
+      }
 
-    // Calculate description if provided
-    let description: string | null = null
-    if (action.description) {
-      description = await action.description(concurrencyCtx)
-    }
+      // Calculate description if provided
+      let description: string | null = null
+      if (action.description) {
+        description = await action.description(concurrencyCtx)
+      }
 
-    // Create job in database
-    const jobId = await this.#database.createJob({
-      queue: action.name,
-      groupKey,
-      input: validatedInput,
-      timeoutMs: action.expire,
-      checksum: action.checksum,
-      concurrencyLimit,
-      concurrencyStepLimit: action.steps.concurrency,
-      description,
+      this.#lifecycle.assertContinuation()
+
+      // Create job in database
+      const jobId = await this.#database.createJob({
+        queue: action.name,
+        groupKey,
+        input: validatedInput,
+        timeoutMs: action.expire,
+        checksum: action.checksum,
+        concurrencyLimit,
+        concurrencyStepLimit: action.steps.concurrency,
+        description,
+      })
+
+      if (!jobId) {
+        throw new Error(`Failed to create job for action ${String(actionName)}`)
+      }
+
+      this.#logger.debug(
+        { jobId, actionName: String(actionName), groupKey },
+        '[Duron] Action sent/created',
+      )
+
+      return jobId
     })
-
-    if (!jobId) {
-      throw new Error(`Failed to create job for action ${String(actionName)}`)
-    }
-
-    this.#logger.debug(
-      { jobId, actionName: String(actionName), groupKey },
-      '[Duron] Action sent/created',
-    )
-
-    return jobId
   }
 
   /**
@@ -584,104 +590,107 @@ export class Client<
       timeout?: number
     },
   ): Promise<TypedJobResult<TActions[TActionName]>> {
-    // Check if already aborted before starting
-    if (options?.signal?.aborted) {
-      throw new Error('Operation was aborted')
-    }
-
-    // Create the job
-    const jobId = await this.runAction(actionName, input)
-
-    // Set up abort handler to cancel the job if signal is aborted
-    let abortHandler: (() => void) | undefined
-    if (options?.signal) {
-      abortHandler = () => {
-        this.cancelJob(jobId).catch((err) => {
-          this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on abort')
-        })
-      }
-      options.signal.addEventListener('abort', abortHandler, { once: true })
-    }
-
-    // Set up timeout handler to cancel the job if timeout is reached
-    let timeoutId: NodeJS.Timeout | undefined
-    let timeoutAbortController: AbortController | undefined
-    if (options?.timeout) {
-      timeoutAbortController = new AbortController()
-      timeoutId = setTimeout(() => {
-        timeoutAbortController!.abort()
-        this.cancelJob(jobId).catch((err) => {
-          this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on timeout')
-        })
-      }, options.timeout)
-    }
-
-    try {
-      // Combine signals if both are provided
-      let waitSignal: AbortSignal | undefined
-      if (options?.signal && timeoutAbortController) {
-        waitSignal = AbortSignal.any([options.signal, timeoutAbortController.signal])
-      } else if (options?.signal) {
-        waitSignal = options.signal
-      } else if (timeoutAbortController) {
-        waitSignal = timeoutAbortController.signal
+    return this.#lifecycle.run(async () => {
+      // Check if already aborted before starting
+      if (options?.signal?.aborted) {
+        throw new Error('Operation was aborted')
       }
 
-      // Wait for the job to complete
-      const job = await this.waitForJob(jobId, { signal: waitSignal })
+      // Create the job
+      const jobId = await this.runAction(actionName, input)
+      if (!this.#lifecycle.accepting) throw new Error('Client is not accepting work')
 
-      // Clean up
-      if (timeoutId) {
-        clearTimeout(timeoutId)
-      }
-      if (options?.signal && abortHandler) {
-        options.signal.removeEventListener('abort', abortHandler)
-      }
-
-      // Handle null result (aborted or timed out)
-      if (!job) {
-        if (options?.signal?.aborted) {
-          throw new Error('Operation was aborted')
+      // Set up abort handler to cancel the job if signal is aborted
+      let abortHandler: (() => void) | undefined
+      if (options?.signal) {
+        abortHandler = () => {
+          this.cancelJob(jobId).catch((err) => {
+            this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on abort')
+          })
         }
-        if (timeoutAbortController?.signal.aborted) {
-          throw new Error('Operation timed out')
-        }
-        throw new Error('Job not found')
+        options.signal.addEventListener('abort', abortHandler, { once: true })
       }
 
-      // Handle cancelled job
-      if (job.status === JOB_STATUS_CANCELLED) {
-        if (options?.signal?.aborted) {
-          throw new Error('Operation was aborted')
-        }
-        if (timeoutAbortController?.signal.aborted) {
-          throw new Error('Operation timed out')
-        }
-        throw new Error('Job was cancelled')
+      // Set up timeout handler to cancel the job if timeout is reached
+      let timeoutId: NodeJS.Timeout | undefined
+      let timeoutAbortController: AbortController | undefined
+      if (options?.timeout) {
+        timeoutAbortController = new AbortController()
+        timeoutId = setTimeout(() => {
+          timeoutAbortController!.abort()
+          this.cancelJob(jobId).catch((err) => {
+            this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on timeout')
+          })
+        }, options.timeout)
       }
 
-      // Handle failed job
-      if (job.status === JOB_STATUS_FAILED) {
-        const errorMessage = job.error?.message ?? 'Job failed'
-        const error = new Error(errorMessage)
-        if (job.error?.stack) {
-          error.stack = job.error.stack
+      try {
+        // Combine signals if both are provided
+        let waitSignal: AbortSignal | undefined
+        if (options?.signal && timeoutAbortController) {
+          waitSignal = AbortSignal.any([options.signal, timeoutAbortController.signal])
+        } else if (options?.signal) {
+          waitSignal = options.signal
+        } else if (timeoutAbortController) {
+          waitSignal = timeoutAbortController.signal
         }
-        throw error
-      }
 
-      // Return the job result with typed input/output
-      return job as TypedJobResult<TActions[TActionName]>
-    } catch (err) {
-      // Clean up on error
-      if (timeoutId) {
-        clearTimeout(timeoutId)
+        // Wait for the job to complete
+        const job = await this.waitForJob(jobId, { signal: waitSignal })
+
+        // Clean up
+        if (timeoutId) {
+          clearTimeout(timeoutId)
+        }
+        if (options?.signal && abortHandler) {
+          options.signal.removeEventListener('abort', abortHandler)
+        }
+
+        // Handle null result (aborted or timed out)
+        if (!job) {
+          if (options?.signal?.aborted) {
+            throw new Error('Operation was aborted')
+          }
+          if (timeoutAbortController?.signal.aborted) {
+            throw new Error('Operation timed out')
+          }
+          throw new Error('Job not found')
+        }
+
+        // Handle cancelled job
+        if (job.status === JOB_STATUS_CANCELLED) {
+          if (options?.signal?.aborted) {
+            throw new Error('Operation was aborted')
+          }
+          if (timeoutAbortController?.signal.aborted) {
+            throw new Error('Operation timed out')
+          }
+          throw new Error('Job was cancelled')
+        }
+
+        // Handle failed job
+        if (job.status === JOB_STATUS_FAILED) {
+          const errorMessage = job.error?.message ?? 'Job failed'
+          const error = new Error(errorMessage)
+          if (job.error?.stack) {
+            error.stack = job.error.stack
+          }
+          throw error
+        }
+
+        // Return the job result with typed input/output
+        return job as TypedJobResult<TActions[TActionName]>
+      } catch (err) {
+        // Clean up on error
+        if (timeoutId) {
+          clearTimeout(timeoutId)
+        }
+        if (options?.signal && abortHandler) {
+          options.signal.removeEventListener('abort', abortHandler)
+        }
+        throw err
       }
-      if (options?.signal && abortHandler) {
-        options.signal.removeEventListener('abort', abortHandler)
-      }
-      throw err
-    }
+    })
   }
 
   /**
@@ -692,37 +701,41 @@ export class Client<
    * @returns Promise resolving to the array of fetched jobs
    */
   async fetch(options: FetchOptions = {}) {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      await this.start()
 
-    if (!this.#actions) {
-      return []
-    }
+      if (!this.#actions) {
+        return []
+      }
 
-    // Run recovery periodically (time-based, always multi-process)
-    const now = Date.now()
-    if (
-      this.#options.recoverJobsInterval > 0 &&
-      now - this.#lastRecoveryAt > this.#options.recoverJobsInterval
-    ) {
-      this.#lastRecoveryAt = now
-      await this.#database.recoverJobs({
-        checksums: Object.values(this.#actions).map((action) => action.checksum),
-        staleTimeoutMs: this.#options.heartbeatTimeout,
+      // Run recovery periodically (time-based, always multi-process)
+      const now = Date.now()
+      if (
+        this.#options.recoverJobsInterval > 0 &&
+        now - this.#lastRecoveryAt > this.#options.recoverJobsInterval
+      ) {
+        this.#lastRecoveryAt = now
+        await this.#database.recoverJobs({
+          checksums: Object.values(this.#actions).map((action) => action.checksum),
+          staleTimeoutMs: this.#options.heartbeatTimeout,
+        })
+      }
+
+      this.#lifecycle.assertContinuation()
+
+      // Fetch jobs from each action's queue
+      // Concurrency limits are determined from the latest job created for each groupKey
+      const jobs = await this.#database.fetch({
+        batch: options.batchSize ?? this.#options.batchSize,
       })
-    }
 
-    // Fetch jobs from each action's queue
-    // Concurrency limits are determined from the latest job created for each groupKey
-    const jobs = await this.#database.fetch({
-      batch: options.batchSize ?? this.#options.batchSize,
+      // Process fetched jobs
+      for (const job of jobs) {
+        this.#executeJob(job)
+      }
+
+      return jobs
     })
-
-    // Process fetched jobs
-    for (const job of jobs) {
-      this.#executeJob(job)
-    }
-
-    return jobs
   }
 
   /**
@@ -734,22 +747,25 @@ export class Client<
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   async cancelJob(jobId: string) {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
 
-    let cancelled = false
-    for (const manager of this.#actionManagers.values()) {
-      cancelled = manager.cancelJob(jobId)
-      if (cancelled) {
-        break
+      let cancelled = false
+      for (const manager of this.#actionManagers.values()) {
+        cancelled = manager.cancelJob(jobId)
+        if (cancelled) {
+          break
+        }
       }
-    }
 
-    if (!cancelled) {
-      // If the job is not being processed, cancel it in the database
-      await this.#database.cancelJob({ jobId })
-    }
+      if (!cancelled) {
+        // If the job is not being processed, cancel it in the database
+        await this.#database.cancelJob({ jobId })
+      }
 
-    return cancelled
+      return cancelled
+    })
   }
 
   /**
@@ -759,8 +775,11 @@ export class Client<
    * @returns Promise resolving to the new job ID, or `null` if retry failed
    */
   async retryJob(jobId: string): Promise<string | null> {
-    await this.start()
-    return this.#database.retryJob({ jobId })
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.retryJob({ jobId })
+    })
   }
 
   /**
@@ -774,8 +793,11 @@ export class Client<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   async timeTravelJob(jobId: string, stepId: string): Promise<boolean> {
-    await this.start()
-    return this.#database.timeTravelJob({ jobId, stepId })
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.timeTravelJob({ jobId, stepId })
+    })
   }
 
   /**
@@ -786,8 +808,11 @@ export class Client<
    * @returns Promise resolving to `true` if deleted, `false` otherwise
    */
   async deleteJob(jobId: string): Promise<boolean> {
-    await this.start()
-    return this.#database.deleteJob({ jobId })
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.deleteJob({ jobId })
+    })
   }
 
   /**
@@ -798,8 +823,11 @@ export class Client<
    * @returns Promise resolving to the number of jobs deleted
    */
   async deleteJobs(options?: GetJobsOptions): Promise<number> {
-    await this.start()
-    return this.#database.deleteJobs(options)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.deleteJobs(options)
+    })
   }
 
   // ============================================================================
@@ -813,8 +841,11 @@ export class Client<
    * @returns Promise resolving to the job, or `null` if not found
    */
   async getJobById(jobId: string): Promise<Job | null> {
-    await this.start()
-    return this.#database.getJobById(jobId)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobById(jobId)
+    })
   }
 
   /**
@@ -826,8 +857,11 @@ export class Client<
    * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
-    await this.start()
-    return this.#database.getJobSteps(options)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobSteps(options)
+    })
   }
 
   /**
@@ -838,8 +872,11 @@ export class Client<
    * @returns Promise resolving to jobs result with pagination info
    */
   async getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
-    await this.start()
-    return this.#database.getJobs(options)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobs(options)
+    })
   }
 
   /**
@@ -849,8 +886,11 @@ export class Client<
    * @returns Promise resolving to the step, or `null` if not found
    */
   async getJobStepById(stepId: string): Promise<JobStep | null> {
-    await this.start()
-    return this.#database.getJobStepById(stepId)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobStepById(stepId)
+    })
   }
 
   /**
@@ -860,8 +900,11 @@ export class Client<
    * @returns Promise resolving to job status result, or `null` if not found
    */
   async getJobStatus(jobId: string): Promise<JobStatusResult | null> {
-    await this.start()
-    return this.#database.getJobStatus(jobId)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobStatus(jobId)
+    })
   }
 
   /**
@@ -871,8 +914,11 @@ export class Client<
    * @returns Promise resolving to step status result, or `null` if not found
    */
   async getJobStepStatus(stepId: string): Promise<JobStepStatusResult | null> {
-    await this.start()
-    return this.#database.getJobStepStatus(stepId)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getJobStepStatus(stepId)
+    })
   }
 
   /**
@@ -897,90 +943,94 @@ export class Client<
       signal?: AbortSignal
     },
   ): Promise<JobResult | null> {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      if (!this.#lifecycle.accepting) return null
 
-    // Set up the shared event listener if not already set up
-    this.#setupJobStatusListener()
+      // Set up the shared event listener if not already set up
+      this.#setupJobStatusListener()
 
-    // Register the wait BEFORE checking status to prevent TOCTOU race
-    // If the job completes between status check and wait registration,
-    // the NOTIFY would be missed
-    let timeoutId: NodeJS.Timeout | undefined
-    let abortHandler: (() => void) | undefined
+      // Register the wait BEFORE checking status to prevent TOCTOU race
+      // If the job completes between status check and wait registration,
+      // the NOTIFY would be missed
+      let timeoutId: NodeJS.Timeout | undefined
+      let abortHandler: (() => void) | undefined
 
-    return new Promise<JobResult | null>((resolve) => {
-      // Check if already aborted before setting up wait
-      if (options?.signal?.aborted) {
-        resolve(null)
-        return
-      }
-
-      // Set up timeout if provided
-      if (options?.timeout) {
-        timeoutId = setTimeout(() => {
-          this.#removeJobWait(jobId, resolve)
+      return new Promise<JobResult | null>((resolve) => {
+        // Check if already aborted before setting up wait
+        if (options?.signal?.aborted) {
           resolve(null)
-        }, options.timeout)
-      }
-
-      // Set up abort signal if provided
-      if (options?.signal) {
-        abortHandler = () => {
-          this.#removeJobWait(jobId, resolve)
-          resolve(null)
+          return
         }
-        options.signal.addEventListener('abort', abortHandler)
-      }
 
-      // Add this wait request to the pending waits BEFORE checking status
-      if (!this.#pendingJobWaits.has(jobId)) {
-        this.#pendingJobWaits.set(jobId, new Set())
-      }
-      this.#pendingJobWaits.get(jobId)!.add({
-        resolve,
-        timeoutId,
-        signal: options?.signal,
-        abortHandler,
-      })
+        // Set up timeout if provided
+        if (options?.timeout) {
+          timeoutId = setTimeout(() => {
+            this.#removeJobWait(jobId, resolve)
+            resolve(null)
+          }, options.timeout)
+        }
 
-      // Now check if the job is already in a terminal state
-      // If so, remove the wait and resolve immediately
-      // Errors settle the wait as null to avoid hangs and leaked wait entries
-      this.getJobStatus(jobId)
-        .then((existingJobStatus) => {
-          if (existingJobStatus) {
+        // Set up abort signal if provided
+        if (options?.signal) {
+          abortHandler = () => {
+            this.#removeJobWait(jobId, resolve)
+            resolve(null)
+          }
+          options.signal.addEventListener('abort', abortHandler)
+        }
+
+        // Add this wait request to the pending waits BEFORE checking status
+        if (!this.#pendingJobWaits.has(jobId)) {
+          this.#pendingJobWaits.set(jobId, new Set())
+        }
+        this.#pendingJobWaits.get(jobId)!.add({
+          resolve,
+          timeoutId,
+          signal: options?.signal,
+          abortHandler,
+        })
+
+        // Now check if the job is already in a terminal state
+        // If so, remove the wait and resolve immediately
+        // Errors settle the wait as null to avoid hangs and leaked wait entries
+        void this.#lifecycle
+          .run(async () => {
+            const existingJobStatus = await this.getJobStatus(jobId)
+            if (!this.#lifecycle.accepting) return
             const terminalStatuses: JobStatus[] = [
               JOB_STATUS_COMPLETED,
               JOB_STATUS_FAILED,
               JOB_STATUS_CANCELLED,
             ]
-            if (terminalStatuses.includes(existingJobStatus.status)) {
-              // Job is already terminal, remove the wait and resolve
+            if (existingJobStatus && terminalStatuses.includes(existingJobStatus.status)) {
+              const job = await this.getJobById(jobId)
+              if (!this.#lifecycle.accepting) return
+              // Keep the wait registered while detail is pending so stop can settle it.
               this.#removeJobWait(jobId, resolve)
-              return this.getJobById(jobId).then((job) => {
-                if (!job) {
-                  resolve(null)
-                } else {
-                  resolve({
-                    id: job.id,
-                    actionName: job.actionName,
-                    status: job.status,
-                    groupKey: job.groupKey,
-                    description: job.description,
-                    input: job.input,
-                    output: job.output,
-                    error: job.error,
-                  })
-                }
-              })
+              resolve(
+                job
+                  ? {
+                      id: job.id,
+                      actionName: job.actionName,
+                      status: job.status,
+                      groupKey: job.groupKey,
+                      description: job.description,
+                      input: job.input,
+                      output: job.output,
+                      error: job.error,
+                    }
+                  : null,
+              )
             }
-          }
-        })
-        .catch((error) => {
-          this.#logger.error({ error, jobId }, '[Duron] [waitForJob] Error checking job status')
-          this.#removeJobWait(jobId, resolve)
-          resolve(null)
-        })
+          })
+          .catch((error: unknown) => {
+            this.#logger.error({ error, jobId }, '[Duron] [waitForJob] Error checking job status')
+            this.#removeJobWait(jobId, resolve)
+            resolve(null)
+          })
+      })
     })
   }
 
@@ -990,8 +1040,11 @@ export class Client<
    * @returns Promise resolving to action statistics
    */
   async getActions(): Promise<GetActionsResult> {
-    await this.start()
-    return this.#database.getActions()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getActions()
+    })
   }
 
   /**
@@ -1001,38 +1054,41 @@ export class Client<
    * @returns Promise resolving to action metadata
    */
   async getActionsMetadata(): Promise<Array<{ name: string; mockInput: any }>> {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
 
-    if (!this.#actions) {
-      return []
-    }
+      if (!this.#actions) {
+        return []
+      }
 
-    return Object.values(this.#actions).map((action) => {
-      let mockInput = {}
-      if (action.input) {
-        if (!this.#mockInputSchemas.has(action.name)) {
-          // Generate mock from JSON Schema if available
-          const hasJsonSchema =
-            '~standard' in action.input && 'jsonSchema' in (action.input as any)['~standard']
-          if (hasJsonSchema) {
-            try {
-              const jsonSchema = (action.input as any)['~standard'].jsonSchema.input({
-                target: 'draft-2020-12',
-              })
-              mockInput = generateMockFromJsonSchema(jsonSchema)
-            } catch {
-              // Fallback to empty object if mock generation fails
-              mockInput = {}
+      return Object.values(this.#actions).map((action) => {
+        let mockInput = {}
+        if (action.input) {
+          if (!this.#mockInputSchemas.has(action.name)) {
+            // Generate mock from JSON Schema if available
+            const hasJsonSchema =
+              '~standard' in action.input && 'jsonSchema' in (action.input as any)['~standard']
+            if (hasJsonSchema) {
+              try {
+                const jsonSchema = (action.input as any)['~standard'].jsonSchema.input({
+                  target: 'draft-2020-12',
+                })
+                mockInput = generateMockFromJsonSchema(jsonSchema)
+              } catch {
+                // Fallback to empty object if mock generation fails
+                mockInput = {}
+              }
             }
+            this.#mockInputSchemas.set(action.name, mockInput)
           }
-          this.#mockInputSchemas.set(action.name, mockInput)
+          mockInput = this.#mockInputSchemas.get(action.name)
         }
-        mockInput = this.#mockInputSchemas.get(action.name)
-      }
-      return {
-        name: action.name,
-        mockInput,
-      }
+        return {
+          name: action.name,
+          mockInput,
+        }
+      })
     })
   }
 
@@ -1046,8 +1102,11 @@ export class Client<
    * @returns Promise resolving to archive statistics
    */
   async getArchiveStats(): Promise<ArchiveStats> {
-    await this.start()
-    return this.#database.getArchiveStats()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.getArchiveStats()
+    })
   }
 
   /**
@@ -1057,8 +1116,11 @@ export class Client<
    * @returns Promise resolving to number of deleted jobs
    */
   async pruneArchive(options: PruneArchiveOptions): Promise<number> {
-    await this.start()
-    return this.#database.pruneArchive(options)
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.pruneArchive(options)
+    })
   }
 
   /**
@@ -1068,8 +1130,11 @@ export class Client<
    * @returns Promise resolving when complete
    */
   async truncateArchive(): Promise<void> {
-    await this.start()
-    return this.#database.truncateArchive()
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return this.#database.truncateArchive()
+    })
   }
 
   // ============================================================================
@@ -1082,132 +1147,76 @@ export class Client<
    *
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
-  async start() {
-    if (this.#stopping || this.#stopped) {
-      return false
-    }
-
-    if (this.#started) {
-      return true
-    }
-
-    if (this.#starting) {
-      return this.#starting
-    }
-
-    this.#starting = (async () => {
-      const dbStarted = await this.#database.start()
-      if (!dbStarted) {
-        return false
-      }
-
-      // Initial heartbeat to register this instance as alive
-      await this.#database.heartbeat()
-      this.#scheduleHeartbeat()
-
-      if (this.#actions) {
-        if (this.#options.recoverJobsOnStart) {
+  async start(): Promise<boolean> {
+    return this.#lifecycle.start(
+      this,
+      async () => {
+        if (!(await this.#database.start()) || !this.#lifecycle.accepting) return false
+        await this.#database.heartbeat()
+        if (!this.#lifecycle.accepting) return false
+        if (this.#actions && this.#options.recoverJobsOnStart) {
           await this.#database.recoverJobs({
             checksums: Object.values(this.#actions).map((action) => action.checksum),
             staleTimeoutMs: this.#options.heartbeatTimeout,
           })
+          if (!this.#lifecycle.accepting) return false
         }
-
-        // Setup sync pattern
-        if (this.#options.syncPattern === 'pull' || this.#options.syncPattern === 'hybrid') {
-          this.#startPullLoop()
+        this.#scheduleHeartbeat()
+        if (this.#actions) {
+          if (this.#options.syncPattern === 'pull' || this.#options.syncPattern === 'hybrid')
+            this.#startPullLoop()
+          if (this.#options.syncPattern === 'push' || this.#options.syncPattern === 'hybrid')
+            this.#setupPushListener()
         }
-
-        if (this.#options.syncPattern === 'push' || this.#options.syncPattern === 'hybrid') {
-          this.#setupPushListener()
-        }
-      }
-
-      this.#started = true
-      this.#starting = null
-      return true
-    })()
-
-    return this.#starting
+        return true
+      },
+      () => this.stop(),
+    )
   }
 
-  /**
-   * Stop the Duron instance.
-   * Stops the pull loop, aborts all running jobs, waits for queues to drain, and stops the database.
-   *
-   * @returns Promise resolving to `true` if stopped successfully, `false` otherwise
-   */
-  async stop() {
-    if (this.#stopped) {
-      return true
-    }
-
-    if (this.#stopping) {
-      return this.#stopping
-    }
-
-    // Wait for any in-flight start() to complete before proceeding
-    if (this.#starting) {
-      await this.#starting
-    }
-
-    this.#stopping = (async () => {
-      // Stop heartbeat timer
-      if (this.#heartbeatTimer) {
-        clearTimeout(this.#heartbeatTimer)
-        this.#heartbeatTimer = null
-      }
-
-      // Stop pull loop
-      if (this.#pullInterval) {
-        clearTimeout(this.#pullInterval)
-        this.#pullInterval = null
-      }
-
-      // Remove event listeners BEFORE stopping database to prevent use-after-close
-      if (this.#jobStatusListener) {
-        this.#database.off('job-status-changed', this.#jobStatusListener)
-        this.#jobStatusListener = null
-        this.#jobStatusListenerSetup = false
-      }
-      if (this.#pushListener) {
-        this.#database.off('job-available', this.#pushListener)
-        this.#pushListener = null
-        this.#pushListenerSetup = false
-      }
-
-      // Clean up all pending job waits
-      for (const waits of this.#pendingJobWaits.values()) {
-        for (const wait of waits) {
-          if (wait.timeoutId) {
-            clearTimeout(wait.timeoutId)
-          }
-          if (wait.signal && wait.abortHandler) {
-            wait.signal.removeEventListener('abort', wait.abortHandler)
-          }
-          wait.resolve(null)
-        }
-      }
-      this.#pendingJobWaits.clear()
-
-      // Wait for action managers to drain
-      await Promise.all(
-        Array.from(this.#actionManagers.values()).map(async (manager) => {
-          await manager.stop()
-        }),
-      )
-
-      const dbStopped = await this.#database.stop()
-      if (!dbStopped) {
-        return false
-      }
-
-      this.#stopped = true
-      this.#stopping = null
-      return true
-    })()
-
+  /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */
+  async stop(): Promise<boolean> {
+    if (this.#stopping) return this.#stopping
+    this.#stopping = Promise.resolve()
+      .then(() => this.#database.stop())
+      .finally(() => {
+        this.#stopping = null
+      })
+    this.#lifecycle.quiesce()
     return this.#stopping
+  }
+
+  #quiesce(): Promise<void> {
+    if (this.#heartbeatTimer) {
+      clearTimeout(this.#heartbeatTimer)
+      this.#heartbeatTimer = null
+    }
+    if (this.#pullInterval) {
+      clearTimeout(this.#pullInterval)
+      this.#pullInterval = null
+    }
+    if (this.#jobStatusListener) {
+      this.#database.off('job-status-changed', this.#jobStatusListener)
+      this.#jobStatusListener = null
+      this.#jobStatusListenerSetup = false
+    }
+    if (this.#pushListener) {
+      this.#database.off('job-available', this.#pushListener)
+      this.#pushListener = null
+      this.#pushListenerSetup = false
+    }
+    for (const waits of this.#pendingJobWaits.values()) {
+      for (const wait of waits) {
+        if (wait.timeoutId) clearTimeout(wait.timeoutId)
+        if (wait.signal && wait.abortHandler)
+          wait.signal.removeEventListener('abort', wait.abortHandler)
+        wait.resolve(null)
+      }
+    }
+    this.#pendingJobWaits.clear()
+    return Promise.all([...this.#actionManagers.values()].map((manager) => manager.stop())).then(
+      () => undefined,
+    )
   }
 
   // ============================================================================
@@ -1219,7 +1228,7 @@ export class Client<
    * This listener is shared across all waitForJob calls to avoid multiple listeners.
    */
   #setupJobStatusListener() {
-    if (this.#jobStatusListenerSetup) {
+    if (this.#jobStatusListenerSetup || !this.#lifecycle.accepting) {
       return
     }
 
@@ -1230,42 +1239,50 @@ export class Client<
       status: JobStatus | 'retried'
       clientId: string
     }) => {
-      const pendingWaits = this.#pendingJobWaits.get(event.jobId)
-      if (!pendingWaits || pendingWaits.size === 0) {
-        return
-      }
-
-      // Fetch the job once for all pending waits
-      const job = await this.getJobById(event.jobId)
-
-      // Transform to JobResult
-      const result: JobResult | null = job
-        ? {
-            id: job.id,
-            actionName: job.actionName,
-            status: job.status,
-            groupKey: job.groupKey,
-            description: job.description,
-            input: job.input,
-            output: job.output,
-            error: job.error,
+      if (!this.#lifecycle.accepting) return
+      return this.#lifecycle
+        .run(async () => {
+          const pendingWaits = this.#pendingJobWaits.get(event.jobId)
+          if (!pendingWaits || pendingWaits.size === 0) {
+            return
           }
-        : null
 
-      // Resolve all pending waits for this job
-      const waitsToResolve = Array.from(pendingWaits)
-      this.#pendingJobWaits.delete(event.jobId)
+          // Fetch the job once for all pending waits
+          const job = await this.getJobById(event.jobId)
+          if (!this.#lifecycle.accepting) return
 
-      for (const wait of waitsToResolve) {
-        // Clean up timeout and abort signal
-        if (wait.timeoutId) {
-          clearTimeout(wait.timeoutId)
-        }
-        if (wait.signal && wait.abortHandler) {
-          wait.signal.removeEventListener('abort', wait.abortHandler)
-        }
-        wait.resolve(result)
-      }
+          // Transform to JobResult
+          const result: JobResult | null = job
+            ? {
+                id: job.id,
+                actionName: job.actionName,
+                status: job.status,
+                groupKey: job.groupKey,
+                description: job.description,
+                input: job.input,
+                output: job.output,
+                error: job.error,
+              }
+            : null
+
+          // Resolve all pending waits for this job
+          const waitsToResolve = Array.from(pendingWaits)
+          this.#pendingJobWaits.delete(event.jobId)
+
+          for (const wait of waitsToResolve) {
+            // Clean up timeout and abort signal
+            if (wait.timeoutId) {
+              clearTimeout(wait.timeoutId)
+            }
+            if (wait.signal && wait.abortHandler) {
+              wait.signal.removeEventListener('abort', wait.abortHandler)
+            }
+            wait.resolve(result)
+          }
+        })
+        .catch((error: unknown) => {
+          this.#logger.error({ error, jobId: event.jobId }, '[Duron] Status callback failed')
+        })
     }
 
     this.#database.on('job-status-changed', this.#jobStatusListener)
@@ -1309,7 +1326,7 @@ export class Client<
    * @param job - The job to execute
    */
   #executeJob(job: Job) {
-    if (!this.#actions) {
+    if (!this.#actions || !this.#lifecycle.accepting) {
       return
     }
 
@@ -1358,20 +1375,24 @@ export class Client<
    * to avoid overlapping calls if a heartbeat is slow.
    */
   #scheduleHeartbeat() {
-    if (this.#stopped) {
+    if (!this.#lifecycle.accepting) {
       return
     }
 
-    this.#heartbeatTimer = setTimeout(async () => {
-      if (this.#stopped) {
-        return
-      }
-      try {
-        await this.#database.heartbeat()
-      } catch {
-        // Heartbeat failure is non-fatal — recovery will detect staleness
-      }
-      this.#scheduleHeartbeat()
+    this.#heartbeatTimer = setTimeout(() => {
+      if (!this.#lifecycle.accepting) return
+      void this.#lifecycle
+        .run(async () => {
+          try {
+            await this.#database.heartbeat()
+          } catch (error) {
+            this.#logger.error({ error }, '[Duron] Periodic heartbeat failed')
+          }
+          this.#scheduleHeartbeat()
+        })
+        .catch((error: unknown) => {
+          this.#logger.error({ error }, '[Duron] Heartbeat callback failed')
+        })
     }, this.#options.heartbeatInterval)
   }
 
@@ -1384,22 +1405,22 @@ export class Client<
       return
     }
 
-    const pull = async () => {
-      if (this.#stopped) {
-        return
-      }
-
-      try {
-        await this.fetch({
-          batchSize: this.#options.batchSize,
+    const pull = () => {
+      if (!this.#lifecycle.accepting) return
+      void this.#lifecycle
+        .run(async () => {
+          try {
+            await this.fetch({ batchSize: this.#options.batchSize })
+          } catch (error) {
+            this.#logger.error({ error }, '[Duron] [PullLoop] Error in pull loop')
+          }
+          if (this.#lifecycle.accepting) {
+            this.#pullInterval = setTimeout(pull, this.#options.pullInterval)
+          }
         })
-      } catch (error) {
-        this.#logger.error({ error }, '[Duron] [PullLoop] Error in pull loop')
-      }
-
-      if (!this.#stopped) {
-        this.#pullInterval = setTimeout(pull, this.#options.pullInterval)
-      }
+        .catch((error: unknown) => {
+          this.#logger.error({ error }, '[Duron] Pull callback failed')
+        })
     }
 
     // Start immediately
@@ -1411,18 +1432,19 @@ export class Client<
    * Listens for 'job-available' events and fetches jobs when notified.
    */
   #setupPushListener() {
-    if (this.#pushListenerSetup) {
+    if (this.#pushListenerSetup || !this.#lifecycle.accepting) {
       return
     }
 
     this.#pushListenerSetup = true
 
     this.#pushListener = () => {
-      this.fetch({
-        batchSize: 1,
-      }).catch((error) => {
-        this.#logger.error({ error }, '[Duron] [PushListener] Error fetching job')
-      })
+      if (!this.#lifecycle.accepting) return
+      void this.#lifecycle
+        .run(() => this.fetch({ batchSize: 1 }))
+        .catch((error: unknown) => {
+          this.#logger.error({ error }, '[Duron] [PushListener] Error fetching job')
+        })
     }
 
     this.#database.on('job-available', this.#pushListener)

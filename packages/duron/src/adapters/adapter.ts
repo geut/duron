@@ -9,6 +9,7 @@ import {
   JOB_STATUS_FAILED,
   type JobStatus,
 } from '../constants.js'
+import { lifecycleFor } from '../lifecycle.js'
 
 import type {
   ArchiveStats,
@@ -138,82 +139,39 @@ export interface AdapterEvents {
  */
 export abstract class Adapter extends EventEmitter<AdapterEvents> {
   #id!: string
-  #started: boolean = false
-  #stopped: boolean = false
-  #starting: Promise<boolean> | null = null
-  #stopping: Promise<boolean> | null = null
+  #closed = false
+  #lifecycle = lifecycleFor(this)
   #logger: Logger | null = null
 
-  // ============================================================================
-  // Lifecycle Methods
-  // ============================================================================
-
-  /**
-   * Start the adapter.
-   * Performs any necessary initialization, such as running migrations or setting up listeners.
-   *
-   * @returns Promise resolving to `true` if started successfully, `false` otherwise
-   */
-  async start() {
-    try {
-      if (!this.#id) {
-        throw new Error('Adapter ID is not set')
-      }
-
-      if (this.#stopping || this.#stopped) {
-        return false
-      }
-
-      if (this.#started) {
-        return true
-      }
-
-      if (this.#starting) {
-        return this.#starting
-      }
-
-      this.#starting = (async () => {
-        await this._start()
-        this.#started = true
-        this.#starting = null
-        return true
-      })()
-
-      return this.#starting
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.start()')
-      throw error
-    }
+  constructor() {
+    super()
+    this.#lifecycle.obligation(
+      'adapter database cleanup',
+      'database cleanup',
+      () => this._stop(),
+      () => this._canCleanup(),
+    )
+    this.#lifecycle.obligation('adapter owned resources', 'owned close', async () => {
+      await this._close()
+      this.#closed = true
+    })
   }
 
-  /**
-   * Stop the adapter.
-   * Performs cleanup, such as closing database connections.
-   *
-   * @returns Promise resolving to `true` if stopped successfully, `false` otherwise
-   */
-  async stop() {
-    try {
-      if (this.#stopped) {
-        return true
-      }
+  /** Start once; failed startup automatically enters cleanup-only state. */
+  async start(): Promise<boolean> {
+    return this.#lifecycle.start(
+      this,
+      async () => {
+        if (!this.#id) throw new Error('Adapter ID is not set')
+        await this._start()
+      },
+      () => this.stop(),
+    )
+  }
 
-      if (this.#stopping) {
-        return this.#stopping
-      }
-
-      this.#stopping = (async () => {
-        await this._stop()
-        this.#stopped = true
-        this.#stopping = null
-        return true
-      })()
-
-      return this.#stopping
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.stop()')
-      throw error
-    }
+  /** Join the shared four-phase cleanup attempt. Never reopen admission. */
+  async stop(): Promise<boolean> {
+    return this.#lifecycle.stop()
   }
 
   // ============================================================================
@@ -277,19 +235,23 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the job ID, or `null` if creation failed
    */
   async createJob(options: CreateJobOptions): Promise<string | null> {
-    try {
-      await this.start()
-      const parsedOptions = CreateJobOptionsSchema.parse(options)
-      const result = await this._createJob(parsedOptions)
-      const jobId = JobIdResultSchema.parse(result)
-      if (jobId !== null) {
-        await this._notify('job-available', { jobId })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CreateJobOptionsSchema.parse(options)
+        const result = await this._createJob(parsedOptions)
+        const jobId = JobIdResultSchema.parse(result)
+        if (jobId !== null) {
+          await this._notify('job-available', { jobId })
+        }
+        return jobId
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.createJob()')
+        throw error
       }
-      return jobId
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.createJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -298,23 +260,27 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
   async completeJob(options: CompleteJobOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = CompleteJobOptionsSchema.parse(options)
-      const result = await this._completeJob(parsedOptions)
-      const success = BooleanResultSchema.parse(result)
-      if (success) {
-        await this._notify('job-status-changed', {
-          jobId: parsedOptions.jobId,
-          status: JOB_STATUS_COMPLETED,
-          clientId: this.id,
-        })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CompleteJobOptionsSchema.parse(options)
+        const result = await this._completeJob(parsedOptions)
+        const success = BooleanResultSchema.parse(result)
+        if (success) {
+          await this._notify('job-status-changed', {
+            jobId: parsedOptions.jobId,
+            status: JOB_STATUS_COMPLETED,
+            clientId: this.id,
+          })
+        }
+        return success
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.completeJob()')
+        throw error
       }
-      return success
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.completeJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -323,23 +289,27 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
   async failJob(options: FailJobOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = FailJobOptionsSchema.parse(options)
-      const result = await this._failJob(parsedOptions)
-      const success = BooleanResultSchema.parse(result)
-      if (success) {
-        await this._notify('job-status-changed', {
-          jobId: parsedOptions.jobId,
-          status: JOB_STATUS_FAILED,
-          clientId: this.id,
-        })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = FailJobOptionsSchema.parse(options)
+        const result = await this._failJob(parsedOptions)
+        const success = BooleanResultSchema.parse(result)
+        if (success) {
+          await this._notify('job-status-changed', {
+            jobId: parsedOptions.jobId,
+            status: JOB_STATUS_FAILED,
+            clientId: this.id,
+          })
+        }
+        return success
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.failJob()')
+        throw error
       }
-      return success
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.failJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -348,23 +318,27 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   async cancelJob(options: CancelJobOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = CancelJobOptionsSchema.parse(options)
-      const result = await this._cancelJob(parsedOptions)
-      const success = BooleanResultSchema.parse(result)
-      if (success) {
-        await this._notify('job-status-changed', {
-          jobId: parsedOptions.jobId,
-          status: JOB_STATUS_CANCELLED,
-          clientId: this.id,
-        })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CancelJobOptionsSchema.parse(options)
+        const result = await this._cancelJob(parsedOptions)
+        const success = BooleanResultSchema.parse(result)
+        if (success) {
+          await this._notify('job-status-changed', {
+            jobId: parsedOptions.jobId,
+            status: JOB_STATUS_CANCELLED,
+            clientId: this.id,
+          })
+        }
+        return success
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.cancelJob()')
+        throw error
       }
-      return success
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.cancelJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -373,19 +347,23 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the job ID, or `null` if creation failed
    */
   async retryJob(options: RetryJobOptions): Promise<string | null> {
-    try {
-      await this.start()
-      const parsedOptions = RetryJobOptionsSchema.parse(options)
-      const result = await this._retryJob(parsedOptions)
-      const jobId = JobIdResultSchema.parse(result)
-      if (jobId !== null) {
-        await this._notify('job-available', { jobId })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = RetryJobOptionsSchema.parse(options)
+        const result = await this._retryJob(parsedOptions)
+        const jobId = JobIdResultSchema.parse(result)
+        if (jobId !== null) {
+          await this._notify('job-available', { jobId })
+        }
+        return jobId
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.retryJob()')
+        throw error
       }
-      return jobId
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.retryJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -397,19 +375,23 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   async timeTravelJob(options: TimeTravelJobOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = TimeTravelJobOptionsSchema.parse(options)
-      const result = await this._timeTravelJob(parsedOptions)
-      const success = BooleanResultSchema.parse(result)
-      if (success) {
-        await this._notify('job-available', { jobId: parsedOptions.jobId })
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = TimeTravelJobOptionsSchema.parse(options)
+        const result = await this._timeTravelJob(parsedOptions)
+        const success = BooleanResultSchema.parse(result)
+        if (success) {
+          await this._notify('job-available', { jobId: parsedOptions.jobId })
+        }
+        return success
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.timeTravelJob()')
+        throw error
       }
-      return success
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.timeTravelJob()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -419,15 +401,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if deleted, `false` otherwise
    */
   async deleteJob(options: DeleteJobOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = DeleteJobOptionsSchema.parse(options)
-      const result = await this._deleteJob(parsedOptions)
-      return BooleanResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.deleteJob()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = DeleteJobOptionsSchema.parse(options)
+        const result = await this._deleteJob(parsedOptions)
+        return BooleanResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.deleteJob()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -437,15 +423,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the number of jobs deleted
    */
   async deleteJobs(options?: DeleteJobsOptions): Promise<number> {
-    try {
-      await this.start()
-      const parsedOptions = options ? DeleteJobsOptionsSchema.parse(options) : undefined
-      const result = await this._deleteJobs(parsedOptions)
-      return NumberResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.deleteJobs()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = options ? DeleteJobsOptionsSchema.parse(options) : undefined
+        const result = await this._deleteJobs(parsedOptions)
+        return NumberResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.deleteJobs()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -454,15 +444,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to an array of fetched jobs
    */
   async fetch(options: FetchOptions): Promise<Job[]> {
-    try {
-      await this.start()
-      const parsedOptions = FetchOptionsSchema.parse(options)
-      const result = await this._fetch(parsedOptions)
-      return JobsArrayResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.fetch()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = FetchOptionsSchema.parse(options)
+        const result = await this._fetch(parsedOptions)
+        return JobsArrayResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.fetch()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -471,15 +465,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the number of jobs recovered
    */
   async recoverJobs(options: RecoverJobsOptions): Promise<number> {
-    try {
-      await this.start()
-      const parsedOptions = RecoverJobsOptionsSchema.parse(options)
-      const result = await this._recoverJobs(parsedOptions)
-      return NumberResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.recoverJobs()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = RecoverJobsOptionsSchema.parse(options)
+        const result = await this._recoverJobs(parsedOptions)
+        return NumberResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.recoverJobs()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -491,13 +489,17 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `void`
    */
   async heartbeat(): Promise<void> {
-    try {
-      await this.start()
-      await this._heartbeat()
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.heartbeat()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        await this._heartbeat()
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.heartbeat()')
+        throw error
+      }
+    })
   }
 
   // ============================================================================
@@ -512,15 +514,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   async createOrRecoverJobStep(
     options: CreateOrRecoverJobStepOptions,
   ): Promise<CreateOrRecoverJobStepResult | null> {
-    try {
-      await this.start()
-      const parsedOptions = CreateOrRecoverJobStepOptionsSchema.parse(options)
-      const result = await this._createOrRecoverJobStep(parsedOptions)
-      return CreateOrRecoverJobStepResultNullableSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.createOrRecoverJobStep()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CreateOrRecoverJobStepOptionsSchema.parse(options)
+        const result = await this._createOrRecoverJobStep(parsedOptions)
+        return CreateOrRecoverJobStepResultNullableSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.createOrRecoverJobStep()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -529,15 +535,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
   async completeJobStep(options: CompleteJobStepOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = CompleteJobStepOptionsSchema.parse(options)
-      const result = await this._completeJobStep(parsedOptions)
-      return BooleanResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.completeJobStep()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CompleteJobStepOptionsSchema.parse(options)
+        const result = await this._completeJobStep(parsedOptions)
+        return BooleanResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.completeJobStep()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -546,15 +556,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
   async failJobStep(options: FailJobStepOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = FailJobStepOptionsSchema.parse(options)
-      const result = await this._failJobStep(parsedOptions)
-      return BooleanResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.failJobStep()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = FailJobStepOptionsSchema.parse(options)
+        const result = await this._failJobStep(parsedOptions)
+        return BooleanResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.failJobStep()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -563,15 +577,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if delayed, `false` otherwise
    */
   async delayJobStep(options: DelayJobStepOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = DelayJobStepOptionsSchema.parse(options)
-      const result = await this._delayJobStep(parsedOptions)
-      return BooleanResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.delayJobStep()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = DelayJobStepOptionsSchema.parse(options)
+        const result = await this._delayJobStep(parsedOptions)
+        return BooleanResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.delayJobStep()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -580,15 +598,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   async cancelJobStep(options: CancelJobStepOptions): Promise<boolean> {
-    try {
-      await this.start()
-      const parsedOptions = CancelJobStepOptionsSchema.parse(options)
-      const result = await this._cancelJobStep(parsedOptions)
-      return BooleanResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.cancelJobStep()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = CancelJobStepOptionsSchema.parse(options)
+        const result = await this._cancelJobStep(parsedOptions)
+        return BooleanResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.cancelJobStep()')
+        throw error
+      }
+    })
   }
 
   // ============================================================================
@@ -737,17 +759,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the job, or `null` if not found
    */
   async getJobById(jobId: string): Promise<Job | null> {
-    try {
-      const parsedJobId = z.string().parse(jobId)
-      const result = await this._getJobById(parsedJobId)
-      if (result === null) {
-        return null
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedJobId = z.string().parse(jobId)
+        const result = await this._getJobById(parsedJobId)
+        if (result === null) {
+          return null
+        }
+        return JobSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobById()')
+        throw error
       }
-      return JobSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobById()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -759,14 +783,16 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
-    try {
-      const parsedOptions = GetJobStepsOptionsSchema.parse(options)
-      const result = await this._getJobSteps(parsedOptions)
-      return GetJobStepsResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobSteps()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedOptions = GetJobStepsOptionsSchema.parse(options)
+        const result = await this._getJobSteps(parsedOptions)
+        return GetJobStepsResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobSteps()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -777,14 +803,16 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to jobs result with pagination info
    */
   async getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
-    try {
-      const parsedOptions = options ? GetJobsOptionsSchema.parse(options) : undefined
-      const result = await this._getJobs(parsedOptions)
-      return GetJobsResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobs()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedOptions = options ? GetJobsOptionsSchema.parse(options) : undefined
+        const result = await this._getJobs(parsedOptions)
+        return GetJobsResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobs()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -794,17 +822,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the step, or `null` if not found
    */
   async getJobStepById(stepId: string): Promise<JobStep | null> {
-    try {
-      const parsedStepId = z.string().parse(stepId)
-      const result = await this._getJobStepById(parsedStepId)
-      if (result === null) {
-        return null
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedStepId = z.string().parse(stepId)
+        const result = await this._getJobStepById(parsedStepId)
+        if (result === null) {
+          return null
+        }
+        return JobStepSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobStepById()')
+        throw error
       }
-      return JobStepSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobStepById()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -814,17 +844,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to job status result, or `null` if not found
    */
   async getJobStatus(jobId: string): Promise<JobStatusResult | null> {
-    try {
-      const parsedJobId = z.string().parse(jobId)
-      const result = await this._getJobStatus(parsedJobId)
-      if (result === null) {
-        return null
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedJobId = z.string().parse(jobId)
+        const result = await this._getJobStatus(parsedJobId)
+        if (result === null) {
+          return null
+        }
+        return JobStatusResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobStatus()')
+        throw error
       }
-      return JobStatusResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobStatus()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -834,17 +866,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to step status result, or `null` if not found
    */
   async getJobStepStatus(stepId: string): Promise<JobStepStatusResult | null> {
-    try {
-      const parsedStepId = z.string().parse(stepId)
-      const result = await this._getJobStepStatus(parsedStepId)
-      if (result === null) {
-        return null
+    return this.#lifecycle.run(async () => {
+      try {
+        const parsedStepId = z.string().parse(stepId)
+        const result = await this._getJobStepStatus(parsedStepId)
+        if (result === null) {
+          return null
+        }
+        return JobStepStatusResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getJobStepStatus()')
+        throw error
       }
-      return JobStepStatusResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getJobStepStatus()')
-      throw error
-    }
+    })
   }
 
   /**
@@ -853,13 +887,15 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to action statistics
    */
   async getActions(): Promise<GetActionsResult> {
-    try {
-      const result = await this._getActions()
-      return GetActionsResultSchema.parse(result)
-    } catch (error) {
-      this.#logger?.error(error, 'Error in Adapter.getActions()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        const result = await this._getActions()
+        return GetActionsResultSchema.parse(result)
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.getActions()')
+        throw error
+      }
+    })
   }
 
   // ============================================================================
@@ -935,15 +971,19 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the number of jobs deleted
    */
   async pruneArchive(options: PruneArchiveOptions): Promise<number> {
-    try {
-      await this.start()
-      const parsedOptions = PruneArchiveOptionsSchema.parse(options)
-      const result = await this._pruneArchive(parsedOptions)
-      return NumberResultSchema.parse(result)
-    } catch (error) {
-      this.logger?.error(error, 'Error in Adapter.pruneArchive()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = PruneArchiveOptionsSchema.parse(options)
+        const result = await this._pruneArchive(parsedOptions)
+        return NumberResultSchema.parse(result)
+      } catch (error) {
+        this.logger?.error(error, 'Error in Adapter.pruneArchive()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -952,13 +992,17 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to void
    */
   async truncateArchive(): Promise<void> {
-    try {
-      await this.start()
-      await this._truncateArchive()
-    } catch (error) {
-      this.logger?.error(error, 'Error in Adapter.truncateArchive()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        await this._truncateArchive()
+      } catch (error) {
+        this.logger?.error(error, 'Error in Adapter.truncateArchive()')
+        throw error
+      }
+    })
   }
 
   /**
@@ -967,14 +1011,18 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to archive stats
    */
   async getArchiveStats(): Promise<ArchiveStats> {
-    try {
-      await this.start()
-      const result = await this._getArchiveStats()
-      return ArchiveStatsSchema.parse(result)
-    } catch (error) {
-      this.logger?.error(error, 'Error in Adapter.getArchiveStats()')
-      throw error
-    }
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const result = await this._getArchiveStats()
+        return ArchiveStatsSchema.parse(result)
+      } catch (error) {
+        this.logger?.error(error, 'Error in Adapter.getArchiveStats()')
+        throw error
+      }
+    })
   }
 
   // ============================================================================
@@ -1022,6 +1070,13 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `void`
    */
   protected abstract _stop(): Promise<void>
+
+  protected _canCleanup(): boolean {
+    return !this.#closed && !this.#lifecycle.closing
+  }
+
+  /** Release owned resources after database cleanup, including when cleanup fails. */
+  protected async _close(): Promise<void> {}
 
   /**
    * Send a notification event.

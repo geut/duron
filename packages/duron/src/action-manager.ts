@@ -5,6 +5,7 @@ import type { Logger } from 'pino'
 import { ActionJob } from './action-job.js'
 import type { Action } from './action.js'
 import type { Adapter, Job } from './adapters/adapter.js'
+import { lifecycleFor } from './lifecycle.js'
 
 export interface ActionManagerOptions<TAction extends Action<any, any, any>> {
   action: TAction
@@ -51,11 +52,11 @@ export class ActionManager<TAction extends Action<any, any, any>> {
 
     // Create fastq queue with action concurrency limit
     this.#queue = fastq.promise(async (job: Job) => {
-      if (this.#stopped) {
+      if (this.#stopped || !lifecycleFor(this.#database).accepting) {
         return
       }
 
-      await this.#executeJob(job)
+      await lifecycleFor(this.#database).run(() => this.#executeJob(job))
     }, this.#concurrencyLimit)
   }
 

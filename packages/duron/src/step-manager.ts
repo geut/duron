@@ -40,6 +40,7 @@ import {
   serializeError,
   UnhandledChildStepsError,
 } from './errors.js'
+import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
 
 /**
@@ -302,6 +303,7 @@ export class StepManager {
   #jobId: string
   #actionName: string
   #stepStore: StepStore
+  #lifecycle: Lifecycle
   #tracer: Tracer
   #queue: fastq.queueAsPromised<TaskStep, any>
   #logger: Logger
@@ -331,6 +333,7 @@ export class StepManager {
     this.#logger = options.logger
     this.#tracer = options.tracer
     this.#stepStore = new StepStore(options.adapter)
+    this.#lifecycle = lifecycleFor(options.adapter)
     this.#queue = fastq.promise(async (task: TaskStep) => {
       // Create composite key: name + parentStepId (allows same name under different parents)
       const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
@@ -338,13 +341,15 @@ export class StepManager {
         throw new StepAlreadyExecutedError(task.name, this.#jobId, this.#actionName)
       }
       this.#historySteps.add(stepKey)
-      return this.#executeStep(
-        task.name,
-        task.cb,
-        task.options,
-        task.abortSignal,
-        task.parentStepId,
-        task.parallel,
+      return this.#lifecycle.run(() =>
+        this.#executeStep(
+          task.name,
+          task.cb,
+          task.options,
+          task.abortSignal,
+          task.parentStepId,
+          task.parallel,
+        ),
       )
     }, options.concurrencyLimit)
   }
@@ -657,7 +662,20 @@ export class StepManager {
         const spanContext = currentStepSpan
           ? trace.setSpan(context.active(), currentStepSpan)
           : context.active()
-        const callbackPromise = context.with(spanContext, () => cb(stepContext))
+        if (!this.#lifecycle.accepting) {
+          throw new ActionCancelError(this.#actionName, this.#jobId)
+        }
+        stepSignal.throwIfAborted()
+        const callbackPromise = this.#lifecycle.run(() =>
+          context.with(spanContext, () => {
+            // Recheck at actual invocation, after the ledger's queued continuation.
+            if (!this.#lifecycle.accepting) {
+              throw new ActionCancelError(this.#actionName, this.#jobId)
+            }
+            stepSignal.throwIfAborted()
+            return cb(stepContext)
+          }),
+        )
 
         let result: any = null
         let aborted = false

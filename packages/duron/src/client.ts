@@ -832,7 +832,7 @@ export class Client<
 
   /**
    * Get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Includes job output, but not step information.
    *
    * @param options - Query options including pagination, filters, and sort
    * @returns Promise resolving to jobs result with pagination info

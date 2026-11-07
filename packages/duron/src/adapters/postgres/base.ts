@@ -1,4 +1,17 @@
-import { and, between, desc, eq, gt, gte, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import {
+  type SQL,
+  and,
+  between,
+  eq,
+  gt,
+  gte,
+  ilike,
+  inArray,
+  isNull,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm'
 import type { PgAsyncDatabase, PgColumn } from 'drizzle-orm/pg-core'
 import type { AnyRelations } from 'drizzle-orm/relations'
 
@@ -1678,152 +1691,125 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
-   * Internal method to get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Get globally ordered matching jobs, including output but not steps.
+   * Only the requested page payload and a separate count return from the database;
+   * this does not bound database filtering/sorting work or provide a shared snapshot.
    */
   protected async _getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
     const page = options?.page ?? 1
     const pageSize = options?.pageSize ?? 10
     const filters = options?.filters ?? {}
 
-    // Determine which table(s) to query based on status filter
-    const activeStatuses = [JOB_STATUS_CREATED, JOB_STATUS_ACTIVE]
     const archiveStatuses = [JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED]
     const statusFilter = filters.status
     const statuses = Array.isArray(statusFilter) ? statusFilter : statusFilter ? [statusFilter] : []
-
-    const queryActive =
-      statuses.length === 0 || statuses.some((s) => (activeStatuses as string[]).includes(s))
     const queryArchive =
       statuses.length === 0 || statuses.some((s) => (archiveStatuses as string[]).includes(s))
 
-    // Query active table
-    let activeJobs: any[] = []
-    let activeTotal = 0
-    if (queryActive) {
-      const jobsTable = this.tables.jobsActiveTable
-      const where = this._buildJobsWhereClause(filters)
-      activeTotal = await this.db.$count(jobsTable, where)
+    // Active storage can contain every status after a false time-travel restoration.
+    const activeTable = this.tables.jobsActiveTable
+    const archiveTable = this.tables.jobsArchiveTable
+    const activeWhere = this._buildJobsWhereClause(filters)
+    const archiveWhere = this._buildArchiveJobsWhereClause(filters)
+    const selectJobs = (
+      table: Schema['jobsActiveTable'] | Schema['jobsArchiveTable'],
+      where: SQL | undefined,
+    ) =>
+      this.db
+        .select({
+          id: table.id,
+          actionName: table.action_name,
+          groupKey: table.group_key,
+          description: table.description,
+          input: table.input,
+          output: table.output,
+          error: table.error,
+          status: table.status,
+          timeoutMs: table.timeout_ms,
+          expiresAt: table.expires_at,
+          startedAt: table.started_at,
+          finishedAt: table.finished_at,
+          createdAt: table.created_at,
+          updatedAt: table.updated_at,
+          concurrencyLimit: table.concurrency_limit,
+          concurrencyStepLimit: table.concurrency_step_limit,
+          clientId: table.client_id,
+          durationMs: sql<number | null>`
+        CASE WHEN ${table.started_at} IS NOT NULL AND ${table.finished_at} IS NOT NULL
+          THEN EXTRACT(EPOCH FROM (${table.finished_at} - ${table.started_at})) * 1000
+          ELSE NULL END
+      `.as('duration_ms'),
+        })
+        .from(table)
+        .where(where)
 
-      if (activeTotal > 0) {
-        const durationMs = sql<number | null>`
-          CASE
-            WHEN ${jobsTable.started_at} IS NOT NULL AND ${jobsTable.finished_at} IS NOT NULL
-            THEN EXTRACT(EPOCH FROM (${jobsTable.finished_at} - ${jobsTable.started_at})) * 1000
-            ELSE NULL
-          END
-        `.as('duration_ms')
+    const active = selectJobs(activeTable, activeWhere)
+    const matching = (
+      queryArchive ? active.unionAll(selectJobs(archiveTable, archiveWhere)) : active
+    ).as('matching_jobs')
+    const activeIds = this.db.select({ id: activeTable.id }).from(activeTable).where(activeWhere)
+    const matchingIds = (
+      queryArchive
+        ? activeIds.unionAll(
+            this.db.select({ id: archiveTable.id }).from(archiveTable).where(archiveWhere),
+          )
+        : activeIds
+    ).as('matching_job_ids')
 
-        activeJobs = await this.db
-          .select({
-            id: jobsTable.id,
-            actionName: jobsTable.action_name,
-            groupKey: jobsTable.group_key,
-            description: jobsTable.description,
-            input: jobsTable.input,
-            output: jobsTable.output,
-            error: jobsTable.error,
-            status: jobsTable.status,
-            timeoutMs: jobsTable.timeout_ms,
-            expiresAt: jobsTable.expires_at,
-            startedAt: jobsTable.started_at,
-            finishedAt: jobsTable.finished_at,
-            createdAt: jobsTable.created_at,
-            updatedAt: jobsTable.updated_at,
-            concurrencyLimit: jobsTable.concurrency_limit,
-            concurrencyStepLimit: jobsTable.concurrency_step_limit,
-            clientId: jobsTable.client_id,
-            durationMs,
-          })
-          .from(jobsTable)
-          .where(where)
-          .orderBy(desc(jobsTable.created_at))
-          .limit(pageSize)
-          .offset((page - 1) * pageSize)
-      }
-    }
-
-    // Query archive table
-    let archiveJobs: any[] = []
-    let archiveTotal = 0
-    if (queryArchive) {
-      const archiveTable = this.tables.jobsArchiveTable
-      // Build where clause for archive (similar to active but using archive table)
-      const archiveWhere = this._buildArchiveJobsWhereClause(filters)
-      archiveTotal = await this.db.$count(archiveTable, archiveWhere)
-
-      if (archiveTotal > 0) {
-        const durationMs = sql<number | null>`
-          CASE
-            WHEN ${archiveTable.started_at} IS NOT NULL AND ${archiveTable.finished_at} IS NOT NULL
-            THEN EXTRACT(EPOCH FROM (${archiveTable.finished_at} - ${archiveTable.started_at})) * 1000
-            ELSE NULL
-          END
-        `.as('duration_ms')
-
-        archiveJobs = await this.db
-          .select({
-            id: archiveTable.id,
-            actionName: archiveTable.action_name,
-            groupKey: archiveTable.group_key,
-            description: archiveTable.description,
-            input: archiveTable.input,
-            output: archiveTable.output,
-            error: archiveTable.error,
-            status: archiveTable.status,
-            timeoutMs: archiveTable.timeout_ms,
-            expiresAt: archiveTable.expires_at,
-            startedAt: archiveTable.started_at,
-            finishedAt: archiveTable.finished_at,
-            createdAt: archiveTable.created_at,
-            updatedAt: archiveTable.updated_at,
-            concurrencyLimit: archiveTable.concurrency_limit,
-            concurrencyStepLimit: archiveTable.concurrency_step_limit,
-            clientId: archiveTable.client_id,
-            durationMs,
-          })
-          .from(archiveTable)
-          .where(archiveWhere)
-          .orderBy(desc(archiveTable.created_at))
-          .limit(pageSize)
-          .offset((page - 1) * pageSize)
-      }
-    }
-
-    // Combine results
-    const allJobs = [...activeJobs, ...archiveJobs]
-    const total = activeTotal + archiveTotal
-
-    // Sort combined results
+    // A separate scalar count survives empty pages. This does not add a shared snapshot.
+    const [count] = await this.db
+      .select({ total: sql<number>`count(*)`.mapWith(Number) })
+      .from(matchingIds)
     const sortInput = options?.sort ?? { field: 'startedAt', order: 'desc' }
     const sorts = Array.isArray(sortInput) ? sortInput : [sortInput]
-
-    allJobs.sort((a, b) => {
-      for (const sort of sorts) {
-        const field = sort.field
-        const order = sort.order.toUpperCase() === 'ASC' ? 1 : -1
-        const aVal = a[field]
-        const bVal = b[field]
-
-        if (aVal === null && bVal === null) continue
-        if (aVal === null) return order
-        if (bVal === null) return -order
-
-        if (aVal < bVal) return -order
-        if (aVal > bVal) return order
+    const order = sorts.map((sort) => {
+      const column = matching[sort.field === 'duration' ? 'durationMs' : sort.field]
+      let key = sql`${column}`
+      if (sort.field === 'description' || sort.field === 'actionName' || sort.field === 'status') {
+        // SQL locale/code-point order differs from JS UTF-16 lexical order. Decode explicitly
+        // converted UTF8 bytes, then emit BMP units or surrogate pairs without installing a function.
+        key = sql`CASE WHEN ${column} IS NULL THEN NULL ELSE ARRAY(
+          SELECT unit FROM generate_series(1, char_length(${column})) AS positions(pos)
+          CROSS JOIN LATERAL (
+            SELECT convert_to(substr(${column}, positions.pos, 1), 'UTF8') AS bytes
+          ) AS encoded
+          CROSS JOIN LATERAL (SELECT CASE octet_length(bytes)
+            WHEN 1 THEN get_byte(bytes, 0)
+            WHEN 2 THEN (get_byte(bytes, 0) - 192) * 64 + get_byte(bytes, 1) - 128
+            WHEN 3 THEN (get_byte(bytes, 0) - 224) * 4096
+              + (get_byte(bytes, 1) - 128) * 64 + get_byte(bytes, 2) - 128
+            WHEN 4 THEN (get_byte(bytes, 0) - 240) * 262144
+              + (get_byte(bytes, 1) - 128) * 4096
+              + (get_byte(bytes, 2) - 128) * 64 + get_byte(bytes, 3) - 128
+          END AS codepoint) AS decoded
+          CROSS JOIN LATERAL unnest(CASE WHEN codepoint < 65536 THEN ARRAY[codepoint]
+            ELSE ARRAY[55296 + ((codepoint - 65536) / 1024),
+                       56320 + ((codepoint - 65536) % 1024)] END)
+            WITH ORDINALITY AS units(unit, ordinal)
+          ORDER BY positions.pos, units.ordinal
+        ) END`
+      } else if (
+        sort.field === 'createdAt' ||
+        sort.field === 'startedAt' ||
+        sort.field === 'finishedAt' ||
+        sort.field === 'expiresAt'
+      ) {
+        // Match the selected timestamp's ORM Date precision, including before the epoch.
+        key = sql`date_trunc('milliseconds', ${column})`
+      } else if (sort.field === 'duration') {
+        // The public duration is a Number, so SQL-only extra precision must not break its ties.
+        key = sql`${column}::double precision`
       }
-      return 0
+      return sql`${key} ${sql.raw(sort.order === 'asc' ? 'ASC NULLS LAST' : 'DESC NULLS FIRST')}`
     })
+    const jobs = await this.db
+      .select()
+      .from(matching)
+      .orderBy(...order, sql`${matching.id} ASC`)
+      .offset((page - 1) * pageSize)
+      .limit(pageSize)
 
-    // Apply pagination
-    const paginatedJobs = allJobs.slice(0, pageSize)
-
-    return {
-      jobs: paginatedJobs,
-      total,
-      page,
-      pageSize,
-    }
+    return { jobs, total: count!.total, page, pageSize }
   }
 
   /**

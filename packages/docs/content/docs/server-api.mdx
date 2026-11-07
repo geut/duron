@@ -176,12 +176,24 @@ Authenticate and receive JWT tokens.
 
 #### `GET /jobs`
 
-Get jobs with pagination, filtering, and sorting.
+Get matching jobs from active and archive storage with global sorting and pagination.
+Job records include input, output, and error, but not steps. Restored terminal jobs
+remain visible under their status filters.
+
+SQL adapters apply sort keys in the supplied order, followed by job ID ascending for
+ties. The default sort is `startedAt:desc`. Nulls sort last ascending and first
+descending; text follows JavaScript UTF-16 lexical order, dates use public millisecond
+precision, and `duration` sorts numeric `durationMs`.
+
+`total` includes all matching jobs even when the page is empty. Count and page are
+separate queries, not a method-wide or cross-request snapshot. At most `pageSize`
+job payloads return from the database; payload size, database work, and latency are
+not bounded by this limit.
 
 **Query Parameters:**
 
 - `page` - Page number (default: 1)
-- `pageSize` - Items per page (default: 20, max: 1000)
+- `pageSize` - Items per page (default: 10, max: 1000)
 - `fStatus` - Filter by status (comma-separated or multiple params)
 - `fActionName` - Filter by action name (comma-separated or multiple params)
 - `fGroupKey` - Filter by group key (comma-separated or multiple params)
@@ -202,30 +214,36 @@ Get jobs with pagination, filtering, and sorting.
 GET /api/jobs?page=1&pageSize=20&fStatus=active,completed&sort=createdAt:desc
 ```
 
-**Response:**
+**Response:** `{ jobs, total, page, pageSize }`. Timestamps are serialized as ISO
+strings (or `null` for nullable timestamps); `durationMs` is a number or `null`.
 
 ```json
 {
-  "data": [
+  "jobs": [
     {
       "id": "uuid",
       "actionName": "sendEmail",
+      "groupKey": "user-123",
       "description": "Send email to user@example.com",
       "status": "completed",
       "input": { "to": "user@example.com" },
       "output": { "success": true },
-      "createdAt": "2024-01-01T00:00:00Z",
-      "startedAt": "2024-01-01T00:00:01Z",
-      "finishedAt": "2024-01-01T00:00:05Z",
-      "updatedAt": "2024-01-01T00:00:05Z"
+      "error": null,
+      "timeoutMs": 60000,
+      "expiresAt": "2024-01-01T00:01:01.000Z",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "startedAt": "2024-01-01T00:00:01.000Z",
+      "finishedAt": "2024-01-01T00:00:05.000Z",
+      "updatedAt": "2024-01-01T00:00:05.000Z",
+      "concurrencyLimit": 1,
+      "concurrencyStepLimit": 1,
+      "clientId": "worker-1",
+      "durationMs": 4000
     }
   ],
-  "pagination": {
-    "page": 1,
-    "pageSize": 20,
-    "total": 100,
-    "totalPages": 5
-  }
+  "page": 1,
+  "pageSize": 20,
+  "total": 100
 }
 ```
 

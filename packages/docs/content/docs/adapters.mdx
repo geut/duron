@@ -66,6 +66,40 @@ const client = duron({
 })
 ```
 
+## Archive retention
+
+Retention is opt-in for both adapters. Without `pruneArchive`, the adapter creates no prune timer or PostgreSQL lock client.
+
+```ts
+const adapter = postgresAdapter({
+  connection: process.env.DATABASE_URL!,
+  pruneArchive: {
+    olderThan: '7d',
+    intervalMs: 60_000,
+    batchSize: 1000, // Default
+    maxBatches: 100, // Default per pass
+  },
+})
+```
+
+The scheduler attempts a pass immediately during startup, then at the configured interval. A tick skips if the previous acquisition, prune hook or unlock is still pending; skipped ticks are not queued. A contended lock also skips that pass. A prune error followed by a successful unlock is logged and permits the next normal tick. `lastPrunedAt` records successful scheduled hook completion, not successful unlock or proof of coordination.
+
+### PostgreSQL ownership and scope
+
+An opted-in adapter owns one additional, max-one postgres.js client for coordination. It first performs an ordinary read-only backend-identity query, then reserves that same ready backend once for the scheduler lifetime. Initial driver setup attempts are permitted only while that first bootstrap is pending. After bootstrap succeeds, coordination never reconnects or replaces the session. Each pass acquires session-level advisory key `42` and must receive a true unlock; the reservation is not returned between passes.
+
+Key `42` coordinates **across schemas in the same database**, not just one Duron schema. Separate databases do not contend. Avoid using this advisory key for unrelated application locks. DELETEs still run on the adapter's original query pool, including when that pool has `max: 1`. Custom `_pruneArchive` overrides remain in the dispatch path and can delegate to `super._pruneArchive`.
+
+Observed session loss, uncertain/malformed coordination results, or false/rejected unlock retires scheduling for that adapter and attempts to close only its isolated lock client. It does not replace the client, replay pruning or close the normal query/listener resources. PGLite instead coordinates locally on its existing engine: a coordination fault retires scheduling without closing that shared engine until normal adapter shutdown. This is not an independent-engine or multiprocess isolation guarantee.
+
+### Manual pruning and failure limits
+
+`adapter.pruneArchive({ olderThan, batchSize, maxBatches })` remains outside scheduled coordination. Manual calls can overlap a scheduled pass or one another. `olderThan` accepts a duration string, a `Date`, or an absolute timestamp in milliseconds; rows with `finished_at` strictly before the cutoff are eligible. The returned count is the number of deleted jobs. Batches commit independently: a later failure does not roll back an earlier committed DELETE, and the library does not replay an issued DELETE. Future normal ticks can prune rows that remain eligible. Manual calls do not update the scheduled `lastPrunedAt` value.
+
+**Exclusion requires a healthy coordination session.** After its loss, another scheduler can acquire the lock while an already-issued DELETE continues on the old owner's query pool. Observed loss gates subsequent library-controlled scheduled SQL, but it does not cancel issued SQL or arbitrary override code. There is no fencing, rollback, instantaneous loss detection, or failure-proof mutual exclusion promise, and no ordinary prune SQL/pass deadline.
+
+Stop clears the timer immediately and uses the shared lifecycle's startup-settlement, admitted-work, database-cleanup and owned-close budgets. Healthy final cleanup returns the reservation once after settled work and confirmed unlock, then closes the isolated client. Uncertain ownership is not returned as reusable. A pending/rejected return cannot consume the independent close opportunity; a stop that joins an existing fault close does not restart its five-second observer. Observer expiry and fulfilled driver `end()` alone are not proof of physical release. Incomplete cleanup remains reported and tracked for later safe completion rather than being canceled or silently declared successful.
+
 ## Database Schema
 
 Duron creates the following tables in your database:

@@ -8,6 +8,7 @@ import type { Options as PostgresOptions } from 'postgres'
 import { lifecycleFor } from '../../lifecycle.js'
 
 import { type AdapterOptions, PostgresBaseAdapter } from './base.js'
+import { PostgresPruneLock } from './prune-lock.js'
 import type createSchema from './schema.js'
 
 // Only the table entries (exclude the `schema` PgSchema object)
@@ -29,6 +30,23 @@ export type DB = ReturnType<typeof drizzle<ReturnType<typeof defineRelations<Dri
  * @template Options - The adapter options type
  */
 export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any> | string> {
+  private pruneLock: PostgresPruneLock | undefined
+
+  protected override _acquirePruneLock(): Promise<boolean> {
+    this.pruneLock ??= new PostgresPruneLock(this.connection, lifecycleFor(this), (error) =>
+      this._retirePruning(error),
+    )
+    return this.pruneLock.acquire()
+  }
+
+  protected override async _releasePruneLock(): Promise<void> {
+    await this.pruneLock?.release()
+  }
+
+  protected override async _closePruneLock(): Promise<void> {
+    await this.pruneLock?.faultClose()
+  }
+
   /**
    * Initialize the database connection and Drizzle instance.
    */

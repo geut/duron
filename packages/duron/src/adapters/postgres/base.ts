@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   type SQL,
   and,
@@ -26,7 +28,7 @@ import {
   STEP_STATUS_COMPLETED,
   STEP_STATUS_FAILED,
 } from '../../constants.js'
-import { lifecycleFor } from '../../lifecycle.js'
+import { lifecycleFor, throwLifecycleErrors } from '../../lifecycle.js'
 import {
   Adapter,
   type ArchiveStats,
@@ -97,6 +99,11 @@ export abstract class PostgresBaseAdapter<
 
   // Scheduler state
   private pruneTimer: ReturnType<typeof setInterval> | null = null
+  private pruneRunning = false
+  private pruneRetired = false
+  private pruneCoordinationErrors: unknown[] = []
+  private pruneFaultClose: Promise<void> | undefined
+  private readonly scheduledPrune = new AsyncLocalStorage<boolean>()
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
   private initialized = false
@@ -133,6 +140,9 @@ export abstract class PostgresBaseAdapter<
   protected abstract _initDb(): void
 
   protected _assertSql(): void {
+    if (this.scheduledPrune.getStore() && this.pruneRetired) {
+      throw new Error('Scheduled prune coordination is retired')
+    }
     lifecycleFor(this).assertContinuation()
     if (!this._canCleanup()) throw new Error('Lifecycle SQL resources are unavailable')
   }
@@ -323,16 +333,52 @@ export abstract class PostgresBaseAdapter<
   // Scheduler Methods
   // ============================================================================
 
-  /**
-   * Generate a consistent advisory lock key from the schema name.
-   */
-  /**
-   * Returns a fixed advisory lock key for the prune scheduler.
-   * Uses a fixed key (42) since Duron is a single-schema system.
-   * Multiple schemas would each get their own lock via the schema-prefixed table names.
-   */
-  private _advisoryLockKey(): number {
-    return 42
+  /** Scheduled pruning coordinates across schemas in the same database. */
+  protected async _acquirePruneLock(): Promise<boolean> {
+    const result = await this.db.execute(sql`SELECT pg_try_advisory_lock(42) AS acquired`)
+    const rows = this._map(result)
+    if (rows.length !== 1 || typeof rows[0]?.acquired !== 'boolean') {
+      throw new Error('Malformed scheduled prune acquisition result')
+    }
+    return rows[0].acquired
+  }
+
+  protected async _releasePruneLock(): Promise<void> {
+    const result = await this.db.execute(sql`SELECT pg_advisory_unlock(42) AS released`)
+    const rows = this._map(result)
+    if (rows.length !== 1 || rows[0]?.released !== true) {
+      throw new Error('False or malformed scheduled prune unlock result')
+    }
+  }
+
+  protected _retirePruning(error: unknown): void {
+    this.pruneCoordinationErrors.push(error)
+    this.pruneRetired = true
+    this._stopScheduler()
+    if (!lifecycleFor(this).accepting) return
+    // The hook uses the other query pool and may remain pending indefinitely.
+    // Start isolated cleanup now; retain this observer's outcome for the pass's
+    // ordered error report instead of replacing it with a later cached success.
+    const closing = (this.pruneFaultClose ??= this._closePruneLock())
+    if (this.pruneRunning) {
+      void closing.catch(() => undefined)
+    } else {
+      void closing
+        .catch((closeError) => {
+          throw new AggregateError(
+            [error, closeError],
+            'Prune coordination and isolated close failed',
+          )
+        })
+        .then(
+          () => this.logger?.error(error, 'Scheduled prune coordination retired'),
+          (failure) => this.logger?.error(failure, 'Scheduled prune coordination retired'),
+        )
+    }
+  }
+
+  protected async _closePruneLock(): Promise<void> {
+    // PGLite has no isolated resource: its engine stays available until normal stop.
   }
 
   /**
@@ -344,35 +390,65 @@ export abstract class PostgresBaseAdapter<
     if (!config || !lifecycle.accepting) return
 
     const run = () => {
-      if (!lifecycle.accepting) return Promise.resolve()
-      return lifecycle.run(async () => {
-        try {
-          // Try to acquire advisory lock
-          const lockResult = await this.db.execute<{ pg_try_advisory_lock: boolean }>(
-            sql`SELECT pg_try_advisory_lock(${this._advisoryLockKey()})`,
-          )
-
-          if (!lockResult[0]?.pg_try_advisory_lock) {
-            this.logger?.debug('Another process holds the prune lock, skipping')
-            return
-          }
-
+      if (!lifecycle.accepting || this.pruneRetired || this.pruneRunning) return Promise.resolve()
+      this.pruneRunning = true
+      return lifecycle
+        .run(async () => {
+          const coordinationStart = this.pruneCoordinationErrors.length
+          const pruneErrors: unknown[] = []
+          let acquired = false
           try {
-            this.logger?.info('Running scheduled archive prune')
-            const deleted = await this._pruneArchive({
-              olderThan: config.olderThan,
-              batchSize: config.batchSize,
-              maxBatches: config.maxBatches,
-            })
-            this.lastPrunedAt = new Date()
-            this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
-          } finally {
-            await this.db.execute(sql`SELECT pg_advisory_unlock(${this._advisoryLockKey()})`)
+            acquired = await this._acquirePruneLock()
+          } catch (error) {
+            this._retirePruning(error)
           }
-        } catch (error) {
-          this.logger?.error(error, 'Error in prune scheduler')
-        }
-      })
+          if (acquired) {
+            try {
+              // A late acquisition must not start a hook after stop or loss.
+              if (lifecycle.accepting && !this.pruneRetired) {
+                const deleted = await this.scheduledPrune.run(true, () =>
+                  this._pruneArchive({
+                    olderThan: config.olderThan,
+                    batchSize: config.batchSize,
+                    maxBatches: config.maxBatches,
+                  }),
+                )
+                this.lastPrunedAt = new Date()
+                this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
+              }
+            } catch (error) {
+              pruneErrors.push(error)
+            } finally {
+              try {
+                await this._releasePruneLock()
+              } catch (error) {
+                this._retirePruning(error)
+              }
+            }
+          }
+          const closeErrors: unknown[] = []
+          // Observe a started fault close even if stop has since quiesced the
+          // adapter. Positive resource release does not erase its earlier error.
+          if (this.pruneFaultClose || (this.pruneRetired && lifecycle.accepting)) {
+            try {
+              await (this.pruneFaultClose ??= this._closePruneLock())
+            } catch (error) {
+              closeErrors.push(error)
+            }
+          }
+          throwLifecycleErrors(
+            [
+              ...pruneErrors,
+              ...this.pruneCoordinationErrors.slice(coordinationStart),
+              ...closeErrors,
+            ],
+            'Scheduled prune failed: prune first, then coordination/release/close failures',
+          )
+        })
+        .catch((error) => this.logger?.error(error, 'Error in prune scheduler'))
+        .finally(() => {
+          this.pruneRunning = false
+        })
     }
 
     // Run immediately on start, then on interval

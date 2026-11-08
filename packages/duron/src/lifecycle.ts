@@ -49,6 +49,23 @@ class CleanupObligation {
   done = false
   pending: Promise<void> | null = null
   failure: { error: unknown } | null = null
+  #earlyCloseBudget: ShutdownBudget | null = null
+
+  get closingIndependently(): boolean {
+    return this.#earlyCloseBudget !== null
+  }
+
+  // An isolated resource can close before global shutdown. The raw attempt stays
+  // in this same ledger; a later stop observes its original deadline, not a new one.
+  observeEarlyClose(): Promise<void> {
+    this.#earlyCloseBudget ??= new ShutdownBudget(this.phase)
+    return this.observe()
+  }
+
+  observe(): Promise<void> {
+    const work = this.attempt()
+    return this.#earlyCloseBudget && !this.done ? this.#earlyCloseBudget.observe(work) : work
+  }
 
   constructor(
     readonly name: string,
@@ -151,7 +168,8 @@ export class Lifecycle {
   }
   get closing(): boolean {
     for (const task of this.#obligations) {
-      if (task.phase === 'owned close' && task.pending && !task.done) return true
+      if (task.phase === 'owned close' && task.pending && !task.done && !task.closingIndependently)
+        return true
     }
     return false
   }
@@ -323,7 +341,7 @@ export class Lifecycle {
       this.#phase = phase
       const budget = new ShutdownBudget(phase)
       const work = obligations.map((task) =>
-        this.#inContext('cleanup', () => task.attempt()).catch((error: unknown) => {
+        this.#inContext('cleanup', () => task.observe()).catch((error: unknown) => {
           failures.push({ error, phase, obligation: task.name })
         }),
       )

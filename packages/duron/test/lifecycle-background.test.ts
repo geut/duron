@@ -1,16 +1,13 @@
 import { describe, expect, it } from 'bun:test'
 
-import type { SQL } from 'drizzle-orm'
-
 import { Client } from '../src/client.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
 type BackgroundProbe = Adapter & {
   _close: () => Promise<void>
+  _acquirePruneLock: () => Promise<boolean>
   db: {
-    execute: (query: SQL) => Promise<unknown>
-    dialect: { sqlToQuery: (query: SQL) => { sql: string } }
     $client: {
       closed?: boolean
       close?: () => Promise<void>
@@ -87,7 +84,7 @@ for (const factory of [
         })
         const adapter = instance.adapter as BackgroundProbe
         adapter.setId(`prune-${name}`)
-        const execute = adapter.db.execute.bind(adapter.db)
+        const acquire = adapter._acquirePruneLock.bind(adapter)
         const close = adapter._close.bind(adapter)
         const entered = Promise.withResolvers<void>()
         const release = Promise.withResolvers<void>()
@@ -97,12 +94,9 @@ for (const factory of [
         let stopped: Promise<boolean> | undefined
         // A labelled callback hold AFTER the native lock query settled. This does
         // not claim new prune-lock correctness or cancel an already-issued query.
-        adapter.db.execute = async (query) => {
-          const result = await execute(query)
-          if (
-            adapter.db.dialect.sqlToQuery(query).sql.includes('pg_try_advisory_lock') &&
-            ++lockCalls === target
-          ) {
+        adapter._acquirePruneLock = async () => {
+          const result = await acquire()
+          if (++lockCalls === target) {
             entered.resolve()
             await release.promise
           }
@@ -136,7 +130,7 @@ for (const factory of [
           if (timer !== undefined) clearTimeout(timer)
           release.resolve()
           await stopped?.catch(() => undefined)
-          adapter.db.execute = execute
+          adapter._acquirePruneLock = acquire
           adapter._close = close
           await adapter.stop().catch(() => undefined)
           const driver = adapter.db.$client

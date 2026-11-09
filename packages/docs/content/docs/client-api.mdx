@@ -88,9 +88,25 @@ const client = duron({
 }
 ```
 
+### `waitReadTimeout`
+
+**Optional.** One elapsed budget in milliseconds per admitted wait-result read chain. Defaults to `5000`. Values must be integers from `1` through `2,147,483,647`; zero, fractions, nonnumeric values and disable values are rejected.
+
+The budget starts when a chain takes an actual slot, **not** while it waits in the Client FIFO. It covers pool acquisition, status/detail and active/archive reads, processing, and cleanup observation without resetting between stages. Initial participants settle `null` on expiry; established waiters remain pending. Late results are discarded, but actual capacity remains occupied until the underlying work and transaction cleanup settle.
+
+Built-in PostgreSQL wait reads use a transaction-bound database context with READ COMMITTED isolation and a transaction-local remaining `statement_timeout`, preserving stricter inherited settings. Ordinary public reads and unrelated operations keep their settings. Pool waiting, initial setup, transport and rollback can outlast the observer; there is no active cancellation, reconnect, replacement client, or mutation replay. Transaction/setup round trips have overhead; no zero-cost or hard end-to-end deadline is promised.
+
+Custom Client/Adapter read overrides remain real calls and may use an observation-only fallback. Their arbitrary internal SQL/JavaScript is not physically bounded by this option. PGLite has observer/continuation accounting, not PostgreSQL execution-timeout parity; synchronous WASM can delay timers. A blocked event loop can delay all observer/caller cancellation.
+
+```ts
+const client = new Client({ database, waitReadTimeout: 3000 })
+```
+
 ### `pullInterval`
 
-**Optional.** Interval in milliseconds between pull operations. Defaults to `5000`.
+**Optional.** Interval in milliseconds between worker pull operations, and the cadence and error cooldown for pending-wait reconciliation in every sync mode. Defaults to `5000`. Wait reconciliation also runs without actions and with `syncPattern: false`; it never fetches or executes jobs.
+
+For wait scheduling only, a positive finite interval is floored and clamped to `1–2,147,483,647`; other accepted values use `5000`. Existing worker option validation and cadence are unchanged.
 
 ```ts
 {
@@ -555,7 +571,9 @@ const status = await client.getJobStepStatus(stepId)
 
 ### `waitForJob(jobId, options?)`
 
-Wait for a job to change status by subscribing to job-status-changed events. When the job status changes, the job is fetched and returned. This method uses a shared event listener, so multiple concurrent calls are efficient.
+Wait for a readable **completed**, **failed**, or **cancelled** job result. Shared notification hints provide a fast path; while waits remain registered, an independent Client loop also checks retained results at `pullInterval`. Lost hints and recovery-produced terminal failures do not require a worker fetch or a fresh notification.
+
+Initial and periodic checks read lightweight status before terminal detail. Hints request detail directly. Returned detail must itself be terminal: a stale hint or earlier terminal status is not sufficient after time travel.
 
 ```ts
 const job = await client.waitForJob(jobId)
@@ -564,10 +582,10 @@ const job = await client.waitForJob(jobId)
 **Parameters:**
 
 - `jobId` - The ID of the job to wait for
-- `options.timeout` - Optional timeout in milliseconds. If the job status doesn't change within this time, the promise resolves to `null`. Defaults to no timeout (waits indefinitely).
+- `options.timeout` - Optional caller waiting timeout in milliseconds. Expiry resolves this waiter to `null`; omission means no caller timeout. This is separate from the Client's `waitReadTimeout`.
 - `options.signal` - Optional AbortSignal to cancel waiting. If aborted, the promise resolves to `null`.
 
-**Returns:** Promise resolving to the job when its status changes, or `null` if timeout or aborted
+**Returns:** A terminal result containing `id`, `actionName`, `status`, `groupKey`, `description`, `input`, `output`, and `error`. Returns `null` on caller timeout/abort, stop, initial-check failure/expiry, or missing detail after a terminal status/hint. `null` does not mean the job failed.
 
 **Example:**
 
@@ -588,9 +606,12 @@ controller.abort()
 
 **Notes:**
 
-- If the job is already in a terminal state (completed, failed, or cancelled), the method returns immediately without waiting.
-- Multiple concurrent `waitForJob` calls for the same job share a single event listener for efficiency.
-- The method automatically cleans up event listeners and timeouts when the promise resolves.
+- Already-terminal jobs still require a successful admitted read. Missing/nonterminal status keeps the wait pending. Established waiters survive later read failures and retry after a `pullInterval` cooldown; expired reads start their cooldown only after actual settlement.
+- Waiters share a listener and bounded FIFO read scheduling, not cancellation. Cancelling one waiter leaves siblings registered. A waiter arriving after a read starts cannot receive that read's result.
+- Each periodic pass considers at most ten IDs in round-robin order. Initial/hint checks share a four-actual-chain limit and one chain per ID. No waits means no periodic wait timer. These are work bounds, not completion or query-rate guarantees.
+- Expired results are discarded. Caller cancellation and read-observer expiry do **not** cancel SQL or release actual capacity. Four unresolved chains can block all further checks, including queued initial reads.
+- Retained results must remain readable long enough to be observed. Pruned output cannot be reconstructed; there is no stronger SQL snapshot or execution-generation guarantee.
+- Stop settles pending waits locally and drains actual reads/transaction cleanup under the existing shared five-second drain budget. `waitReadTimeout` does not extend or reset any lifecycle phase.
 
 ### `getActions()`
 

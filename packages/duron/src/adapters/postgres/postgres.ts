@@ -1,11 +1,13 @@
 import { join } from 'node:path'
 
+import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
 import type { Options as PostgresOptions } from 'postgres'
 
 import { lifecycleFor } from '../../lifecycle.js'
+import type { WaitReadBudget } from '../../wait-read.js'
 
 import { type AdapterOptions, PostgresBaseAdapter } from './base.js'
 import { PostgresPruneLock } from './prune-lock.js'
@@ -31,6 +33,46 @@ export type DB = ReturnType<typeof drizzle<ReturnType<typeof defineRelations<Dri
  */
 export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any> | string> {
   private pruneLock: PostgresPruneLock | undefined
+
+  protected override async _executeWaitRead<T>(
+    budget: WaitReadBudget,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    // Arbitrary overrides can use this.db themselves. Pinning a transaction around
+    // those calls can deadlock a max:1 pool and would not bound their own SQL.
+    if (!this._waitReadsAreBuiltIn()) return super._executeWaitRead(budget, work)
+    budget.remaining('transaction acquisition')
+    let callback: Promise<T> | undefined
+    try {
+      return await this.db.transaction((tx) => {
+        callback = (async () => {
+          budget.remaining('transaction setup')
+          // Explicitly keep wait reads READ COMMITTED even with a different inherited
+          // default. Do not supply Drizzle config, which runs before our budget gate.
+          await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`)
+          budget.remaining('transaction setup result')
+          return this._withWaitRead(
+            tx,
+            budget,
+            async (remaining) => {
+              await tx.execute(sql`SELECT set_config('statement_timeout',
+              (CASE WHEN setting::bigint > 0 AND setting::bigint < ${remaining}
+                THEN setting::bigint ELSE ${remaining} END)::text, true)
+              FROM pg_settings WHERE name = 'statement_timeout'`)
+            },
+            work,
+          )
+        })().finally(() => {
+          budget.stage = 'transaction cleanup'
+        })
+        return callback
+      })
+    } finally {
+      // postgres.js can reject begin() on connection close before its callback
+      // finishes. Neither that race nor observer expiry discharges callback work.
+      await callback?.catch(() => undefined)
+    }
+  }
 
   protected override _acquirePruneLock(): Promise<boolean> {
     this.pruneLock ??= new PostgresPruneLock(this.connection, lifecycleFor(this), (error) =>

@@ -29,6 +29,7 @@ import {
   STEP_STATUS_FAILED,
 } from '../../constants.js'
 import { lifecycleFor, throwLifecycleErrors } from '../../lifecycle.js'
+import { type WaitReadBudget, registerWaitReadExecutor } from '../../wait-read.js'
 import {
   Adapter,
   type ArchiveStats,
@@ -109,6 +110,12 @@ export abstract class PostgresBaseAdapter<
   private initialized = false
   protected ownedClosed = false
   private listenerObligations: Array<{ done: boolean }> = []
+  private readonly waitReadContext = new AsyncLocalStorage<{
+    db: DrizzleDatabase
+    budget: WaitReadBudget
+    prepare: (remaining: number) => Promise<void>
+    active: boolean
+  }>()
 
   // ============================================================================
   // Constructor
@@ -131,6 +138,7 @@ export abstract class PostgresBaseAdapter<
 
     this._initDb()
     this._guardTransactions()
+    registerWaitReadExecutor(this, (budget, work) => this._executeWaitRead(budget, work))
     lifecycleFor(this).onQuiesce(() => this._stopScheduler())
   }
 
@@ -140,6 +148,8 @@ export abstract class PostgresBaseAdapter<
   protected abstract _initDb(): void
 
   protected _assertSql(): void {
+    const waitRead = this.waitReadContext.getStore()
+    if (waitRead?.active) waitRead.budget.remaining(waitRead.budget.stage)
     if (this.scheduledPrune.getStore() && this.pruneRetired) {
       throw new Error('Scheduled prune coordination is retired')
     }
@@ -160,6 +170,46 @@ export abstract class PostgresBaseAdapter<
         return result
       }, config)
     }
+  }
+
+  // Wait-only context; public reads and protected overrides remain real calls.
+  // PGLite/custom fallback gets continuation gates, not execution cancellation.
+  protected _executeWaitRead<T>(budget: WaitReadBudget, work: () => Promise<T>): Promise<T> {
+    return this._withWaitRead(this.db, budget, async () => undefined, work)
+  }
+
+  protected _waitReadsAreBuiltIn(): boolean {
+    return (
+      this.getJobStatus === Adapter.prototype.getJobStatus &&
+      this.getJobById === Adapter.prototype.getJobById &&
+      this._getJobStatus === PostgresBaseAdapter.prototype._getJobStatus &&
+      this._getJobById === PostgresBaseAdapter.prototype._getJobById
+    )
+  }
+
+  protected async _withWaitRead<T>(
+    db: DrizzleDatabase,
+    budget: WaitReadBudget,
+    prepare: (remaining: number) => Promise<void>,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const context = { db, budget, prepare, active: true }
+    try {
+      return await this.waitReadContext.run(context, work)
+    } finally {
+      // Never reuse a transaction from an inherited, already-settled async scope.
+      context.active = false
+    }
+  }
+
+  private async _waitLookupDb(stage: string): Promise<DrizzleDatabase> {
+    const context = this.waitReadContext.getStore()
+    if (!context?.active) return this.db
+    const remaining = context.budget.remaining(`${stage} setup`)
+    await context.prepare(remaining)
+    context.budget.remaining(stage)
+    this._assertSql()
+    return context.db
   }
 
   // ============================================================================
@@ -1578,7 +1628,8 @@ export abstract class PostgresBaseAdapter<
       END
     `.as('duration_ms')
 
-    const [job] = await this.db
+    const db = await this._waitLookupDb('detail lookup')
+    const [job] = await db
       .select({
         id: jobsTable.id,
         actionName: jobsTable.action_name,
@@ -2081,7 +2132,8 @@ export abstract class PostgresBaseAdapter<
    */
   protected async _getJobStatus(jobId: string): Promise<JobStatusResult | null> {
     // Try active table first
-    const [activeJob] = await this.db
+    const activeDb = await this._waitLookupDb('active status lookup')
+    const [activeJob] = await activeDb
       .select({
         status: this.tables.jobsActiveTable.status,
         updatedAt: this.tables.jobsActiveTable.updated_at,
@@ -2095,7 +2147,8 @@ export abstract class PostgresBaseAdapter<
     }
 
     // Try archive table
-    const [archiveJob] = await this.db
+    const archiveDb = await this._waitLookupDb('archive status lookup')
+    const [archiveJob] = await archiveDb
       .select({
         status: this.tables.jobsArchiveTable.status,
         updatedAt: this.tables.jobsArchiveTable.updated_at,

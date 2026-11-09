@@ -26,14 +26,10 @@ import type {
   PruneArchiveOptions,
 } from './adapters/adapter.js'
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
-import {
-  JOB_STATUS_CANCELLED,
-  JOB_STATUS_COMPLETED,
-  JOB_STATUS_FAILED,
-  type JobStatus,
-} from './constants.js'
+import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
+import { WaitManager } from './wait-manager.js'
 
 /**
  * Extracts the inferred type from an action's input/output schema.
@@ -162,12 +158,21 @@ export interface BaseOptionsInput {
   syncPattern?: 'pull' | 'push' | 'hybrid' | false
 
   /**
-   * Interval in milliseconds between pull operations when using `'pull'` or `'hybrid'` sync pattern.
-   * Lower values mean faster job pickup but more database queries.
+   * Worker pull interval and pending-wait reconciliation cadence/error cooldown.
+   * Wait reconciliation runs independently of actions and syncPattern, without fetching jobs.
+   * For waits only: floor/clamp positive finite values to 1–2,147,483,647; otherwise use 5000.
    *
    * @default 5000
    */
   pullInterval?: number
+
+  /**
+   * Elapsed budget in milliseconds for each admitted wait-result read chain.
+   * Integer 1–2,147,483,647; no disable value. Not the caller's waiting timeout.
+   * Outstanding reads retain capacity after expiry until actual cleanup settles.
+   * @default 5000
+   */
+  waitReadTimeout?: number
 
   /**
    * Maximum number of jobs to fetch in a single batch from the database.
@@ -255,6 +260,10 @@ const BaseOptionsSchema = z.object({
     'hybrid',
   ),
   pullInterval: z._default(z.number(), 5_000),
+  waitReadTimeout: z._default(
+    z.number().check(z.int(), z.minimum(1), z.maximum(2_147_483_647)),
+    5_000,
+  ),
   batchSize: z._default(z.number(), 10),
   actionConcurrencyLimit: z._default(z.number(), 100),
   groupConcurrencyLimit: z._default(z.number(), 10),
@@ -354,15 +363,7 @@ export class Client<
   #lastRecoveryAt: number = 0
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
   #mockInputSchemas = new Map<string, any>()
-  #pendingJobWaits = new Map<
-    string,
-    Set<{
-      resolve: (result: JobResult | null) => void
-      timeoutId?: NodeJS.Timeout
-      signal?: AbortSignal
-      abortHandler?: () => void
-    }>
-  >()
+  #waits: WaitManager
   #jobStatusListenerSetup = false
   #pushListenerSetup = false
   #jobStatusListener:
@@ -390,6 +391,19 @@ export class Client<
     this.#logger = this.#normalizeLogger(options?.logger)
     this.#database.setId(this.#id)
     this.#database.setLogger(this.#logger)
+    this.#waits = new WaitManager(
+      this.#database,
+      this.#lifecycle,
+      this.#logger,
+      this.#options.pullInterval,
+      this.#options.waitReadTimeout,
+      (id) => this.getJobStatus(id),
+      (id) => this.getJobById(id),
+      () =>
+        this.getJobStatus === Client.prototype.getJobStatus &&
+        this.getJobById === Client.prototype.getJobById &&
+        this.start === Client.prototype.start,
+    )
 
     // Initialize OpenTelemetry TracerProvider if telemetry options are provided
     // Get tracer from our provider if configured, otherwise use global no-op tracer
@@ -922,18 +936,18 @@ export class Client<
   }
 
   /**
-   * Wait for a job to change status by subscribing to job-status-changed events.
-   * When the job status changes, the job result is returned.
+   * Wait for readable completed/failed/cancelled detail, using hints and independent reconciliation.
+   * Reads share bounded capacity. Lost hints do not require worker fetching; pruned results cannot be reconstructed.
    *
    * @param jobId - The ID of the job to wait for
    * @param options - Optional configuration including timeout
-   * @returns Promise resolving to the job result when its status changes, or `null` if timeout
+   * @returns Terminal result, or null on timeout/abort/stop, initial read failure/expiry, or missing detail
    */
   async waitForJob(
     jobId: string,
     options?: {
       /**
-       * Timeout in milliseconds. If the job status doesn't change within this time, the promise resolves to `null`.
+       * Caller waiting timeout in milliseconds; expiry resolves to null without cancelling underlying SQL.
        * Defaults to no timeout (waits indefinitely).
        */
       timeout?: number
@@ -951,86 +965,8 @@ export class Client<
       // Set up the shared event listener if not already set up
       this.#setupJobStatusListener()
 
-      // Register the wait BEFORE checking status to prevent TOCTOU race
-      // If the job completes between status check and wait registration,
-      // the NOTIFY would be missed
-      let timeoutId: NodeJS.Timeout | undefined
-      let abortHandler: (() => void) | undefined
-
-      return new Promise<JobResult | null>((resolve) => {
-        // Check if already aborted before setting up wait
-        if (options?.signal?.aborted) {
-          resolve(null)
-          return
-        }
-
-        // Set up timeout if provided
-        if (options?.timeout) {
-          timeoutId = setTimeout(() => {
-            this.#removeJobWait(jobId, resolve)
-            resolve(null)
-          }, options.timeout)
-        }
-
-        // Set up abort signal if provided
-        if (options?.signal) {
-          abortHandler = () => {
-            this.#removeJobWait(jobId, resolve)
-            resolve(null)
-          }
-          options.signal.addEventListener('abort', abortHandler)
-        }
-
-        // Add this wait request to the pending waits BEFORE checking status
-        if (!this.#pendingJobWaits.has(jobId)) {
-          this.#pendingJobWaits.set(jobId, new Set())
-        }
-        this.#pendingJobWaits.get(jobId)!.add({
-          resolve,
-          timeoutId,
-          signal: options?.signal,
-          abortHandler,
-        })
-
-        // Now check if the job is already in a terminal state
-        // If so, remove the wait and resolve immediately
-        // Errors settle the wait as null to avoid hangs and leaked wait entries
-        void this.#lifecycle
-          .run(async () => {
-            const existingJobStatus = await this.getJobStatus(jobId)
-            if (!this.#lifecycle.accepting) return
-            const terminalStatuses: JobStatus[] = [
-              JOB_STATUS_COMPLETED,
-              JOB_STATUS_FAILED,
-              JOB_STATUS_CANCELLED,
-            ]
-            if (existingJobStatus && terminalStatuses.includes(existingJobStatus.status)) {
-              const job = await this.getJobById(jobId)
-              if (!this.#lifecycle.accepting) return
-              // Keep the wait registered while detail is pending so stop can settle it.
-              this.#removeJobWait(jobId, resolve)
-              resolve(
-                job
-                  ? {
-                      id: job.id,
-                      actionName: job.actionName,
-                      status: job.status,
-                      groupKey: job.groupKey,
-                      description: job.description,
-                      input: job.input,
-                      output: job.output,
-                      error: job.error,
-                    }
-                  : null,
-              )
-            }
-          })
-          .catch((error: unknown) => {
-            this.#logger.error({ error, jobId }, '[Duron] [waitForJob] Error checking job status')
-            this.#removeJobWait(jobId, resolve)
-            resolve(null)
-          })
-      })
+      // Listener and waiter registration precede the first admitted read.
+      return this.#waits.wait(jobId, options)
     })
   }
 
@@ -1205,15 +1141,7 @@ export class Client<
       this.#pushListener = null
       this.#pushListenerSetup = false
     }
-    for (const waits of this.#pendingJobWaits.values()) {
-      for (const wait of waits) {
-        if (wait.timeoutId) clearTimeout(wait.timeoutId)
-        if (wait.signal && wait.abortHandler)
-          wait.signal.removeEventListener('abort', wait.abortHandler)
-        wait.resolve(null)
-      }
-    }
-    this.#pendingJobWaits.clear()
+    this.#waits.stop()
     return Promise.all([...this.#actionManagers.values()].map((manager) => manager.stop())).then(
       () => undefined,
     )
@@ -1234,90 +1162,11 @@ export class Client<
 
     this.#jobStatusListenerSetup = true
 
-    this.#jobStatusListener = async (event: {
-      jobId: string
-      status: JobStatus | 'retried'
-      clientId: string
-    }) => {
-      if (!this.#lifecycle.accepting) return
-      return this.#lifecycle
-        .run(async () => {
-          const pendingWaits = this.#pendingJobWaits.get(event.jobId)
-          if (!pendingWaits || pendingWaits.size === 0) {
-            return
-          }
-
-          // Fetch the job once for all pending waits
-          const job = await this.getJobById(event.jobId)
-          if (!this.#lifecycle.accepting) return
-
-          // Transform to JobResult
-          const result: JobResult | null = job
-            ? {
-                id: job.id,
-                actionName: job.actionName,
-                status: job.status,
-                groupKey: job.groupKey,
-                description: job.description,
-                input: job.input,
-                output: job.output,
-                error: job.error,
-              }
-            : null
-
-          // Resolve all pending waits for this job
-          const waitsToResolve = Array.from(pendingWaits)
-          this.#pendingJobWaits.delete(event.jobId)
-
-          for (const wait of waitsToResolve) {
-            // Clean up timeout and abort signal
-            if (wait.timeoutId) {
-              clearTimeout(wait.timeoutId)
-            }
-            if (wait.signal && wait.abortHandler) {
-              wait.signal.removeEventListener('abort', wait.abortHandler)
-            }
-            wait.resolve(result)
-          }
-        })
-        .catch((error: unknown) => {
-          this.#logger.error({ error, jobId: event.jobId }, '[Duron] Status callback failed')
-        })
+    this.#jobStatusListener = async (event) => {
+      this.#waits.hint(event.jobId)
     }
 
     this.#database.on('job-status-changed', this.#jobStatusListener)
-  }
-
-  /**
-   * Remove a specific wait request from the pending waits.
-   *
-   * @param jobId - The job ID
-   * @param resolve - The resolve function to remove
-   */
-  #removeJobWait(jobId: string, resolve: (result: JobResult | null) => void) {
-    const pendingWaits = this.#pendingJobWaits.get(jobId)
-    if (!pendingWaits) {
-      return
-    }
-
-    // Find and remove the specific wait request
-    for (const wait of pendingWaits) {
-      if (wait.resolve === resolve) {
-        if (wait.timeoutId) {
-          clearTimeout(wait.timeoutId)
-        }
-        if (wait.signal && wait.abortHandler) {
-          wait.signal.removeEventListener('abort', wait.abortHandler)
-        }
-        pendingWaits.delete(wait)
-        break
-      }
-    }
-
-    // Clean up empty sets
-    if (pendingWaits.size === 0) {
-      this.#pendingJobWaits.delete(jobId)
-    }
   }
 
   /**

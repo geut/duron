@@ -63,6 +63,13 @@ async function withholdReplyFrom(
   return pid
 }
 
+// Rejects a test gate if the owned work that should resolve it fails first,
+// so awaiting the gate cannot hang. The gate keeps an observer attached.
+function failGateWith<T>(gate: PromiseWithResolvers<T>, work: Promise<unknown>): void {
+  gate.promise.catch(() => undefined)
+  work.catch((error: unknown) => gate.reject(error))
+}
+
 function observe<T>(promise: Promise<T>): Promise<Settled<T>> {
   return promise.then(
     (value) => ({ status: 'fulfilled', value }),
@@ -584,6 +591,9 @@ suite('Native PostgreSQL claim admission', () => {
   it('rejects a distinct-row write skew at COMMIT without publishing its provisional claim', async () => {
     const db = await claimDatabase()
     const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } })
+    // Test-owned gates live outside try so finally can always release them.
+    const locked = Promise.withResolvers<void>()
+    const unlock = Promise.withResolvers<void>()
     let holding: Promise<unknown> | undefined
     try {
       const a = db.adapter('claim-a')
@@ -595,13 +605,12 @@ suite('Native PostgreSQL claim admission', () => {
       await db.hold(BARRIER_KEY + 1)
       await db.hold(BARRIER_KEY + 2)
       // Labelled SQL instrumentation: an owned row lock makes A skip the second job.
-      const locked = Promise.withResolvers<void>()
-      const unlock = Promise.withResolvers<void>()
       holding = holder.begin(async (tx) => {
         await tx`SELECT id FROM duron.jobs_active WHERE id = ${second!} FOR UPDATE`
         locked.resolve()
         await unlock.promise
       })
+      failGateWith(locked, holding)
       await locked.promise
       const claimA = observe(a.fetch({ batch: 1 }))
       await db.waitingAtBarrier('claim-a')
@@ -631,6 +640,9 @@ suite('Native PostgreSQL claim admission', () => {
         'read committed',
       )
     } finally {
+      // Release every owned gate before awaiting work or ending sessions.
+      unlock.resolve()
+      await db.release().catch(() => undefined)
       await holding?.catch(() => undefined)
       await holder.end({ timeout: 5 })
       await db.cleanup()
@@ -651,6 +663,13 @@ suite('Native PostgreSQL claim admission', () => {
       )
       const [holder, sessionA, sessionB] = sessions as [postgres.Sql, postgres.Sql, postgres.Sql]
       const pending: Promise<unknown>[] = []
+      // Test-owned gates live outside try so finally can always release them.
+      const lockedSecond = Promise.withResolvers<void>()
+      const unlock = Promise.withResolvers<void>()
+      const claimedA = Promise.withResolvers<unknown[]>()
+      const claimedB = Promise.withResolvers<unknown[]>()
+      const commitA = Promise.withResolvers<void>()
+      const commitB = Promise.withResolvers<void>()
       try {
         const capture = db.adapter('claim-capture')
         const statements = traceStatements(capture)
@@ -661,30 +680,27 @@ suite('Native PostgreSQL claim admission', () => {
         expect(claims).toHaveLength(1)
         const [first, second] = await createJobs(capture, 2, 1)
         const { query, parameters } = claims[0]!
-        const lockedSecond = Promise.withResolvers<void>()
-        const unlock = Promise.withResolvers<void>()
-        const claimedA = Promise.withResolvers<unknown[]>()
-        const claimedB = Promise.withResolvers<unknown[]>()
-        const commitA = Promise.withResolvers<void>()
-        const commitB = Promise.withResolvers<void>()
         const hold = holder.begin(async (tx) => {
           await tx`SELECT id FROM duron.jobs_active WHERE id = ${second!} FOR UPDATE`
           lockedSecond.resolve()
           await unlock.promise
         })
         pending.push(hold)
+        failGateWith(lockedSecond, hold)
         await lockedSecond.promise
         const replay = (
           session: postgres.Sql,
           claimed: PromiseWithResolvers<unknown[]>,
           commit: PromiseWithResolvers<void>,
-        ) =>
-          observe(
-            session.begin(`isolation level ${isolation}`, async (tx) => {
-              claimed.resolve(await tx.unsafe(query, parameters as never[]))
-              await commit.promise
-            }),
-          )
+        ) => {
+          const work = session.begin(`isolation level ${isolation}`, async (tx) => {
+            claimed.resolve(await tx.unsafe(query, parameters as never[]))
+            await commit.promise
+          })
+          pending.push(work)
+          failGateWith(claimed, work)
+          return observe(work)
+        }
         const replayA = replay(sessionA, claimedA, commitA)
         expect(((await claimedA.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
           first!,
@@ -707,6 +723,10 @@ suite('Native PostgreSQL claim admission', () => {
           expect(resultB.status).toBe('fulfilled')
         }
       } finally {
+        // Release every owned gate before awaiting replay work or ending sessions.
+        unlock.resolve()
+        commitA.resolve()
+        commitB.resolve()
         await Promise.allSettled(pending)
         for (const session of sessions) await session.end({ timeout: 5 })
         await db.cleanup()
@@ -722,6 +742,7 @@ suite('Native PostgreSQL claim admission', () => {
       max: 1,
       connection: { application_name: 'claim-b', statement_timeout: 5_000 },
     })
+    let stale: Promise<Settled<unknown>> | undefined
     try {
       const a = db.adapter('claim-a')
       const statements = traceStatements(a)
@@ -732,7 +753,7 @@ suite('Native PostgreSQL claim admission', () => {
       expect(await a.fetch({ batch: 1 })).toHaveLength(1)
       await db.installBeforeUpdateBarrier('claim-b')
       await db.hold()
-      const stale = observe(
+      stale = observe(
         legacy.begin('isolation level read committed', (tx) =>
           tx.unsafe(query, parameters as never[]),
         ),
@@ -743,6 +764,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect((await stale).status).toBe('fulfilled')
       expect(await db.activeCount()).toBe(3)
     } finally {
+      // Release the barrier before awaiting the legacy claim or ending its session.
+      await db.release().catch(() => undefined)
+      await stale
       await legacy.end({ timeout: 5 })
       await db.cleanup()
     }

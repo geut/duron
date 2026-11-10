@@ -185,6 +185,8 @@ async function claimDatabase() {
         return rows[0]!['count'] === 1
       })
     },
+    // Drop the owned database only after fresh evidence of zero other sessions.
+    // Otherwise retain it for separately verified cleanup and fail with its name.
     async cleanup(): Promise<void> {
       try {
         await barrier`SELECT pg_advisory_unlock_all()`.catch(() => undefined)
@@ -195,10 +197,12 @@ async function claimDatabase() {
             await admin`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
           return rows[0]!['count'] === 0
         })
+      } catch (error) {
+        throw new Error(`Retained owned database ${url.pathname.slice(1)}`, { cause: error })
       } finally {
         await admin.end({ timeout: 5 })
-        await deleteDb()
       }
+      await deleteDb()
     },
   }
 }

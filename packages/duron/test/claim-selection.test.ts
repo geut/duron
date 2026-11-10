@@ -127,11 +127,9 @@ function runClaimSelectionTests(factory: AdapterFactory) {
           const jobs = await adapter.fetch({ batch: fixture.batch })
           expect(jobs.map((job) => job.id).toSorted()).toEqual(fixture.claimed.map(id))
         } finally {
-          try {
-            await adapter.stop()
-          } finally {
-            await instance.deleteDb()
-          }
+          // A failed stop retains the database rather than dropping it.
+          await adapter.stop()
+          await instance.deleteDb()
         }
       })
     }

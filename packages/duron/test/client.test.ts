@@ -434,14 +434,21 @@ function runClientTests(adapterFactory: AdapterFactory) {
       it('should cancel a job', async () => {
         const jobId = await client.runAction('slowAction', {})
 
-        // Start processing
-        client.fetch({ batchSize: 10 })
+        // Start processing. A cancel that lands after the SERIALIZABLE claim's
+        // snapshot can reject the claim with SQLSTATE 40001.
+        const fetching = client.fetch({ batchSize: 10 }).then(
+          () => undefined,
+          (error: { code?: string; cause?: { code?: string } }) => {
+            expect(error.code ?? error.cause?.code).toBe('40001')
+          },
+        )
 
         // Cancel immediately
         await client.cancelJob(jobId)
 
         // Wait a bit
         await new Promise((resolve) => setTimeout(resolve, 200))
+        await fetching
 
         const job = await client.getJobById(jobId)
         expect(job?.status).toBe(JOB_STATUS_CANCELLED)

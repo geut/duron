@@ -280,6 +280,8 @@ export class MyCustomAdapter extends Adapter {
 
 See the [Adapter API Reference](/docs/adapters) for all required methods.
 
+`Adapter.fetch()` dispatches to your `_fetch` override, and so does `Client.fetch()` when the Client has actions configured. A custom `_fetch` is responsible for its own cross-worker capacity safety; it only receives the built-in `SERIALIZABLE` claim protection when it delegates to the built-in PostgreSQL/PGLite `_fetch` (see [Multi-Worker Setup](/docs/multi-worker#claim-admission-and-group-capacity)).
+
 ## Best Practices
 
 ### Use PGLite for Development

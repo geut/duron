@@ -16,7 +16,7 @@ export class PruneRelay {
   readonly connections: RelayConnection[] = []
   readonly errors: unknown[] = []
   readonly held: Array<{ connection: RelayConnection; frame: Buffer }> = []
-  hold: (tag: string, connection: RelayConnection) => boolean = () => false
+  hold: (tag: string, connection: RelayConnection, frame: Buffer) => boolean = () => false
   readonly #sockets = new Set<Socket<RelayConnection>>()
   readonly #connecting = new Set<Promise<unknown>>()
   #stopped = false
@@ -111,7 +111,7 @@ export class PruneRelay {
       // Record only the PID, never the server's secret cancellation key.
       if (tag === 'K') connection.pid = frame.readUInt32BE(5)
       if (tag === 'Z') connection.ready++
-      if (this.hold(tag, connection)) this.held.push({ connection, frame })
+      if (this.hold(tag, connection, frame)) this.held.push({ connection, frame })
       else connection.down.write(frame)
     }
   }

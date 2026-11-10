@@ -690,8 +690,14 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
       it('should cancel all nested steps when action is cancelled', async () => {
         const jobId = await client.runAction('deeplyNestedAction', {})
 
-        // Start fetching but cancel quickly
-        const fetchPromise = client.fetch({ batchSize: 10 })
+        // Start fetching but cancel quickly. A cancel that lands after the
+        // SERIALIZABLE claim's snapshot can reject the claim with SQLSTATE 40001.
+        const fetchPromise = client.fetch({ batchSize: 10 }).then(
+          () => undefined,
+          (error: { code?: string; cause?: { code?: string } }) => {
+            expect(error.code ?? error.cause?.code).toBe('40001')
+          },
+        )
 
         // Cancel the job after a short delay
         await new Promise((resolve) => setTimeout(resolve, 10))

@@ -220,6 +220,21 @@ process.on('SIGINT', async () => {
 })
 ```
 
+## Claim Admission and Group Capacity
+
+The built-in PostgreSQL and PGLite adapters claim jobs with one `SERIALIZABLE` transaction per fetch. The claim query itself is unchanged: the latest unexpired job for each action name and group key supplies the concurrency limit, candidates are row-locked with `SKIP LOCKED`, and the oldest eligible jobs are claimed first. Claimed jobs are returned, and their handlers can start, only after the transaction commits.
+
+When concurrent claims from different workers would together exceed a group's limit, PostgreSQL rejects one of them with a serialization failure (SQLSTATE `40001`), either during the claim statement or at `COMMIT`. The rejected transaction claims nothing. Duron does not retry inside the fetch and does not turn the error into an empty result: a manual `client.fetch()` or `adapter.fetch()` call rejects with the original error, while automatic pull and push fetches log it and fetch again on their next pull or notification. A concurrent cancel, delete or time travel of a candidate job can also cause this error, and PostgreSQL tracks predicates coarsely, so occasional conflicts between unrelated groups are possible. Handle the rejection of a `fetch()` you start without awaiting.
+
+Limits of this protection:
+
+- Only built-in claims participate. A worker running an older Duron version, a custom `_fetch` override or direct SQL that claims under `READ COMMITTED` can still exceed a limit when it runs concurrently.
+- SQL `now()` in a claim is the claim transaction's start time, not the claim statement's. It determines which latest jobs supply limits, which active jobs count, and the claimed jobs' `startedAt` and `expiresAt`.
+- The limit governs admission under the existing latest-job and expiry rules. It is not a lease or fence on running work; expiry, recovery and limit changes keep their existing behavior.
+- If a claim's commit reply is lost, the outcome is uncertain. Duron does not run or replay that claim; existing liveness and recovery handle a job that was committed.
+- Known driver limitation, observed with postgres.js 3.4.9: if the database connection closes while any built-in transaction is open, including a claim, the driver can throw an uncaught exception from its own rollback attempt and keep that pooled connection unusable until the adapter closes. Under Node.js's default handling, an uncaught exception terminates the process. The uncommitted claim is not returned.
+- PGLite is a single-engine test backend; it runs claims one at a time and is not evidence of multi-process isolation.
+
 ## Job Recovery
 
 Duron uses heartbeat-based liveness detection for crashed-instance recovery:

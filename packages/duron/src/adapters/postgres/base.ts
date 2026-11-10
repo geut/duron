@@ -1120,13 +1120,34 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to fetch jobs from the database respecting concurrency limits per group.
    * Uses the concurrency limit from the latest job created for each groupKey.
-   * Uses advisory locks to ensure thread-safe job fetching.
+   *
+   * Each claim runs the unchanged row-locking claim query in its own SERIALIZABLE
+   * transaction, so concurrent claimants cannot both commit admissions from a stale
+   * group count. Claimed jobs are returned only after COMMIT succeeds. Statement and
+   * COMMIT errors, including serialization failures (SQLSTATE 40001), propagate
+   * without retry. SQL `now()` is the transaction's BEGIN time.
    *
    * @returns Promise resolving to an array of fetched jobs
    */
   protected async _fetch({ batch }: FetchOptions) {
-    const result = this._map(
-      await this.db.execute<Job>(sql`
+    let claim: Promise<Job[]> | undefined
+    try {
+      return await this.db.transaction(
+        (tx) => {
+          claim = tx.execute<Job>(this._claimQuery(batch)).then((rows) => this._map(rows))
+          return claim
+        },
+        { isolationLevel: 'serializable' },
+      )
+    } finally {
+      // A driver can reject the transaction on connection close (postgres.js does)
+      // before this callback settles. That does not discharge the claim's own work.
+      await claim?.catch(() => undefined)
+    }
+  }
+
+  private _claimQuery(batch: number): SQL {
+    return sql`
       WITH group_concurrency AS (
         -- Get the concurrency limit from the latest job for each group
         SELECT DISTINCT ON (j.group_key, j.action_name)
@@ -1221,10 +1242,7 @@ export abstract class PostgresBaseAdapter<
         j.updated_at as "updatedAt",
         j.concurrency_limit as "concurrencyLimit",
         j.concurrency_step_limit as "concurrencyStepLimit"
-    `),
-    )
-
-    return result
+    `
   }
 
   /**

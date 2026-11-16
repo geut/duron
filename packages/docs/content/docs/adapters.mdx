@@ -282,6 +282,8 @@ See the [Adapter API Reference](/docs/adapters) for all required methods.
 
 `Adapter.fetch()` dispatches to your `_fetch` override, and so does `Client.fetch()` when the Client has actions configured. A custom `_fetch` is responsible for its own cross-worker capacity safety; it only receives the built-in `SERIALIZABLE` claim protection when it delegates to the built-in PostgreSQL/PGLite `_fetch` (see [Multi-Worker Setup](/docs/multi-worker#claim-admission-and-group-capacity)).
 
+Likewise, the built-in cancellation storage locking covers only `_cancelJob`, `_completeJob`, `_failJob` and `_createOrRecoverJobStep` as shipped. An override of any of them that does not delegate to the built-in method does not take part in that locking (see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps)).
+
 ## Best Practices
 
 ### Use PGLite for Development

@@ -566,7 +566,7 @@ export abstract class PostgresBaseAdapter<
     return this.db.transaction(async (tx) => {
       const finishedAt = new Date()
 
-      // 1. Check job exists and meets conditions before archiving
+      // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
         .select()
         .from(this.tables.jobsActiveTable)
@@ -578,6 +578,7 @@ export abstract class PostgresBaseAdapter<
             gt(this.tables.jobsActiveTable.expires_at, sql`now()`),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
@@ -625,7 +626,7 @@ export abstract class PostgresBaseAdapter<
     return this.db.transaction(async (tx) => {
       const finishedAt = new Date()
 
-      // 1. Check job exists before archiving
+      // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
         .select()
         .from(this.tables.jobsActiveTable)
@@ -636,6 +637,7 @@ export abstract class PostgresBaseAdapter<
             eq(this.tables.jobsActiveTable.client_id, this.id),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
@@ -677,13 +679,23 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to cancel a job.
    *
+   * Cancel, complete and fail lock the job row in a standalone first statement
+   * with their unchanged guards; step creation takes FOR KEY SHARE on the same
+   * row. Under READ COMMITTED the later statements then see every step committed
+   * before the lock. A creator that reaches the row after the lock waits; once the
+   * cancellation commits it gets `null` instead of a foreign key error (until a
+   * later restoration, such as time travel, re-inserts the job). A creator already
+   * holding the row makes the cancellation wait and its step is archived. A call
+   * that waited rechecks its guard on the latest row version using its frozen
+   * transaction `now()`.
+   *
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   protected async _cancelJob({ jobId }: CancelJobOptions) {
     return this.db.transaction(async (tx) => {
       const finishedAt = new Date()
 
-      // 1. Check job exists before updating steps
+      // 1. Lock the job row first, with the unchanged guard
       const [job] = await tx
         .select()
         .from(this.tables.jobsActiveTable)
@@ -696,6 +708,7 @@ export abstract class PostgresBaseAdapter<
             ),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
@@ -1397,6 +1410,7 @@ export abstract class PostgresBaseAdapter<
         WHERE j.id = ${jobId}
           AND j.status = ${JOB_STATUS_ACTIVE}
           AND (j.expires_at IS NULL OR j.expires_at > now())
+        FOR KEY SHARE OF j
       ),
       step_existed AS (
         SELECT EXISTS(

@@ -155,11 +155,12 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(reserves).toBe(1)
         expect(returns).toBe(0)
         expect(relay.sockets).toBe(0)
-        expect(
-          await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
-        `,
-        ).toHaveLength(2)
+        // Same single observation; identity columns make an unexpected count self-attributing.
+        const sessions = await observer`
+          SELECT pid, backend_type, application_name, backend_start, state
+          FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        `
+        expect(sessions, JSON.stringify({ phase, cutPid: pid, sessions })).toHaveLength(2)
         expect(await adapter.stop()).toBe(true)
         expect(returns).toBe(0)
         expect(

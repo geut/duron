@@ -162,11 +162,15 @@ suite('Native wait transaction context', () => {
   it('does not start a lookup after a setup reply consumes the observer budget', async () => {
     const f = await fixture(80)
     let withholding = false
+    let setConfigRow = false
     try {
       f.queries.length = 0
-      f.relay.hold = (tag, connection) => {
+      f.relay.hold = (tag, connection, frame) => {
         if (connection.pid !== f.pid) return false
-        if (tag === 'D' && f.queries.at(-1)?.query.includes('set_config')) withholding = true
+        // Identify the setup reply from the wire (its RowDescription names the set_config
+        // column), not from trace-log order, which differs between postgres.js majors.
+        if (tag === 'T') setConfigRow = frame.includes('set_config')
+        if (tag === 'D' && setConfigRow) withholding = true
         return withholding
       }
       const waiting = f.client.waitForJob(crypto.randomUUID(), { timeout: 1000 })

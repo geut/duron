@@ -75,9 +75,10 @@ for (const factory of [
           'ordinary work has drained',
         )
         const statement = "SELECT to_regclass('duron.clients') AS relation"
+        // postgres.js 4 Result arrays fail toMatchObject against plain arrays; compare row copies.
         const rows = driver.query
           ? (await driver.query(statement)).rows
-          : await driver.unsafe!(statement)
+          : [...(await driver.unsafe!(statement))]
         expect(rows).toMatchObject([{ relation: null }])
         adapter._close = close
         expect(await adapter.stop()).toBe(true)
@@ -104,7 +105,7 @@ for (const factory of [
       const closeFailure = new Error('injected before owned close')
       const driver = adapter.db.$client
       const native = async (text: string): Promise<Row[]> =>
-        driver.query ? (await driver.query(text)).rows : await driver.unsafe!(text)
+        driver.query ? (await driver.query(text)).rows : [...(await driver.unsafe!(text))]
       let completedReads = 0
       let operation: Promise<Job | null> | undefined
       try {
@@ -154,7 +155,9 @@ for (const factory of [
       const closeFailure = new Error('injected before owned close')
       const driver = adapter.db.$client
       const native = async (text: string, params?: unknown[]): Promise<Row[]> =>
-        driver.query ? (await driver.query(text, params)).rows : await driver.unsafe!(text, params)
+        driver.query
+          ? (await driver.query(text, params)).rows
+          : [...(await driver.unsafe!(text, params))]
       let operation: Promise<boolean> | undefined
       try {
         await adapter.start()

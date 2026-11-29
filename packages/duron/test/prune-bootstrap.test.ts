@@ -183,7 +183,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             client.options.host[0] = '127.0.0.1'
             client.options.port[0] = relay.port
             if (failure === 'close acknowledgment') {
-              const notify = client.options.onclose
+              // postgres.js 4 still honours options.onclose at runtime but omits it from
+              // ParsedOptions' type.
+              const notify = (
+                client.options as typeof client.options & { onclose: (id: number) => void }
+              ).onclose
               // postgres.js driver option, not an EventTarget event property.
               Object.assign(client.options, {
                 onclose: (id: number) => {
@@ -270,23 +274,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           }
         }
         if (failure === 'close acknowledgment') {
-          await eventually(async () => {
-            expect(closeNotice).toBe(true)
-            expect(closeSettled).toBe(true)
-          })
-          let stopSettled = false
+          // postgres.js 4 creates no connection, and so sends no close notice, before startup
+          // reaches ready. The owned close settles from the driver's zero open/opening stats.
+          await eventually(async () => expect(closeSettled).toBe(true))
+          expect(closeNotice).toBe(false)
           stopping = adapter.stop()
-          void stopping.then(
-            () => {
-              stopSettled = true
-            },
-            () => {
-              stopSettled = true
-            },
-          )
-          await Bun.sleep(100)
-          expect(stopSettled).toBe(false)
-          deliverClose.resolve()
           expect(await stopping).toBe(true)
         }
         await eventually(async () => expect(reports.length).toBeGreaterThan(0))
@@ -294,14 +286,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         const errors = reports[0] instanceof AggregateError ? reports[0].errors : reports
         const expected =
           failure === 'bootstrap reply'
-            ? [
-                { code: 'CONNECTION_CLOSED' },
-                { message: 'Incomplete shutdown: owned close exceeded five seconds' },
-              ]
+            ? [{ code: 'CONNECTION_CLOSED' }]
             : [{ code: failure === 'authentication' ? '28P01' : '57P01' }]
-        // Real EOF during the identity reply reaches the driver's five-second end
-        // timeout. Its earlier observer expiry is a separate retained close error,
-        // not a successful close; require actual late settlement and native absence.
+        // postgres.js 4 closes promptly after real EOF during the identity reply (3.x waited for
+        // its five-second end timeout). Exactly one report is still required, and native absence
+        // and late settlement are asserted below.
         expect(errors).toMatchObject(expected)
         expect(reserves).toBe(0)
         expect(acquisitions).toBe(0)

@@ -154,6 +154,17 @@ export class PostgresPruneLock {
     }
   }
 
+  /**
+   * postgres.js 4 creates a connection (and calls `onclose`) only after startup reaches ready;
+   * a failed startup destroys its socket before leaving `opening`. After `end()`, zero open and
+   * zero opening connections is native evidence that no socket remains. Drivers without `stats`
+   * (3.x) keep waiting for `onclose`.
+   */
+  #noDriverConnections(): boolean {
+    const stats = (this.client as { stats?: { connections: number; opening: number } }).stats
+    return stats !== undefined && stats.connections === 0 && stats.opening === 0
+  }
+
   #confirmClosed(): void {
     if (!this.#physicallyClosed || !this.#endSettled) return
     this.#obligation.done = true
@@ -167,6 +178,10 @@ export class PostgresPruneLock {
       // or still-pending acknowledgment cannot consume the owned-close opportunity.
       try {
         await this.client.end({ timeout: 5 })
+        if (!this.#physicallyClosed && this.#noDriverConnections()) {
+          this.#physicallyClosed = true
+          this.#resolveClosed()
+        }
         if (!this.#physicallyClosed) await this.#closed
         this.#obligation.done = true
       } finally {

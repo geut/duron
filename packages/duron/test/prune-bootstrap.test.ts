@@ -144,6 +144,98 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       }
     }, 30_000)
   }
+  it('bootstrap startup stalled past the driver end timeout still settles the owned close', async () => {
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
+      containerName: 'duron-postgres-test',
+      port: 5440,
+    })
+    const relay = new PruneRelay()
+    // Startup never reaches ready and the held reply is never released.
+    relay.hold = (tag, connection) => tag === 'Z' && connection.ready === 1
+    let ends = 0
+    let endSettled = false
+    type PruneLockProbe = { client: Sql; close: () => Promise<void> }
+    let lock: PruneLockProbe | undefined
+    class StalledBootstrap extends PostgresAdapter {
+      protected override _acquirePruneLock(): Promise<boolean> {
+        const work = super._acquirePruneLock()
+        if (!lock) {
+          lock = (this as unknown as { pruneLock: PruneLockProbe }).pruneLock
+          const { client } = lock
+          client.options.host[0] = '127.0.0.1'
+          client.options.port[0] = relay.port
+          const end = client.end.bind(client)
+          client.end = async (options) => {
+            ends++
+            try {
+              await end(options)
+            } finally {
+              endSettled = true
+            }
+          }
+        }
+        return work
+      }
+      protected override async _pruneArchive(): Promise<number> {
+        return 0
+      }
+    }
+    const adapter = new StalledBootstrap({
+      connection: CONNECTION_URL,
+      pruneArchive: { olderThan: '1d', intervalMs: 20 },
+    })
+    adapter.setId('stalled-bootstrap-end-timeout')
+    const observer = postgres(CONNECTION_URL, { max: 1 })
+    let stopped: Promise<PromiseSettledResult<boolean>> | undefined
+    try {
+      expect(await adapter.start()).toBe(true)
+      await eventually(async () => expect(relay.held.length).toBeGreaterThan(0))
+      stopped = Promise.allSettled([adapter.stop()]).then((results) => results[0]!)
+      // Stop drains (5s) and cleans up (5s) before the owned close; the driver's five-second
+      // end timeout then destroys the stalled startup attempt.
+      await eventually(async () => expect(endSettled).toBe(true), 25_000)
+      expect(ends).toBe(1)
+      // postgres.js 4 sends no close notice before ready; the owned close must still settle.
+      const settled = await Promise.race([
+        lock!.close().then(
+          () => 'settled',
+          () => 'settled',
+        ),
+        Bun.sleep(3_000).then(() => 'pending'),
+      ])
+      expect(settled).toBe('settled')
+      const stats = (lock!.client as unknown as { stats: { connections: number; opening: number } })
+        .stats
+      expect(stats).toMatchObject({ connections: 0, opening: 0 })
+      // Every stop phase waits on the stalled bootstrap: these are reported, never a false close.
+      const outcome = await stopped
+      expect(outcome.status).toBe('rejected')
+      const reason = (outcome as PromiseRejectedResult).reason
+      const errors: Error[] = reason instanceof AggregateError ? reason.errors : [reason]
+      expect(errors.map((error) => error.message)).toEqual([
+        'Incomplete shutdown: admitted-work drain exceeded five seconds',
+        'Liveness release withheld because admitted work did not drain',
+        'Incomplete shutdown: database cleanup exceeded five seconds',
+        'Incomplete shutdown: owned close exceeded five seconds',
+      ])
+      await eventually(async () => {
+        expect(
+          await observer`
+          SELECT pid FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()
+        `,
+        ).toHaveLength(0)
+      })
+      expect(relay.errors).toEqual([])
+    } finally {
+      relay.flush()
+      await stopped
+      await adapter.stop().catch(() => undefined)
+      await relay.close()
+      await observer.end({ timeout: 5 })
+      await deleteDb()
+    }
+  }, 50_000)
   for (const failure of [
     'authentication',
     'initial readiness',
@@ -183,7 +275,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             client.options.host[0] = '127.0.0.1'
             client.options.port[0] = relay.port
             if (failure === 'close acknowledgment') {
-              const notify = client.options.onclose
+              // postgres.js 4 still honours options.onclose at runtime but omits it from
+              // ParsedOptions' type.
+              const notify = (
+                client.options as typeof client.options & { onclose: (id: number) => void }
+              ).onclose
               // postgres.js driver option, not an EventTarget event property.
               Object.assign(client.options, {
                 onclose: (id: number) => {
@@ -270,23 +366,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           }
         }
         if (failure === 'close acknowledgment') {
-          await eventually(async () => {
-            expect(closeNotice).toBe(true)
-            expect(closeSettled).toBe(true)
-          })
-          let stopSettled = false
+          // postgres.js 4 creates no connection, and so sends no close notice, before startup
+          // reaches ready. The owned close settles from the driver's zero open/opening stats.
+          await eventually(async () => expect(closeSettled).toBe(true))
+          expect(closeNotice).toBe(false)
           stopping = adapter.stop()
-          void stopping.then(
-            () => {
-              stopSettled = true
-            },
-            () => {
-              stopSettled = true
-            },
-          )
-          await Bun.sleep(100)
-          expect(stopSettled).toBe(false)
-          deliverClose.resolve()
           expect(await stopping).toBe(true)
         }
         await eventually(async () => expect(reports.length).toBeGreaterThan(0))
@@ -294,14 +378,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         const errors = reports[0] instanceof AggregateError ? reports[0].errors : reports
         const expected =
           failure === 'bootstrap reply'
-            ? [
-                { code: 'CONNECTION_CLOSED' },
-                { message: 'Incomplete shutdown: owned close exceeded five seconds' },
-              ]
+            ? [{ code: 'CONNECTION_CLOSED' }]
             : [{ code: failure === 'authentication' ? '28P01' : '57P01' }]
-        // Real EOF during the identity reply reaches the driver's five-second end
-        // timeout. Its earlier observer expiry is a separate retained close error,
-        // not a successful close; require actual late settlement and native absence.
+        // postgres.js 4 closes promptly after real EOF during the identity reply (3.x waited for
+        // its five-second end timeout). Exactly one report is still required, and native absence
+        // and late settlement are asserted below.
         expect(errors).toMatchObject(expected)
         expect(reserves).toBe(0)
         expect(acquisitions).toBe(0)

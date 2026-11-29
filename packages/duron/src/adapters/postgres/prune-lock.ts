@@ -154,6 +154,32 @@ export class PostgresPruneLock {
     }
   }
 
+  /**
+   * postgres.js 4 creates a connection (and calls `onclose`) only after startup reaches ready;
+   * a failed startup destroys its socket before leaving `opening`. After `end()`, zero open and
+   * zero opening connections is native evidence that no socket remains. `end()` can resolve
+   * after its timeout while a destroyed startup attempt is still leaving `opening`, so wait for
+   * zero rather than sampling once. Drivers without `stats` (3.x) rely on `onclose` alone.
+   */
+  #driverDrained(): Promise<void> {
+    const client = this.client as { stats?: { connections: number; opening: number } }
+    if (client.stats === undefined) return new Promise<void>(() => undefined)
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (this.#physicallyClosed) return resolve()
+        const stats = client.stats!
+        if (stats.connections === 0 && stats.opening === 0) {
+          this.#physicallyClosed = true
+          this.#resolveClosed()
+          return resolve()
+        }
+        // Bounded by the driver's connect_timeout for any pending startup attempt.
+        setTimeout(check, 10).unref()
+      }
+      check()
+    })
+  }
+
   #confirmClosed(): void {
     if (!this.#physicallyClosed || !this.#endSettled) return
     this.#obligation.done = true
@@ -167,7 +193,7 @@ export class PostgresPruneLock {
       // or still-pending acknowledgment cannot consume the owned-close opportunity.
       try {
         await this.client.end({ timeout: 5 })
-        if (!this.#physicallyClosed) await this.#closed
+        if (!this.#physicallyClosed) await Promise.race([this.#closed, this.#driverDrained()])
         this.#obligation.done = true
       } finally {
         this.#endSettled = true

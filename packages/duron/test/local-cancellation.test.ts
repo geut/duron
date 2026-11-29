@@ -1003,7 +1003,7 @@ for (const factory of factories) {
     )
 
     it(
-      'cancelJob does not wait for a held due recovery barrier (held)',
+      'cancelJob does not wait for a held due recovery (held)',
       async () => {
         const h = await harness(factory, { recoverJobsInterval: 1 })
         try {

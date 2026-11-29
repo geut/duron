@@ -203,12 +203,15 @@ for (const factory of [
                 { client_id: 'clock-minus', delta: '-1' },
                 { client_id: 'clock-plus', delta: '1' },
               ])
+              // Only the first successful recovery after start includes the own id,
+              // regardless of its liveness; later passes leave own jobs active.
+              const ownIncluded = timeout === undefined
               expect(
                 await adapter.recoverJobs({
                   checksums: ['clock-boundary'],
                   staleTimeoutMs: timeout,
                 }),
-              ).toBe(4)
+              ).toBe(ownIncluded ? 4 : 3)
               const states = await rows<{ id: string; status: string }>(
                 tx,
                 sql`
@@ -221,7 +224,7 @@ for (const factory of [
                 'created',
                 'active',
                 'created',
-                'created',
+                ownIncluded ? 'created' : 'active',
                 'active',
               ])
             } finally {

@@ -1202,8 +1202,11 @@ for (const factory of engines) {
             expect(statement.sql).not.toContain('ANY(')
           }
 
+          // The first successful recovery above was this adapter's only own-id pass, so the
+          // jobs below are claimed by a dead owner (no liveness row).
           // One requeued job.
-          const one = await claimAs(adapter, 'r', 60_000, OLD_CHECKSUM)
+          const one = await claimAs(adapter, 'dead', 60_000, OLD_CHECKSUM)
+          adapter.setId('r')
           const single = await recordTransactions(adapter, () =>
             adapter.recoverJobs({ checksums: [NEW_CHECKSUM] }),
           )
@@ -1221,7 +1224,9 @@ for (const factory of engines) {
           }
           for (let index = 0; index < 30; index++) running.push(await createJob(adapter))
           // The earlier requeued job is claimable again too.
+          adapter.setId('dead')
           expect(await adapter.fetch({ batch: 100 })).toHaveLength(34)
+          adapter.setId('r')
           await Bun.sleep(400)
           const many = await recordTransactions(adapter, () =>
             adapter.recoverJobs({ checksums: [NEW_CHECKSUM] }),

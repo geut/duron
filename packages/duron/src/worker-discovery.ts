@@ -69,12 +69,15 @@ const notAccepting = () => new Error('Lifecycle is not accepting work')
  * - One actual discovery chain at a time across startup, periodic safety, hints and manual
  *   fetch calls. A chain is: optional due recovery, then at most one Adapter.fetch claim.
  * - At most one coalesced automatic request. Requests are served FIFO among eligible ones;
- *   cooldown, automatic claim room and the recovery barrier decide eligibility.
+ *   cooldown and automatic claim room decide eligibility.
  * - Automatic claims use only the room left under a Client-wide ceiling of B outstanding
  *   local claims (claimed, queued, running and finalizing work, plus reservations). Manual
  *   calls keep their own batch and returned jobs and may exceed B.
- * - Due recovery pauses every new claim until local work actually settles. Its interval is
- *   measured monotonically from startup recovery success or any attempt's settlement.
+ * - Due recovery runs in the next chain even while local jobs are running (the adapter never
+ *   requeues this worker's own jobs after its first successful recovery), then that chain
+ *   claims as usual. Its interval is measured monotonically from startup recovery success or
+ *   any attempt's settlement. Until one recovery has succeeded (startup or periodic), every
+ *   chain recovers first, so nothing is claimed while the adapter still includes its own id.
  * - Any chain failure applies one effective pullInterval cooldown to all triggers.
  * - Direct Adapter calls (including via client.database) are outside this coordinator.
  */
@@ -89,6 +92,7 @@ export class WorkerDiscovery {
   #stopped = false
   #cooldownUntil = -Infinity
   #recoveredAt = -Infinity
+  #recoverySucceeded = false
   #reserved = 0
   #local = new Set<Promise<void>>()
   #tick: ReturnType<typeof setTimeout> | null = null
@@ -103,6 +107,7 @@ export class WorkerDiscovery {
   /** Successful startup recovery anchors the next periodic recovery interval. */
   anchorRecovery(): void {
     this.#recoveredAt = monotonicMs()
+    this.#recoverySucceeded = true
   }
 
   /** Admit discovery after the Client is running: one immediate pass, then periodic safety. */
@@ -178,7 +183,7 @@ export class WorkerDiscovery {
 
   #recoveryDue(now: number): boolean {
     const interval = this.#options.recoverJobsInterval
-    return interval > 0 && now - this.#recoveredAt > interval
+    return interval > 0 && (!this.#recoverySucceeded || now - this.#recoveredAt > interval)
   }
 
   #pump(): void {
@@ -191,13 +196,12 @@ export class WorkerDiscovery {
       }, this.#cooldownUntil - now)
       return
     }
-    if (this.#recoveryDue(now)) {
-      // Quiescent barrier: no new claim (manual included) until local work actually settles.
-      if (this.#local.size === 0) this.#serve(this.#queue[0]!, true)
-      return
-    }
-    const request = this.#queue.find((item) => item.kind === 'manual' || this.#room > 0)
-    if (request) this.#serve(request, false)
+    const recover = this.#recoveryDue(now)
+    // A due recovery does not wait for claim room: without room the chain only recovers.
+    const request =
+      this.#queue.find((item) => item.kind === 'manual' || this.#room > 0) ??
+      (recover ? this.#queue[0] : undefined)
+    if (request) this.#serve(request, recover)
   }
 
   #serve(request: DiscoveryRequest, recover: boolean): void {
@@ -228,6 +232,7 @@ export class WorkerDiscovery {
       if (recover) {
         try {
           await this.#options.recover()
+          this.#recoverySucceeded = true
         } finally {
           this.#recoveredAt = monotonicMs()
         }

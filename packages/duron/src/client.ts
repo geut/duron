@@ -229,6 +229,12 @@ export interface BaseOptionsInput {
    * Stuck jobs are jobs that were marked as active but the process that owned them
    * is no longer running (e.g., after a crash or restart).
    * These jobs will be reset to 'created' status so they can be picked up again.
+   * The first successful recovery after start (this one, or the first periodic recovery when
+   * disabled) also rescues jobs a previous process with this Client's id left active.
+   * With this option false and `recoverJobsInterval` 0, Duron runs no recovery: such jobs are
+   * never rescued automatically, and the first successful direct `database.recoverJobs()`
+   * call after start includes this Client's id and can requeue its running jobs. Call it
+   * before claiming, or keep startup recovery on.
    *
    * @default true
    */
@@ -257,8 +263,13 @@ export interface BaseOptionsInput {
    * Recovery checks for expired or stuck jobs and handles them appropriately.
    * Set to `0` to disable periodic recovery (only runs on startup).
    * Runs inside worker discovery once strictly more than this many monotonic milliseconds
-   * have elapsed since startup recovery success or the last attempt's settlement; new claims
-   * pause until this Client's local work settles first.
+   * have elapsed since startup recovery success or the last attempt's settlement. Until one
+   * recovery has succeeded, every discovery turn recovers first and claims only after success.
+   * It runs while this Client's jobs are running and does not pause claiming: it rescues
+   * other workers' abandoned jobs and never touches this Client's own running jobs. That
+   * guarantee covers Duron's own startup and periodic recovery, not a first direct
+   * `database.recoverJobs()` call (see `recoverJobsOnStart`) or a direct call that overlaps
+   * the first recovery.
    *
    * @default 60000
    */
@@ -742,7 +753,7 @@ export class Client<
    * Fetch and process jobs from the database.
    * Concurrency limits are determined from the latest job created for each groupKey.
    * Calls are served one at a time with automatic discovery; a call may wait behind an
-   * admitted chain, a due recovery barrier or a failure cooldown. It returns after its claim,
+   * admitted chain (including a due recovery) or a failure cooldown. It returns after its claim,
    * not after the claimed handlers finish. Without actions it returns [] without claiming.
    *
    * @param [options.batchSize] - Maximum number of jobs to fetch in this batch (defaults to `batchSize` from client options)

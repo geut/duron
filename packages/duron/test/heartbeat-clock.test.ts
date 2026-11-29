@@ -143,6 +143,7 @@ for (const factory of [
       const adapter = instance.adapter as ClockProbe
       adapter.setId('clock-own')
       const execute = adapter.db.execute.bind(adapter.db)
+      const transaction = adapter.db.transaction
       const owners = [
         'clock-minus',
         'clock-equal',
@@ -168,10 +169,12 @@ for (const factory of [
         }
         for (const timeout of [undefined, 1000, 0]) {
           const milliseconds = timeout ?? 15_000
-          // This fixture freezes all predicate references. Ordinary recovery is
-          // still multi-statement and receives no new snapshot/consistency promise.
+          // This fixture freezes all predicate references: recovery's statements and
+          // its phase transactions join this one. Ordinary recovery is still
+          // multi-statement and receives no new snapshot/consistency promise.
           await adapter.db.transaction(async (tx) => {
             adapter.db.execute = tx.execute.bind(tx)
+            adapter.db.transaction = (work) => work(tx)
             try {
               for (const [index, owner] of owners.entries()) {
                 await tx.execute(sql`
@@ -223,11 +226,13 @@ for (const factory of [
               ])
             } finally {
               adapter.db.execute = execute
+              adapter.db.transaction = transaction
             }
           })
         }
       } finally {
         adapter.db.execute = execute
+        adapter.db.transaction = transaction
         await adapter.stop().catch(() => undefined)
         const driver = adapter.db.$client
         if (driver.close && !driver.closed) await driver.close()

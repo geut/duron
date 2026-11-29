@@ -1261,6 +1261,7 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    * Uses the clients liveness table to detect dead owners: a client whose heartbeat is older than staleTimeoutMs (or missing) is considered dead.
+   * Expired archival and then requeue each run in their own transaction (see `_recoverLockedJobs`).
    *
    * @returns Promise resolving to the number of jobs recovered
    */
@@ -1290,8 +1291,17 @@ export abstract class PostgresBaseAdapter<
     let recoveredCount = 0
 
     // Archive expired active jobs from unresponsive clients
-    const expiredJobs = this._map(
-      await this.db.execute<{ id: string }>(sql`
+    recoveredCount += await this._recoverLockedJobs(
+      sql`
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.expires_at IS NOT NULL
+          AND j.expires_at <= now()
+          AND j.client_id IN ${unresponsiveClientIds}
+        FOR UPDATE OF j SKIP LOCKED
+      `,
+      (lockedIds) => sql`
         WITH locked_expired_jobs AS (
           SELECT j.*
           FROM ${this.tables.jobsActiveTable} j
@@ -1299,6 +1309,7 @@ export abstract class PostgresBaseAdapter<
             AND j.expires_at IS NOT NULL
             AND j.expires_at <= now()
             AND j.client_id IN ${unresponsiveClientIds}
+            AND j.id = ANY(${lockedIds})
           FOR UPDATE OF j SKIP LOCKED
         ),
         archived_jobs AS (
@@ -1337,20 +1348,27 @@ export abstract class PostgresBaseAdapter<
           RETURNING id
         )
         SELECT id FROM deleted_jobs
-      `),
+      `,
     )
 
-    recoveredCount += expiredJobs.length
-
     if (unresponsiveClientIds.length > 0) {
-      const result = this._map(
-        await this.db.execute<{ id: string }>(sql`
+      recoveredCount += await this._recoverLockedJobs(
+        sql`
+          SELECT j.id
+          FROM ${this.tables.jobsActiveTable} j
+          WHERE j.status = ${JOB_STATUS_ACTIVE}
+            AND j.client_id IN ${unresponsiveClientIds}
+            AND (j.expires_at IS NULL OR j.expires_at > now())
+          FOR UPDATE OF j SKIP LOCKED
+        `,
+        (lockedIds) => sql`
         WITH locked_jobs AS (
           SELECT j.id
           FROM ${this.tables.jobsActiveTable} j
           WHERE j.status = ${JOB_STATUS_ACTIVE}
             AND j.client_id IN ${unresponsiveClientIds}
             AND (j.expires_at IS NULL OR j.expires_at > now())
+            AND j.id = ANY(${lockedIds})
           FOR UPDATE OF j SKIP LOCKED
         ),
         updated_jobs AS (
@@ -1374,13 +1392,44 @@ export abstract class PostgresBaseAdapter<
           )
         )
         SELECT id FROM updated_jobs
-      `),
+      `,
       )
-
-      recoveredCount += result.length
     }
 
     return recoveredCount
+  }
+
+  /**
+   * Run one recovery phase in its own transaction. The first statement locks the
+   * phase's jobs; the second runs the phase's modifying statement on those IDs only.
+   * Under READ COMMITTED the second statement takes a new snapshot after the job
+   * locks, so it sees every step committed before them. Both statements use the
+   * transaction's BEGIN-time now().
+   *
+   * @returns Promise resolving to the number of rows the modifying statement returned
+   */
+  private async _recoverLockedJobs(
+    lockJobs: SQL,
+    modifyLockedJobs: (lockedIds: SQL) => SQL,
+  ): Promise<number> {
+    let phase: Promise<number> | undefined
+    try {
+      return await this.db.transaction((tx) => {
+        phase = (async () => {
+          const locked: { id: string }[] = this._map(await tx.execute<{ id: string }>(lockJobs))
+          if (locked.length === 0) return 0
+          // One uuid[] parameter, issued immediately after the lock statement:
+          // no other await between the two statements.
+          const lockedIds = sql`${sql.param(locked.map((row) => row.id))}::uuid[]`
+          return this._map(await tx.execute<{ id: string }>(modifyLockedJobs(lockedIds))).length
+        })()
+        return phase
+      })
+    } finally {
+      // A driver can reject the transaction on connection close before this
+      // callback settles. That does not discharge the phase's own work.
+      await phase?.catch(() => undefined)
+    }
   }
 
   // ============================================================================

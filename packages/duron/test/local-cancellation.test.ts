@@ -922,8 +922,9 @@ for (const factory of factories) {
             'unit released after both writes settled',
           )
           expect(h.starts).toEqual([next])
-          // Automatic discovery may have its next (empty) fetch in flight: check intents only.
-          expectState(h.client, [], 'intents')
+          // A periodic fetch issued while a write was pending joins the intent and may still be in
+          // flight here: the intent must drain once that fetch's token is removed.
+          await stateReached(h.client, (state) => state?.intents.length === 0, 'intents drain')
         } finally {
           await h.close()
         }
@@ -949,8 +950,9 @@ for (const factory of factories) {
           cancels.releaseAll()
           expect(await cancelling).toBe(false)
           expect(cancels.for(unknown)[0]!.result).toBe(false)
-          // Automatic discovery may have its next (empty) fetch in flight: check intents only.
-          expectState(h.client, [], 'intents')
+          // A periodic fetch issued while a write was pending joins the intent and may still be in
+          // flight here: the intent must drain once that fetch's token is removed.
+          await stateReached(h.client, (state) => state?.intents.length === 0, 'intents drain')
         } finally {
           await h.close()
         }

@@ -320,7 +320,7 @@ export interface GroupsConfigInput<
 > {
   /**
    * Function to determine the group key for a job.
-   * Jobs with the same group key will respect the group concurrency limit.
+   * Jobs of this action with the same group key share the group concurrency limit.
    * Use this to limit concurrent processing of related jobs (e.g., per user, per tenant).
    *
    * If not provided, all jobs for this action will use the '@default' group key.

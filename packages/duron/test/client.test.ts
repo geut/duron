@@ -1052,6 +1052,8 @@ function runClientTests(adapterFactory: AdapterFactory) {
         expect(group1Jobs.length).toEqual(2)
 
         await concurrencyClient.stop()
+        // Drop this test's own database only after a successful stop; retain it otherwise.
+        await databaseInstance.deleteDb()
       })
 
       it('should recover expired orphan jobs from dead processes and allow new jobs to proceed', async () => {
@@ -1147,6 +1149,8 @@ function runClientTests(adapterFactory: AdapterFactory) {
         expect(expiredJob.error).toBeTruthy()
 
         await concurrencyClient.stop()
+        // Drop this test's own database only after a successful stop; retain it otherwise.
+        await databaseInstance.deleteDb()
       })
     })
 

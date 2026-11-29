@@ -133,11 +133,24 @@ export const getPostgresConnection = async ({
 
   await waitForContainer(containerName, 'PostgreSQL init process complete')
 
-  let name: string
+  // One name per provisioning call: retries reuse it, so a partly provisioned database is never
+  // orphaned under a forgotten name. Nothing is dropped here; a final failure names the database.
+  const name = crypto.randomUUID().split('-').at(-1)!
+  let createIssued = false
+  let created = false
   await pRetry(
     async () => {
-      name = crypto.randomUUID().split('-').at(-1)!
-      await execFile('docker', ['exec', containerName, 'createdb', '-U', 'duron', name])
+      if (!created) {
+        const retry = createIssued
+        createIssued = true
+        await execFile('docker', ['exec', containerName, 'createdb', '-U', 'duron', name]).catch(
+          (error: Error) => {
+            // Only a retry may adopt the database its own earlier attempt created.
+            if (!retry || !error.message.includes('already exists')) throw error
+          },
+        )
+        created = true
+      }
       await execFile('docker', [
         'exec',
         containerName,
@@ -156,10 +169,14 @@ export const getPostgresConnection = async ({
       minTimeout: 100,
       maxTimeout: 100,
     },
-  )
+  ).catch((error: unknown) => {
+    throw new Error(`Failed to provision test database ${name}; it is retained if it exists`, {
+      cause: error,
+    })
+  })
 
   return {
-    CONNECTION_URL: `postgres://duron:duron@localhost:${port}/${name!}`,
+    CONNECTION_URL: `postgres://duron:duron@localhost:${port}/${name}`,
     deleteDb: async () => {
       await execFile('docker', ['exec', containerName, 'dropdb', '-U', 'duron', name])
     },

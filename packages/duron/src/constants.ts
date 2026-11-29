@@ -8,6 +8,8 @@ export const JOB_STATUS_COMPLETED = 'completed' as const
 export const JOB_STATUS_FAILED = 'failed' as const
 export const JOB_STATUS_CANCELLED = 'cancelled' as const
 
+// Expiry is not a status (recovery archives an expired job as failed), and archive is storage
+// membership, not a status: a restored job can keep a terminal status in active storage.
 export const JOB_STATUSES = [
   JOB_STATUS_CREATED,
   JOB_STATUS_ACTIVE,

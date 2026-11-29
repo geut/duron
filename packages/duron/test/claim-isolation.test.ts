@@ -95,6 +95,7 @@ async function claimDatabase() {
   const admin = postgres(CONNECTION_URL, { max: 1, connection: { statement_timeout: 5_000 } })
   const barrier = postgres(CONNECTION_URL, { max: 1, connection: { statement_timeout: 5_000 } })
   const adapters: PostgresAdapter[] = []
+  let primary: { error: unknown } | undefined
   // relayPort routes this adapter's owned sessions through the diagnostic relay.
   const adapter = (name: string, max?: number, relayPort?: number) => {
     const instance = new PostgresAdapter({ connection: options(name, max, relayPort) })
@@ -192,9 +193,23 @@ async function claimDatabase() {
         return rows[0]!['count'] === 1
       })
     },
+    // Records the test body's failure so a cleanup failure cannot replace it.
+    recordFailure(error: unknown): void {
+      primary = { error }
+    },
+    // Runs releaseDatabase(); a cleanup failure after a body failure keeps the body failure first.
+    async cleanup(): Promise<void> {
+      try {
+        await this.releaseDatabase()
+      } catch (cleanupError) {
+        if (!primary) throw cleanupError
+        // oxlint-disable-next-line preserve-caught-error
+        throw new AggregateError([primary.error, cleanupError], 'Test failed and cleanup failed')
+      }
+    },
     // Drop the owned database only after fresh evidence of zero other sessions.
     // Otherwise retain it for separately verified cleanup and fail with its name.
-    async cleanup(): Promise<void> {
+    async releaseDatabase(): Promise<void> {
       try {
         await barrier`SELECT pg_advisory_unlock_all()`.catch(() => undefined)
         for (const instance of adapters) await instance.stop().catch(() => undefined)
@@ -295,6 +310,9 @@ suite('Native PostgreSQL claim admission', () => {
         const result = await stale
         expect(await db.activeCount()).toBe(schedule.limit)
         expect(sqlState(rejection(result))).toBe('40001')
+      } catch (error) {
+        db.recordFailure(error)
+        throw error
       } finally {
         await db.cleanup()
       }
@@ -312,6 +330,9 @@ suite('Native PostgreSQL claim admission', () => {
         await a.fetch({ batch: schedule.batch })
         expect(await b.fetch({ batch: schedule.batch })).toEqual([])
         expect(await db.activeCount()).toBe(schedule.limit)
+      } catch (error) {
+        db.recordFailure(error)
+        throw error
       } finally {
         await db.cleanup()
       }
@@ -349,6 +370,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect((await claim).map((job) => job.id)).toEqual([ids[0]!])
       expect(await db.activeCount()).toBe(1)
       expect((await b.fetch({ batch: 1 })).map((job) => job.id)).toEqual([ids[1]!])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       await db.cleanup()
     }
@@ -375,6 +399,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect((await driver`SHOW transaction_isolation`)[0]!['transaction_isolation']).toBe(
         'read committed',
       )
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       await db.cleanup()
     }
@@ -429,6 +456,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(started).toEqual([])
       expect(await db.activeCount()).toBe(1)
       expect(relay.errors).toEqual([])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       relay.flush()
       await stopping?.catch(() => undefined)
@@ -477,6 +507,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(await stopping).toBe(true)
       expect(await db.activeCount()).toBe(0)
       expect(relay.errors).toEqual([])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       relay.flush()
       await stopping?.catch(() => undefined)
@@ -505,6 +538,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(statements.filter(isClaim)).toHaveLength(1)
       expect(await db.activeCount()).toBe(0)
       expect((rejection(await stopping) as Error).message).toContain('admitted-work drain')
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       await db.cleanup()
     }
@@ -537,6 +573,9 @@ suite('Native PostgreSQL claim admission', () => {
       const stopped = rejection(await stopping) as Error
       expect(stopped.message).toContain('admitted-work drain')
       expect(relay.errors).toEqual([])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       relay.flush()
       await a.stop().catch(() => undefined)
@@ -580,6 +619,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(clock!['timeout']).toBe('00:01:00')
       expect(await b.stop()).toBe(true)
       expect(relay.errors).toEqual([])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       relay.flush()
       await b.stop().catch(() => undefined)
@@ -639,6 +681,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect((await driver`SHOW transaction_isolation`)[0]!['transaction_isolation']).toBe(
         'read committed',
       )
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       // Release every owned gate before awaiting work or ending sessions.
       unlock.resolve()
@@ -722,6 +767,9 @@ suite('Native PostgreSQL claim admission', () => {
         } else {
           expect(resultB.status).toBe('fulfilled')
         }
+      } catch (error) {
+        db.recordFailure(error)
+        throw error
       } finally {
         // Release every owned gate before awaiting replay work or ending sessions.
         unlock.resolve()
@@ -763,6 +811,9 @@ suite('Native PostgreSQL claim admission', () => {
       await db.release()
       expect((await stale).status).toBe('fulfilled')
       expect(await db.activeCount()).toBe(3)
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       // Release the barrier before awaiting the legacy claim or ending its session.
       await db.release().catch(() => undefined)
@@ -818,6 +869,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(sqlState(rejection(result))).toBe('40001')
       handlers.resolve()
       await eventually(async () => (await db.activeCount()) === 0)
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
     } finally {
       handlers.resolve()
       await a.stop().catch(() => undefined)

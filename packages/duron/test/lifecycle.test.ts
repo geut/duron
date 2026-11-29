@@ -125,7 +125,8 @@ for (const factory of [
     }, 30_000)
 
     for (const syncPattern of ['pull', 'push'] as const) {
-      it(`drains the whole ${syncPattern} callback through public fetch dispatch`, async () => {
+      // Automatic discovery calls the Adapter's public fetch directly (not Client.fetch).
+      it(`drains the whole ${syncPattern} discovery chain through public Adapter fetch dispatch`, async () => {
         const instance = await factory.create()
         const adapter = instance.adapter as LifecycleProbe
         const entered = Promise.withResolvers<void>()
@@ -141,7 +142,7 @@ for (const factory of [
           logger: 'silent',
         })
         let calls = 0
-        client.fetch = async () => {
+        adapter.fetch = async () => {
           calls++
           entered.resolve()
           await release.promise

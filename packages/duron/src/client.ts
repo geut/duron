@@ -30,6 +30,7 @@ import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './const
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
 import { WaitManager } from './wait-manager.js'
+import { WorkerDiscovery } from './worker-discovery.js'
 
 /**
  * Extracts the inferred type from an action's input/output schema.
@@ -139,10 +140,12 @@ export interface BaseOptionsInput {
   /**
    * Synchronization pattern for fetching jobs from the database.
    *
-   * - `'pull'`: Periodically poll the database for new jobs at `pullInterval`
-   * - `'push'`: Listen for database notifications when jobs are available (real-time)
-   * - `'hybrid'`: Use both pull and push patterns (recommended for reliability)
-   * - `false`: Disable automatic job fetching (use `fetch()` manually)
+   * - `'pull'`: Periodic discovery at `pullInterval`
+   * - `'push'`: Availability notifications as a fast path, plus periodic discovery
+   * - `'hybrid'`: Same as `'push'` (recommended)
+   * - `false`: Disable automatic job fetching (use `fetch()` manually; startup recovery still runs)
+   *
+   * Enabled modes start one background discovery pass once the Client is running.
    *
    * @default 'hybrid'
    *
@@ -158,9 +161,10 @@ export interface BaseOptionsInput {
   syncPattern?: 'pull' | 'push' | 'hybrid' | false
 
   /**
-   * Worker pull interval and pending-wait reconciliation cadence/error cooldown.
-   * Wait reconciliation runs independently of actions and syncPattern, without fetching jobs.
-   * For waits only: floor/clamp positive finite values to 1–2,147,483,647; otherwise use 5000.
+   * Worker discovery cadence and failure cooldown, and (independently) pending-wait
+   * reconciliation cadence/error cooldown. Wait reconciliation runs regardless of actions and
+   * syncPattern, without fetching jobs. For both schedules: floor/clamp positive finite values
+   * to 1–2,147,483,647; otherwise use 5000.
    *
    * @default 5000
    */
@@ -175,8 +179,12 @@ export interface BaseOptionsInput {
   waitReadTimeout?: number
 
   /**
-   * Maximum number of jobs to fetch in a single batch from the database.
-   * Higher values reduce database round-trips but may increase memory usage.
+   * Automatic claim ceiling B and the default `fetch()` batch.
+   * Automatic discovery claims only while fewer than B claimed jobs are outstanding locally
+   * (queued, running or finalizing); hints claim one job. For the ceiling, positive finite
+   * values are floored/clamped to 1–Number.MAX_SAFE_INTEGER; otherwise 10. Manual `fetch()`
+   * batches are passed unchanged and may exceed B. Distinct from `actionConcurrencyLimit`
+   * and SQL group limits.
    *
    * @default 10
    */
@@ -247,6 +255,9 @@ export interface BaseOptionsInput {
    * Interval in milliseconds between job recovery runs.
    * Recovery checks for expired or stuck jobs and handles them appropriately.
    * Set to `0` to disable periodic recovery (only runs on startup).
+   * Runs inside worker discovery once strictly more than this many monotonic milliseconds
+   * have elapsed since startup recovery success or the last attempt's settlement; new claims
+   * pause until this Client's local work settles first.
    *
    * @default 60000
    */
@@ -358,9 +369,8 @@ export class Client<
   #logger: Logger
   #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
-  #pullInterval: NodeJS.Timeout | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
-  #lastRecoveryAt: number = 0
+  #discovery: WorkerDiscovery | null = null
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
   #mockInputSchemas = new Map<string, any>()
   #waits: WaitManager
@@ -391,6 +401,25 @@ export class Client<
     this.#logger = this.#normalizeLogger(options?.logger)
     this.#database.setId(this.#id)
     this.#database.setLogger(this.#logger)
+    if (this.#actions) {
+      const actions = this.#actions
+      this.#discovery = new WorkerDiscovery({
+        lifecycle: this.#lifecycle,
+        logger: this.#logger,
+        automatic: this.#options.syncPattern !== false,
+        pullInterval: this.#options.pullInterval,
+        batchSize: this.#options.batchSize,
+        recoverJobsInterval: this.#options.recoverJobsInterval,
+        // Automatic and manual discovery call the Adapter's public methods directly.
+        recover: () =>
+          this.#database.recoverJobs({
+            checksums: Object.values(actions).map((action) => action.checksum),
+            staleTimeoutMs: this.#options.heartbeatTimeout,
+          }),
+        claim: (batch) => this.#database.fetch({ batch }),
+        dispatch: (job) => this.#executeJob(job),
+      })
+    }
     this.#waits = new WaitManager(
       this.#database,
       this.#lifecycle,
@@ -710,6 +739,9 @@ export class Client<
   /**
    * Fetch and process jobs from the database.
    * Concurrency limits are determined from the latest job created for each groupKey.
+   * Calls are served one at a time with automatic discovery; a call may wait behind an
+   * admitted chain, a due recovery barrier or a failure cooldown. It returns after its claim,
+   * not after the claimed handlers finish. Without actions it returns [] without claiming.
    *
    * @param [options.batchSize] - Maximum number of jobs to fetch in this batch (defaults to `batchSize` from client options)
    * @returns Promise resolving to the array of fetched jobs
@@ -718,37 +750,11 @@ export class Client<
     return this.#lifecycle.run(async () => {
       await this.start()
 
-      if (!this.#actions) {
+      if (!this.#discovery) {
         return []
       }
 
-      // Run recovery periodically (time-based, always multi-process)
-      const now = Date.now()
-      if (
-        this.#options.recoverJobsInterval > 0 &&
-        now - this.#lastRecoveryAt > this.#options.recoverJobsInterval
-      ) {
-        this.#lastRecoveryAt = now
-        await this.#database.recoverJobs({
-          checksums: Object.values(this.#actions).map((action) => action.checksum),
-          staleTimeoutMs: this.#options.heartbeatTimeout,
-        })
-      }
-
-      this.#lifecycle.assertContinuation()
-
-      // Fetch jobs from each action's queue
-      // Concurrency limits are determined from the latest job created for each groupKey
-      const jobs = await this.#database.fetch({
-        batch: options.batchSize ?? this.#options.batchSize,
-      })
-
-      // Process fetched jobs
-      for (const job of jobs) {
-        this.#executeJob(job)
-      }
-
-      return jobs
+      return this.#discovery.fetch(options.batchSize ?? this.#options.batchSize)
     })
   }
 
@@ -1084,7 +1090,7 @@ export class Client<
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   async start(): Promise<boolean> {
-    return this.#lifecycle.start(
+    const started = await this.#lifecycle.start(
       this,
       async () => {
         if (!(await this.#database.start()) || !this.#lifecycle.accepting) return false
@@ -1096,11 +1102,10 @@ export class Client<
             staleTimeoutMs: this.#options.heartbeatTimeout,
           })
           if (!this.#lifecycle.accepting) return false
+          this.#discovery?.anchorRecovery()
         }
         this.#scheduleHeartbeat()
         if (this.#actions) {
-          if (this.#options.syncPattern === 'pull' || this.#options.syncPattern === 'hybrid')
-            this.#startPullLoop()
           if (this.#options.syncPattern === 'push' || this.#options.syncPattern === 'hybrid')
             this.#setupPushListener()
         }
@@ -1108,6 +1113,9 @@ export class Client<
       },
       () => this.stop(),
     )
+    // Worker discovery is admitted only once the Client is running.
+    if (started && this.#lifecycle.accepting) this.#discovery?.start()
+    return started
   }
 
   /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */
@@ -1127,10 +1135,7 @@ export class Client<
       clearTimeout(this.#heartbeatTimer)
       this.#heartbeatTimer = null
     }
-    if (this.#pullInterval) {
-      clearTimeout(this.#pullInterval)
-      this.#pullInterval = null
-    }
+    this.#discovery?.stop()
     if (this.#jobStatusListener) {
       this.#database.off('job-status-changed', this.#jobStatusListener)
       this.#jobStatusListener = null
@@ -1173,10 +1178,11 @@ export class Client<
    * Execute a job by finding its action and queuing it with the appropriate ActionManager.
    *
    * @param job - The job to execute
+   * @returns Actual local settlement (queued, running and finalizing work). Never rejects.
    */
-  #executeJob(job: Job) {
+  #executeJob(job: Job): Promise<void> {
     if (!this.#actions || !this.#lifecycle.accepting) {
-      return
+      return Promise.resolve()
     }
 
     const action = Object.values(this.#actions).find((a) => a.name === job.actionName)
@@ -1189,10 +1195,17 @@ export class Client<
         { jobId: job.id, actionName: job.actionName },
         `[Duron] Action not found for job ${job.id}`,
       )
-      this.#database.failJob({ jobId: job.id, error }).catch((dbError) => {
-        this.#logger.error({ error: dbError, jobId: job.id }, `[Duron] Error failing job ${job.id}`)
-      })
-      return
+      return this.#lifecycle
+        .run(() => this.#database.failJob({ jobId: job.id, error }))
+        .then(
+          () => undefined,
+          (dbError: unknown) => {
+            this.#logger.error(
+              { error: dbError, jobId: job.id },
+              `[Duron] Error failing job ${job.id}`,
+            )
+          },
+        )
     }
 
     // Get or create ActionManager for this action
@@ -1210,13 +1223,15 @@ export class Client<
     }
 
     // Queue job execution
-    actionManager.push(job).catch((err) => {
+    const queued = actionManager.push(job)
+    queued.done.catch((err) => {
       // Only log unexpected errors (not cancellation/timeout which are handled elsewhere)
       this.#logger.error(
         { err, jobId: job.id, actionName: action.name },
         `[Duron] Error executing job ${job.id} for action ${action.name}`,
       )
     })
+    return queued.settled
   }
 
   /**
@@ -1246,39 +1261,8 @@ export class Client<
   }
 
   /**
-   * Start the pull loop for periodically fetching jobs.
-   * Only starts if not already running.
-   */
-  #startPullLoop() {
-    if (this.#pullInterval) {
-      return
-    }
-
-    const pull = () => {
-      if (!this.#lifecycle.accepting) return
-      void this.#lifecycle
-        .run(async () => {
-          try {
-            await this.fetch({ batchSize: this.#options.batchSize })
-          } catch (error) {
-            this.#logger.error({ error }, '[Duron] [PullLoop] Error in pull loop')
-          }
-          if (this.#lifecycle.accepting) {
-            this.#pullInterval = setTimeout(pull, this.#options.pullInterval)
-          }
-        })
-        .catch((error: unknown) => {
-          this.#logger.error({ error }, '[Duron] Pull callback failed')
-        })
-    }
-
-    // Start immediately
-    pull()
-  }
-
-  /**
    * Setup the push listener for database notifications.
-   * Listens for 'job-available' events and fetches jobs when notified.
+   * Each 'job-available' hint merges one-job demand into worker discovery.
    */
   #setupPushListener() {
     if (this.#pushListenerSetup || !this.#lifecycle.accepting) {
@@ -1288,12 +1272,7 @@ export class Client<
     this.#pushListenerSetup = true
 
     this.#pushListener = () => {
-      if (!this.#lifecycle.accepting) return
-      void this.#lifecycle
-        .run(() => this.fetch({ batchSize: 1 }))
-        .catch((error: unknown) => {
-          this.#logger.error({ error }, '[Duron] [PushListener] Error fetching job')
-        })
+      this.#discovery?.request('hint')
     }
 
     this.#database.on('job-available', this.#pushListener)

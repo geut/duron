@@ -49,6 +49,7 @@ export class ActionJob<TAction extends Action<any, any, any>> {
   #timeoutId: NodeJS.Timeout | null = null
   #done: Promise<void>
   #resolve: (() => void) | null = null
+  #handler: Promise<unknown> = Promise.resolve()
   #jobSpan!: Span
 
   // ============================================================================
@@ -151,18 +152,20 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       // Execute handler within the job span context so that child spans inherit the trace
       const spanContext = trace.setSpan(context.active(), this.#jobSpan)
 
+      // Keep the raw handler promise: an abort/timeout can settle the race first.
+      const handler = lifecycleFor(this.#database).run(() =>
+        context.with(spanContext, () => {
+          // The tracked invocation is deferred. Stop can win after preparation.
+          if (!lifecycleFor(this.#database).accepting) {
+            throw new ActionCancelError(this.#action.name, this.#job.id)
+          }
+          this.#abortController.signal.throwIfAborted()
+          return this.#action.handler(ctx)
+        }),
+      )
+      this.#handler = handler
       await Promise.race([
-        lifecycleFor(this.#database)
-          .run(() =>
-            context.with(spanContext, () => {
-              // The tracked invocation is deferred. Stop can win after preparation.
-              if (!lifecycleFor(this.#database).accepting) {
-                throw new ActionCancelError(this.#action.name, this.#job.id)
-              }
-              this.#abortController.signal.throwIfAborted()
-              return this.#action.handler(ctx)
-            }),
-          )
+        handler
           .then((res) => {
             if (res !== undefined) {
               result = res
@@ -252,6 +255,14 @@ export class ActionJob<TAction extends Action<any, any, any>> {
    */
   waitForDone(): Promise<void> {
     return this.#done
+  }
+
+  /**
+   * Actual local settlement: execution/finalization finished and the raw handler promise
+   * settled, even when an abort or timeout won the race. Never rejects.
+   */
+  settled(): Promise<void> {
+    return Promise.allSettled([this.#done, this.#handler]).then(() => undefined)
   }
 
   /**

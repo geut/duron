@@ -77,10 +77,12 @@ const client = duron({
 
 **Optional.** Synchronization pattern for fetching jobs. Defaults to `'hybrid'`.
 
-- `'pull'` - Periodically poll the database
-- `'push'` - Listen for database notifications
-- `'hybrid'` - Use both pull and push (recommended)
-- `false` - Disable automatic fetching (manual only)
+- `'pull'` - Periodic discovery at `pullInterval`
+- `'push'` - Database availability notifications as a fast path, plus the same periodic discovery
+- `'hybrid'` - Same as `'push'` (recommended)
+- `false` - Disable automatic fetching. Explicit `fetch()` still works, and `recoverJobsOnStart` still applies
+
+In every enabled mode, a Client with actions starts one background discovery pass as soon as it is running (`start()` does not wait for it) and then checks for work every `pullInterval`, so jobs whose notification was lost, jobs requeued by recovery and jobs that became claimable when a group slot freed up are still found. Without `actions`, a Client never claims or recovers jobs; `fetch()` returns `[]`. `actions: {}` keeps worker behavior, so a claimed job of an unknown action is failed.
 
 ```ts
 {
@@ -104,9 +106,14 @@ const client = new Client({ database, waitReadTimeout: 3000 })
 
 ### `pullInterval`
 
-**Optional.** Interval in milliseconds between worker pull operations, and the cadence and error cooldown for pending-wait reconciliation in every sync mode. Defaults to `5000`. Wait reconciliation also runs without actions and with `syncPattern: false`; it never fetches or executes jobs.
+**Optional.** Defaults to `5000`. Used for two independent schedules:
 
-For wait scheduling only, a positive finite interval is floored and clamped to `1–2,147,483,647`; other accepted values use `5000`. Existing worker option validation and cadence are unchanged.
+- **Worker discovery** (Clients with actions and an enabled `syncPattern`): the interval between periodic discovery checks, and the cooldown after a failed discovery or recovery attempt.
+- **Pending-wait reconciliation** (every sync mode, with or without actions): its cadence and error cooldown. It never fetches or executes jobs.
+
+For both schedules, a positive finite interval is floored and clamped to `1–2,147,483,647`; other accepted values use `5000`. `getConfig()` still returns the value you passed.
+
+Periodic discovery is not reset or postponed by notifications or `fetch()` calls. Missed ticks are not replayed: while a discovery is running, further demand is merged into one pending request. After any discovery failure (for example, a `40001` serialization failure from a concurrent claim), every trigger waits one interval before the next claim, including notifications and queued `fetch()` calls. The failed claim is not replayed; the next claim is a new one.
 
 ```ts
 {
@@ -116,7 +123,12 @@ For wait scheduling only, a positive finite interval is floored and clamped to `
 
 ### `batchSize`
 
-**Optional.** Maximum number of jobs to fetch in a single batch. Defaults to `10`.
+**Optional.** Defaults to `10`. Two meanings:
+
+- **Automatic claim ceiling (B).** Automatic discovery claims at most B jobs per request, and only while this Client has fewer than B claimed jobs outstanding. A job counts from its claim until it has actually settled: queued locally, running, writing its result, and also while a timed-out or cancelled handler is still running. Automatic requests from notifications claim one job; startup and periodic requests claim up to the remaining room. For this ceiling, a positive finite value is floored and clamped to `1–Number.MAX_SAFE_INTEGER`; other accepted values use `10`.
+- **Default `fetch()` batch.** `fetch()` without `batchSize` passes this value unchanged.
+
+B is not the number of handlers that run at once. That is `actionConcurrencyLimit` per action, so with the defaults (B = 10, `actionConcurrencyLimit` = 100) at most ten automatically claimed jobs are outstanding. SQL group admission (`groupConcurrencyLimit` or `groups.concurrency`) is a separate limit across all workers. Jobs claimed by `fetch()` count toward B, and a `fetch()` batch can exceed B; automatic claiming then pauses until enough work settles. B limits claim admission only. It does not bound the rows that recovery examines, the backlog that manual calls create, or the total query rate.
 
 ```ts
 {
@@ -167,6 +179,10 @@ For wait scheduling only, a positive finite interval is floored and clamped to `
 ### `recoverJobsInterval`
 
 **Optional.** Interval in milliseconds between periodic job recovery runs. Defaults to `60000` (1 minute). Set to `0` to disable periodic recovery (only runs on startup).
+
+Periodic recovery is part of worker discovery, not a separate timer: when a discovery turn runs and more than this interval has elapsed, recovery runs first. Elapsed time is measured with a process-local monotonic clock (`performance.now()`, whole milliseconds), so changes to the system clock do not affect it. A successful startup recovery starts the interval; after that, each recovery attempt starts it again when that attempt finishes, whether it succeeded or failed. Exactly reaching the interval is not enough; it must be exceeded. Without startup recovery, the first discovery turn recovers. If a recovery attempt fails, that turn claims nothing and the `pullInterval` cooldown applies.
+
+Before recovery runs, the Client stops making new claims, including `fetch()` calls, and waits until all of its locally claimed jobs have settled, so recovery does not requeue jobs this Client is still running. A slow or stuck handler therefore also delays recovery and `fetch()`. One recovery call can affect any number of jobs and has no time limit.
 
 Recovery checks for:
 
@@ -244,7 +260,7 @@ await client.start()
 
 ### `stop()`
 
-Stop the Duron instance. Stops the pull loop, aborts all running jobs, waits for queues to drain, and stops the database.
+Stop the Duron instance. Stops worker discovery, aborts all running jobs, waits for queues to drain, and stops the database.
 
 ```ts
 await client.stop()
@@ -274,6 +290,8 @@ const jobId = await client.runAction('sendEmail', {
 ### `fetch(options?)`
 
 Manually fetch and process jobs from the database.
+
+Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. Direct `client.database.fetch()` calls are outside this coordination.
 
 ```ts
 const jobs = await client.fetch({

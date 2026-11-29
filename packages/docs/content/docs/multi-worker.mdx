@@ -224,7 +224,7 @@ process.on('SIGINT', async () => {
 
 The built-in PostgreSQL and PGLite adapters claim jobs with one `SERIALIZABLE` transaction per fetch. The claim query itself is unchanged: the latest unexpired job for each action name and group key supplies the concurrency limit, candidates are row-locked with `SKIP LOCKED`, and the oldest eligible jobs are claimed first. Claimed jobs are returned, and their handlers can start, only after the transaction commits.
 
-When concurrent claims from different workers would together exceed a group's limit, PostgreSQL rejects one of them with a serialization failure (SQLSTATE `40001`), either during the claim statement or at `COMMIT`. The rejected transaction claims nothing. Duron does not retry inside the fetch and does not turn the error into an empty result: a manual `client.fetch()` or `adapter.fetch()` call rejects with the original error, while automatic pull and push fetches log it and fetch again on their next pull or notification. A concurrent cancel, delete or time travel of a candidate job can also cause this error, and PostgreSQL tracks predicates coarsely, so occasional conflicts between unrelated groups are possible. Handle the rejection of a `fetch()` you start without awaiting.
+When concurrent claims from different workers would together exceed a group's limit, PostgreSQL rejects one of them with a serialization failure (SQLSTATE `40001`), either during the claim statement or at `COMMIT`. The rejected transaction claims nothing. Duron does not retry inside the fetch and does not turn the error into an empty result: a manual `client.fetch()` or `adapter.fetch()` call rejects with the original error. Automatic discovery logs the failure once, waits one `pullInterval`, and then makes a new claim; notifications and queued `client.fetch()` calls also wait for that cooldown. A concurrent cancel, delete or time travel of a candidate job can also cause this error, and PostgreSQL tracks predicates coarsely, so occasional conflicts between unrelated groups are possible. Handle the rejection of a `fetch()` you start without awaiting.
 
 Limits of this protection:
 
@@ -234,6 +234,18 @@ Limits of this protection:
 - If a claim's commit reply is lost, the outcome is uncertain. Duron does not run or replay that claim; existing liveness and recovery handle a job that was committed.
 - Known driver limitation, observed with postgres.js 3.4.9: if the database connection closes while any built-in transaction is open, including a claim, the driver can throw an uncaught exception from its own rollback attempt and keep that pooled connection unusable until the adapter closes. Under Node.js's default handling, an uncaught exception terminates the process. The uncommitted claim is not returned.
 - PGLite is a single-engine test backend; it runs claims one at a time and is not evidence of multi-process isolation.
+
+## Worker Discovery
+
+Each Client with actions coordinates its own job discovery:
+
+- **One discovery at a time.** The startup pass, periodic checks, notifications and `client.fetch()` calls share one queue and are served one at a time in arrival order. Notifications and periodic checks that arrive while a discovery is running are merged into one pending request.
+- **Safety in every mode.** With `syncPattern` `'push'`, `'hybrid'` or `'pull'`, the Client discovers work immediately after startup and then every `pullInterval`. Notifications only make discovery faster. Work whose notification was lost, work requeued by recovery, and work that becomes claimable after a group slot frees up or a job expires is found by the next periodic check.
+- **Automatic claim ceiling.** Automatic claims stop while this Client has `batchSize` claimed jobs outstanding (claimed, queued, running or finishing). See [`batchSize`](/docs/client-api#batchsize) for how this differs from `actionConcurrencyLimit` and SQL group limits.
+- **Recovery barrier.** When periodic recovery is due, the Client stops claiming and waits for its own claimed jobs to settle before it runs recovery. This keeps recovery from requeuing jobs that this Client is still running. It is not a database lock and does not coordinate with other workers.
+- **Failures.** After a failed discovery or recovery attempt, all discovery waits one `pullInterval`. Failed claims are never replayed.
+
+This coordination is local to one Client. Other Clients, and direct calls such as `client.database.fetch()` or `client.database.recoverJobs()`, are not coordinated with it. Cross-worker group limits rely on the claim admission described above, not on this local coordination.
 
 ## Cancellation and Stored Steps
 
@@ -263,7 +275,7 @@ Limits:
 Duron uses heartbeat-based liveness detection for crashed-instance recovery:
 
 1. **Heartbeat**: Each instance periodically upserts a liveness record in the `clients` table (every `heartbeatInterval`). PostgreSQL and PGLite use SQL `now()` for both the first write and subsequent updates.
-2. **Fetch-driven recovery**: A worker with configured actions checks recovery from `fetch()` after `recoverJobsInterval` elapses (default: 60 seconds). This interval does not create an independent recovery timer. Without a fetch, elapsed time alone does not trigger recovery. Setting `recoverJobsInterval` to `0` disables this fetch-triggered check.
+2. **Periodic recovery**: A worker with configured actions runs recovery during a discovery turn once more than `recoverJobsInterval` has elapsed (default: 60 seconds), measured with a monotonic process clock from the end of the previous attempt (or from a successful startup recovery). There is no separate recovery timer: automatic workers check at every `pullInterval`, and with `syncPattern: false` only `client.fetch()` calls run discovery turns. Recovery waits until this Client's own claimed jobs have settled (see [Worker Discovery](#worker-discovery)). Setting `recoverJobsInterval` to `0` disables periodic recovery.
 3. **On startup**: When `recoverJobsOnStart` is enabled, a worker recovers eligible jobs for its configured actions during startup.
 4. **Dead detection**: A foreign owner is fresh only when `last_seen_at > now() - heartbeatTimeout`. Equality is stale; a missing liveness row is also eligible. Recovery includes the current client ID regardless of its heartbeat and does not newly include null owners.
 5. **Recovery behavior**:
@@ -303,11 +315,11 @@ A rejected notification reply does not prove nondelivery: listeners may already 
 
 The whole `${schema}.${event}` string is one exact channel, including dots, case and quotes. Built-in payloads remain `{jobId}` for availability and `{jobId,status,clientId}` for terminal status. Emission uses bound `pg_notify` arguments; native channel/text/payload limits still apply, with no truncation, renaming or chunking. PostgreSQL channels are limited to 63 bytes and payloads to fewer than 8,000 bytes in the tested default configurations. This transport handling does not establish full custom-schema migration support.
 
-There is no ordinary notification deadline or background delivery queue. A stuck attempt can delay its caller even after the mutation commits. Shutdown observes it under the shared lifecycle budgets below; a timeout is not cancellation or proof of nondelivery. Notifications alone do not provide missed-event recovery. Recovery remains fetch-driven as described above, and this transport change adds no wait/worker reconciliation or recovery events.
+There is no ordinary notification deadline or background delivery queue. A stuck attempt can delay its caller even after the mutation commits. Shutdown observes it under the shared lifecycle budgets below; a timeout is not cancellation or proof of nondelivery. Notifications alone do not provide missed-event recovery. Periodic worker discovery and pending-wait reconciliation cover lost hints; recovery emits no notification and there are no recovery events.
 
 ## Lifecycle and Shutdown
 
-`client.stop()` closes admission immediately: it cancels scheduled heartbeat/pull/prune timers, disables new event-driven work, settles pending waits with `null`, and requests action cancellation. It observes actual admitted callbacks, actions and steps, including work that outlives an abort observer. Already-admitted operations and finalization may finish during draining; a late fetch result cannot start a new job handler.
+`client.stop()` closes admission immediately: it cancels scheduled heartbeat/discovery/prune timers, discards pending automatic discovery, rejects queued `client.fetch()` calls that have not started, disables new event-driven work, settles pending waits with `null`, and requests action cancellation. A discovery that has already started issues no new claim after the stop, and locally queued jobs do not start. It observes actual admitted callbacks, actions and steps, including work that outlives an abort observer. Already-admitted operations and finalization may finish during draining; a late fetch result cannot start a new job handler.
 
 Client and Adapter share four internal shutdown budgets. Each budget applies to the whole phase, not separately to nested calls or individual resources:
 
@@ -376,9 +388,10 @@ Keep `heartbeatTimeout` at least 3x `heartbeatInterval` to tolerate occasional m
 If jobs aren't being processed:
 
 1. **Check worker status**: Verify workers are running and connected to the database
-2. **Check sync pattern**: Ensure workers have `syncPattern: 'hybrid'` or `'pull'`
-3. **Check database connection**: Verify all processes can connect to the database
-4. **Check logs**: Look for errors in worker logs
+2. **Check sync pattern**: Ensure workers have `syncPattern` `'hybrid'`, `'push'` or `'pull'` (not `false`), and that `pullInterval` is not larger than the delay you can accept for work whose notification was lost
+3. **Check outstanding work**: Automatic claims pause while `batchSize` claimed jobs are still outstanding, and a due recovery waits for them to settle; a stuck handler delays both
+4. **Check database connection**: Verify all processes can connect to the database
+5. **Check logs**: Look for errors in worker logs
 
 ### Jobs Stuck in Active Status
 

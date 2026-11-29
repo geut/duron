@@ -28,9 +28,10 @@ import type {
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
+import { type FetchToken, LocalCancellation } from './local-cancellation.js'
 import { validateSchema } from './standard-schema.js'
 import { WaitManager } from './wait-manager.js'
-import { WorkerDiscovery } from './worker-discovery.js'
+import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
 
 /**
  * Extracts the inferred type from an action's input/output schema.
@@ -371,6 +372,7 @@ export class Client<
   #stopping: Promise<boolean> | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
   #discovery: WorkerDiscovery | null = null
+  #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
   #mockInputSchemas = new Map<string, any>()
   #waits: WaitManager
@@ -401,6 +403,7 @@ export class Client<
     this.#logger = this.#normalizeLogger(options?.logger)
     this.#database.setId(this.#id)
     this.#database.setLogger(this.#logger)
+    this.#cancellation = new LocalCancellation(this)
     if (this.#actions) {
       const actions = this.#actions
       this.#discovery = new WorkerDiscovery({
@@ -416,8 +419,7 @@ export class Client<
             checksums: Object.values(actions).map((action) => action.checksum),
             staleTimeoutMs: this.#options.heartbeatTimeout,
           }),
-        claim: (batch) => this.#database.fetch({ batch }),
-        dispatch: (job) => this.#executeJob(job),
+        claim: (batch) => this.#claim(batch),
       })
     }
     this.#waits = new WaitManager(
@@ -760,11 +762,19 @@ export class Client<
 
   /**
    * Cancel a job by its ID.
-   * If the job is currently being processed, it will be cancelled immediately.
-   * Otherwise, it will be cancelled in the database.
+   *
+   * - Running on this Client (handler started, including its finalization): aborts it in memory
+   *   and returns `true`; the job writes its own cancellation when it settles.
+   * - Otherwise: issues this call's own `Adapter.cancelJob` and returns `false`, even when the
+   *   database cancellation succeeds. Its rejection propagates to this caller only.
+   *
+   * A job this Client has claimed but not started (claim reply pending, or queued behind
+   * `actionConcurrencyLimit`) never starts its handler once such a call is admitted, even if the
+   * write is rejected; nothing retries or replays it, and the job can later be recovered. Jobs
+   * running on another Client keep running until their next write finds the job inactive.
    *
    * @param jobId - The ID of the job to cancel
-   * @returns Promise resolving to `true` if cancelled, `false` otherwise
+   * @returns Promise resolving to `true` if running here and aborted, `false` otherwise
    */
   async cancelJob(jobId: string) {
     return this.#lifecycle.run(async () => {
@@ -779,12 +789,16 @@ export class Client<
         }
       }
 
-      if (!cancelled) {
-        // If the job is not being processed, cancel it in the database
-        await this.#database.cancelJob({ jobId })
-      }
+      if (cancelled) return true
 
-      return cancelled
+      // Not running: register the intent synchronously, before this call's own write.
+      const settle = this.#cancellation.beginCancel(jobId)
+      try {
+        await this.#database.cancelJob({ jobId })
+      } finally {
+        settle()
+      }
+      return false
     })
   }
 
@@ -1180,7 +1194,14 @@ export class Client<
    * @param job - The job to execute
    * @returns Actual local settlement (queued, running and finalizing work). Never rejects.
    */
-  #executeJob(job: Job): Promise<void> {
+  #executeJob(job: Job, token: FetchToken): Promise<void> {
+    // Cancelled while this claim's reply was pending: suppress only, never write again.
+    const suppressed = this.#cancellation.suppressClaim(job.id, token)
+    if (suppressed) {
+      this.#logger.debug({ jobId: job.id }, `[Duron] Cancelled job ${job.id} not dispatched`)
+      return suppressed
+    }
+
     if (!this.#actions || !this.#lifecycle.accepting) {
       return Promise.resolve()
     }
@@ -1218,11 +1239,13 @@ export class Client<
         variables: this.#variables,
         logger: this.#logger,
         concurrencyLimit: this.#options.actionConcurrencyLimit,
+        cancellation: this.#cancellation,
       })
       this.#actionManagers.set(action.name, actionManager)
     }
 
-    // Queue job execution
+    // Queue job execution; fastq may start the worker synchronously inside push.
+    this.#cancellation.markQueued(job.id)
     const queued = actionManager.push(job)
     queued.done.catch((err) => {
       // Only log unexpected errors (not cancellation/timeout which are handled elsewhere)
@@ -1232,6 +1255,26 @@ export class Client<
       )
     })
     return queued.settled
+  }
+
+  /**
+   * Issue one Adapter.fetch, bound to its own token from immediately before the call until its
+   * returned jobs were dispatched or dropped (or the call rejected).
+   */
+  async #claim(batch: number): Promise<ClaimedBatch> {
+    const token = this.#cancellation.issueFetch()
+    let jobs: Job[]
+    try {
+      jobs = await this.#database.fetch({ batch })
+    } catch (error) {
+      this.#cancellation.releaseFetch(token)
+      throw error
+    }
+    return {
+      jobs,
+      dispatch: (job) => this.#executeJob(job, token),
+      release: () => this.#cancellation.releaseFetch(token),
+    }
   }
 
   /**

@@ -20,6 +20,15 @@ interface ManualRequest {
 
 type DiscoveryRequest = AutomaticRequest | ManualRequest
 
+/** One actual Adapter.fetch result, bound to that call by the claim function. */
+export interface ClaimedBatch {
+  jobs: Job[]
+  /** Queue a claimed job locally; resolves (never rejects) at its actual local settlement. */
+  dispatch: (job: Job) => Promise<void>
+  /** Called once every returned job was dispatched or dropped after the gate. */
+  release: () => void
+}
+
 export interface WorkerDiscoveryOptions {
   lifecycle: Lifecycle
   logger: Logger
@@ -29,9 +38,8 @@ export interface WorkerDiscoveryOptions {
   batchSize: number
   recoverJobsInterval: number
   recover: () => Promise<unknown>
-  claim: (batch: number) => Promise<Job[]>
-  /** Queue a claimed job locally; resolves (never rejects) at its actual local settlement. */
-  dispatch: (job: Job) => Promise<void>
+  /** Issue one Adapter.fetch; a rejection releases its own call-bound state. */
+  claim: (batch: number) => Promise<ClaimedBatch>
 }
 
 /** Worker cadence: floor/clamp positive finite values to 1–2,147,483,647 ms; otherwise 5000. */
@@ -241,14 +249,18 @@ export class WorkerDiscovery {
         this.#reserved += reserved
       }
       this.#options.lifecycle.assertContinuation()
-      const jobs = await this.#options.claim(batch)
+      const claimed = await this.#options.claim(batch)
       // Transfer the reservation into local accounting without a gap or double count.
       this.#reserved -= reserved
       reserved = 0
-      if (!this.#stopped && this.#options.lifecycle.accepting) {
-        for (const job of jobs) this.#track(this.#options.dispatch(job))
+      try {
+        if (!this.#stopped && this.#options.lifecycle.accepting) {
+          for (const job of claimed.jobs) this.#track(claimed.dispatch(job))
+        }
+      } finally {
+        claimed.release()
       }
-      if (request.kind === 'manual') request.resolve(jobs)
+      if (request.kind === 'manual') request.resolve(claimed.jobs)
     } catch (error) {
       this.#cooldownUntil = monotonicMs() + this.#interval
       if (request.kind === 'manual') {

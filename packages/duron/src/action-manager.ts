@@ -6,6 +6,7 @@ import { ActionJob } from './action-job.js'
 import type { Action } from './action.js'
 import type { Adapter, Job } from './adapters/adapter.js'
 import { lifecycleFor } from './lifecycle.js'
+import type { LocalCancellation } from './local-cancellation.js'
 
 export interface QueuedJob {
   /** Execution outcome, as before: rejects when execution throws. */
@@ -26,6 +27,8 @@ export interface ActionManagerOptions<TAction extends Action<any, any, any>> {
   variables: Record<string, unknown>
   logger: Logger
   concurrencyLimit: number
+  /** The owning Client's local cancellation state (queued-window suppression). */
+  cancellation: LocalCancellation
 }
 
 /**
@@ -43,6 +46,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   #queue: fastq.queueAsPromised<QueueEntry, void>
   #unstarted = new Set<QueueEntry>()
   #concurrencyLimit: number
+  #cancellation: LocalCancellation
   #activeJobs = new Map<string, ActionJob<TAction>>()
   #stopped: boolean = false
 
@@ -62,24 +66,23 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     this.#variables = options.variables
     this.#logger = options.logger
     this.#concurrencyLimit = options.concurrencyLimit
+    this.#cancellation = options.cancellation
 
     // Create fastq queue with action concurrency limit
     this.#queue = fastq.promise(async (entry: QueueEntry) => {
       this.#unstarted.delete(entry)
-      if (this.#stopped || !lifecycleFor(this.#database).accepting) {
-        entry.settle(Promise.resolve())
-        return
-      }
-
-      let actionJob: ActionJob<TAction> | undefined
+      let settlement: (() => Promise<void>) | undefined
       try {
+        if (this.#stopped || !lifecycleFor(this.#database).accepting) return
         await lifecycleFor(this.#database).run(() =>
-          this.#executeJob(entry.job, (created) => {
-            actionJob = created
+          this.#executeJob(entry.job, (settled) => {
+            settlement = settled
           }),
         )
       } finally {
-        entry.settle(actionJob?.settled() ?? Promise.resolve())
+        // Dequeued without reaching #executeJob (early return or rejected admission): release
+        // its queued state and any cancellation flag; settle once their writes settle.
+        entry.settle(settlement?.() ?? this.#cancellation.consumeQueued(entry.job.id))
       }
     }, this.#concurrencyLimit)
   }
@@ -162,8 +165,11 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     this.#stopped = true
     this.abortAll()
     const drained = this.#queue.killAndDrain()
-    // Killed queue entries never start a handler; their local accounting settles now.
-    for (const entry of this.#unstarted) entry.settle(Promise.resolve())
+    // Killed queue entries never start a handler; their local accounting settles now, or once
+    // the cancellation writes of a suppressed entry settle. Killed push promises never settle.
+    for (const entry of this.#unstarted) {
+      entry.settle(this.#cancellation.consumeQueued(entry.job.id))
+    }
     this.#unstarted.clear()
     await drained
     await Promise.all(
@@ -180,7 +186,19 @@ export class ActionManager<TAction extends Action<any, any, any>> {
    *
    * @param job - The job to execute
    */
-  async #executeJob(job: Job, created: (actionJob: ActionJob<TAction>) => void) {
+  async #executeJob(job: Job, track: (settled: () => Promise<void>) => void) {
+    // Same synchronous segment as #activeJobs.set: a cancelled queued entry is suppressed here,
+    // without an ActionJob or another cancellation write.
+    const suppressed = this.#cancellation.startQueued(job.id)
+    if (suppressed) {
+      this.#logger.debug(
+        { jobId: job.id },
+        `[ActionManager] Cancelled queued job ${job.id} not started`,
+      )
+      track(() => suppressed)
+      return
+    }
+
     // Create ActionJob for this job
     const actionJob = new ActionJob({
       job: {
@@ -197,7 +215,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       logger: this.#logger,
     })
     this.#activeJobs.set(job.id, actionJob)
-    created(actionJob)
+    track(() => actionJob.settled())
 
     try {
       // Execute the job - all error handling is done inside ActionJob.execute()

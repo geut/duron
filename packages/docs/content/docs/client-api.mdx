@@ -319,7 +319,16 @@ await client.cancelJob(jobId)
 
 - `jobId` - The ID of the job to cancel
 
-**Returns:** Promise resolving to `true` if cancelled, `false` otherwise
+**Returns:** Promise resolving to `true` if the job is running on this Client and was aborted, `false` otherwise
+
+What happens depends on where the job is:
+
+- **Running on this Client** (its handler has started, including while it finishes up after an abort): the handler is aborted in memory and the call returns `true`. The job writes its own cancellation when it settles.
+- **Anything else**: the call issues its own `Adapter.cancelJob` and returns `false`, even when the database cancellation succeeds. If that write rejects, the rejection reaches this caller only. Concurrent calls each issue their own write and get their own result.
+- **Claimed by this Client but not started**: the claim reply is still pending, or the job is queued behind `actionConcurrencyLimit`. Once a call is admitted, the job's handler never starts, even if the write rejects. Duron does not retry, replay or compensate the write. A job that a rejected write left active can later be recovered: requeued (and run again) if it has not expired, or archived as `failed` if it has. The suppressed claim keeps its slot in the automatic claim ceiling until the overlapping cancellation writes settle.
+- **Running on another Client**: the database cancellation does not stop it. Its handler continues until a step write finds the job inactive, then follows the normal failed-job path. A job that another Client has claimed or queued is not suppressed by a cancellation made elsewhere: its handler can still start and then fail when step creation returns `null`.
+
+This is in-process handling for this Client's own claims, not a durable or fenced cancellation guarantee. Cancellation never waits for worker discovery or the recovery barrier. After `stop()`, new external calls reject; a call made from a running handler during shutdown is still admitted, starts no handler, and its write is observed (or reported as incomplete) by the drain.
 
 ### `retryJob(jobId)`
 
@@ -356,6 +365,8 @@ console.log(result.output) // Typed based on action's output schema
 - `input` - Input data for the action (validated against action's input schema)
 - `options.signal` - Optional AbortSignal to cancel the operation. If aborted, the job will be cancelled and the promise will reject.
 - `options.timeout` - Optional timeout in milliseconds. If the job doesn't complete within this time, the job will be cancelled and the promise will reject.
+
+On abort or timeout the promise rejects immediately and `cancelJob(jobId)` runs in the background (its errors are logged), with the behavior described under [`cancelJob`](#canceljobjobid). `waitForJob` is different: its timeout or abort settles only that waiter and never cancels the job.
 
 **Returns:** Promise resolving to the job result with typed input and output
 

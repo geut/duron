@@ -76,7 +76,8 @@ const notAccepting = () => new Error('Lifecycle is not accepting work')
  * - Due recovery runs in the next chain even while local jobs are running (the adapter never
  *   requeues this worker's own jobs after its first successful recovery), then that chain
  *   claims as usual. Its interval is measured monotonically from startup recovery success or
- *   any attempt's settlement.
+ *   any attempt's settlement. Until one recovery has succeeded (startup or periodic), every
+ *   chain recovers first, so nothing is claimed while the adapter still includes its own id.
  * - Any chain failure applies one effective pullInterval cooldown to all triggers.
  * - Direct Adapter calls (including via client.database) are outside this coordinator.
  */
@@ -91,6 +92,7 @@ export class WorkerDiscovery {
   #stopped = false
   #cooldownUntil = -Infinity
   #recoveredAt = -Infinity
+  #recoverySucceeded = false
   #reserved = 0
   #local = new Set<Promise<void>>()
   #tick: ReturnType<typeof setTimeout> | null = null
@@ -105,6 +107,7 @@ export class WorkerDiscovery {
   /** Successful startup recovery anchors the next periodic recovery interval. */
   anchorRecovery(): void {
     this.#recoveredAt = monotonicMs()
+    this.#recoverySucceeded = true
   }
 
   /** Admit discovery after the Client is running: one immediate pass, then periodic safety. */
@@ -180,7 +183,7 @@ export class WorkerDiscovery {
 
   #recoveryDue(now: number): boolean {
     const interval = this.#options.recoverJobsInterval
-    return interval > 0 && now - this.#recoveredAt > interval
+    return interval > 0 && (!this.#recoverySucceeded || now - this.#recoveredAt > interval)
   }
 
   #pump(): void {
@@ -229,6 +232,7 @@ export class WorkerDiscovery {
       if (recover) {
         try {
           await this.#options.recover()
+          this.#recoverySucceeded = true
         } finally {
           this.#recoveredAt = monotonicMs()
         }

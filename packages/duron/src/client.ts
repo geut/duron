@@ -259,9 +259,10 @@ export interface BaseOptionsInput {
    * Recovery checks for expired or stuck jobs and handles them appropriately.
    * Set to `0` to disable periodic recovery (only runs on startup).
    * Runs inside worker discovery once strictly more than this many monotonic milliseconds
-   * have elapsed since startup recovery success or the last attempt's settlement. It runs
-   * while this Client's jobs are running and does not pause claiming: it rescues other
-   * workers' abandoned jobs and never touches this Client's own running jobs.
+   * have elapsed since startup recovery success or the last attempt's settlement. Until one
+   * recovery has succeeded, every discovery turn recovers first and claims only after success.
+   * It runs while this Client's jobs are running and does not pause claiming: it rescues
+   * other workers' abandoned jobs and never touches this Client's own running jobs.
    *
    * @default 60000
    */

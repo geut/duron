@@ -260,6 +260,84 @@ for (const factory of factories) {
       TEST_MS,
     )
 
+    it(
+      'without startup recovery no job is claimed until a recovery succeeds; a live job is never requeued (fault-injected)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const release = Promise.withResolvers<void>()
+        const events: Event[] = []
+        try {
+          let runs = 0
+          const action = defineAction()({
+            name: 'gated',
+            handler: async () => {
+              runs++
+              await release.promise
+              return {}
+            },
+          })
+          client = new Client({
+            id: 'gated-worker',
+            database: instance.adapter,
+            actions: { gated: action },
+            syncPattern: 'pull',
+            pullInterval: 20,
+            recoverJobsOnStart: false,
+            recoverJobsInterval: 150,
+            logger: 'silent',
+          })
+          const trace = traceCalls(instance.adapter, events)
+          const injected = new Error('injected recovery failure')
+          trace.failRecovery(injected)
+          const claims = () => events.filter((event) => event === 'fetch:start').length
+          expect(await client.start()).toBe(true)
+          const jobId = await client.runAction('gated', {})
+
+          // Every chain retries recovery after the cooldown and claims nothing.
+          await eventually(() => trace.recoveries() >= 3, 'failed recovery is retried', SHORT_MS)
+          await expect(client.fetch()).rejects.toBe(injected)
+          expect(claims()).toBe(0)
+          expect(runs).toBe(0)
+          expect(await status(instance.adapter, jobId)).toBe('created')
+
+          // Once one recovery succeeds, claiming proceeds.
+          trace.failRecovery(null)
+          await eventually(
+            () => runs === 1,
+            'the job is claimed after a successful recovery',
+            SHORT_MS,
+          )
+          const claimed = await instance.adapter.getJobById(jobId)
+          expect(claimed).toMatchObject({ status: 'active', clientId: 'gated-worker' })
+
+          // Normal cadence: periodic recovery runs while the job is live and leaves it alone.
+          const recoveriesWhileLive = trace.recoveries()
+          await eventually(
+            () => trace.recoveries() > recoveriesWhileLive + 1,
+            'periodic recovery runs while the job is live',
+            SHORT_MS,
+          )
+          const live = await instance.adapter.getJobById(jobId)
+          expect(live).toMatchObject({ status: 'active', clientId: 'gated-worker' })
+          expect(live?.startedAt?.getTime()).toBe(claimed?.startedAt?.getTime())
+          release.resolve()
+          await eventually(
+            async () => (await status(instance.adapter, jobId)) === 'completed',
+            'the job completes once',
+            SHORT_MS,
+          )
+          expect(runs).toBe(1)
+          expect(trace.overlap).toBe(0)
+        } finally {
+          release.resolve()
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      },
+      TEST_MS,
+    )
+
     describe('monotonic recovery cadence (controlled clock)', () => {
       let restore: Array<() => void> = []
       afterEach(() => {

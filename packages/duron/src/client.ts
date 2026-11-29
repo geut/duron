@@ -231,6 +231,10 @@ export interface BaseOptionsInput {
    * These jobs will be reset to 'created' status so they can be picked up again.
    * The first successful recovery after start (this one, or the first periodic recovery when
    * disabled) also rescues jobs a previous process with this Client's id left active.
+   * With this option false and `recoverJobsInterval` 0, Duron runs no recovery: such jobs are
+   * never rescued automatically, and the first successful direct `database.recoverJobs()`
+   * call after start includes this Client's id and can requeue its running jobs. Call it
+   * before claiming, or keep startup recovery on.
    *
    * @default true
    */
@@ -262,7 +266,10 @@ export interface BaseOptionsInput {
    * have elapsed since startup recovery success or the last attempt's settlement. Until one
    * recovery has succeeded, every discovery turn recovers first and claims only after success.
    * It runs while this Client's jobs are running and does not pause claiming: it rescues
-   * other workers' abandoned jobs and never touches this Client's own running jobs.
+   * other workers' abandoned jobs and never touches this Client's own running jobs. That
+   * guarantee covers Duron's own startup and periodic recovery, not a first direct
+   * `database.recoverJobs()` call (see `recoverJobsOnStart`) or a direct call that overlaps
+   * the first recovery.
    *
    * @default 60000
    */

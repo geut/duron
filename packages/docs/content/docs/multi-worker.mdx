@@ -254,7 +254,7 @@ Limits:
 - They describe the stored result as of the cancellation's commit, until a later time travel, prune or reset changes the job. False time travel restores the job and its steps as they were archived, and each step method keeps its existing guard, so `cancelJobStep` still accepts an active step under a restored `cancelled` job.
 - A call that waited checks expiry against its transaction's start time, not the time it acquired the lock. Archived `finishedAt` and `updatedAt` are the application time taken before any wait.
 - Lock waits have no deadline. A cancellation can wait for in-flight step creations, other terminators, recovery and claims (including claims holding candidate rows they did not select). `completeJob` and `failJob` can wait for step creations, cancellation and recovery. A step creation can wait for terminators and recovery. Step creations can keep overtaking a waiting cancellation, completion or failure, so a busy job can delay them. `client.stop()` observes such waits within its shutdown budgets but does not cut them short; an unfinished wait is reported as an incomplete drain.
-- Known recovery residual (not fixed): a recovery pass works from a snapshot taken before it locks the job. A step committed in between can survive a requeue that should have deleted it, and, if its creation began before the job expired, can be lost when an expired job is archived.
+- Recovery's own step handling, including steps created while recovery runs, is described in [Recovery and concurrent steps](#recovery-and-concurrent-steps).
 - This is storage behavior only. `client.cancelJob()` aborts a job that this Client is running in memory; otherwise it cancels in the database. A database cancellation does not stop a handler that is already running elsewhere, and a job this Client has claimed but not yet started (still being fetched or queued) also takes the database path: its handler can still start and then fail when step creation returns `null`. Either handler continues until a step write returns "not active". Local handling of claimed-but-not-started jobs is separate follow-up work.
 - PGLite runs one statement at a time; it shows the same sequential results, not concurrent locking behavior.
 
@@ -269,6 +269,21 @@ Duron uses heartbeat-based liveness detection for crashed-instance recovery:
 5. **Recovery behavior**:
    - **Expired jobs** (exceeded timeout): Archived as failed with error information
    - **Stuck jobs** (not expired): Reset to `created` status and can be picked up by any worker
+
+### Recovery and concurrent steps
+
+On PostgreSQL, each recovery phase (expired archival, then requeue) runs in its own transaction. It first locks the eligible jobs, skipping jobs another transaction holds, and then archives or requeues only those jobs in a second statement. That statement sees every step committed before the job was locked:
+
+- A requeue that discards steps (job checksum not retained) deletes them all, so the next run cannot recover a step from the discarded execution.
+- Expired archival archives every such step before the job's active rows are deleted. A step ID that a step creation returned is in active or archive storage.
+- A step creation that holds the job when recovery locks it makes recovery skip that job until a later pass. A step creation that arrives after the lock waits and then returns `null`.
+
+Limits:
+
+- The guarantees hold only under effective `READ COMMITTED` isolation (the PostgreSQL default) and only for the built-in writers. Duron does not set the isolation level. Other isolation levels have not been verified. Custom `_recoverJobs` overrides, workers on older Duron versions and direct SQL do not take part.
+- This covers which steps are archived or deleted, not their versions. A step status write can still commit while recovery copies its steps, and the copy can then have the earlier version. It is not ownership or execution fencing.
+- Each phase uses its own transaction start time for expiry checks and written timestamps. A job that expires after archival starts and before requeue starts is handled by a later pass. A failure or shutdown between the two statements rolls that phase back and rejects `recoverJobs`. A phase that already committed stays committed.
+- Recovery holds its job locks until the phase commits, with no deadline. It needs a few more database round trips than a single statement.
 
 After a successful drain, shutdown deletes the instance's liveness row before closing its database resources. Other instances can then discover eligible jobs on their next recovery pass without waiting for heartbeat staleness. If admitted work does not drain, Duron withholds that deletion and reports incomplete shutdown. A failed deletion is not reported as a successful release; existing staleness recovery still applies to a retained row.
 

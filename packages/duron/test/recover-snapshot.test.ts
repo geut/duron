@@ -70,8 +70,9 @@ async function within<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-// Evidence: every case prints the rows it asserts.
+// Evidence: with KR_EVIDENCE=1, every case prints the rows it asserts.
 function record(label: string, value: unknown): void {
+  if (process.env['KR_EVIDENCE'] !== '1') return
   // oxlint-disable-next-line no-console
   console.log(`[KR] ${label} ${JSON.stringify(value)}`)
 }
@@ -214,6 +215,7 @@ async function recoveryDatabase() {
   const session = (applicationName: string) =>
     postgres(CONNECTION_URL, {
       max: 1,
+      onnotice: () => undefined,
       connection: { application_name: applicationName, statement_timeout: 5_000 },
     })
   const admin = session('kr-admin')
@@ -222,6 +224,7 @@ async function recoveryDatabase() {
   const adapters: PostgresAdapter[] = []
   const inFlight: Promise<unknown>[] = []
   let lockHolder: { release: () => void; done: Promise<unknown> } | null = null
+  const heldKeys = new Set<number>()
 
   const lockWaitBlockers = async (applicationName: string): Promise<string[] | null> => {
     const rows = await admin`
@@ -375,8 +378,11 @@ async function recoveryDatabase() {
     },
     async hold(key: number): Promise<void> {
       await barrier`SELECT pg_advisory_lock(${key})`
+      heldKeys.add(key)
     },
+    // Idempotent: releases a key only while the barrier session holds it.
     async release(key: number): Promise<void> {
+      if (!heldKeys.delete(key)) return
       await barrier`SELECT pg_advisory_unlock(${key})`
     },
     // Drop only after fresh evidence of zero other sessions; otherwise retain and fail.
@@ -384,6 +390,7 @@ async function recoveryDatabase() {
       try {
         lockHolder?.release()
         await lockHolder?.done
+        heldKeys.clear()
         await barrier`SELECT pg_advisory_unlock_all()`.catch(() => undefined)
         const drained = await Promise.race([
           Promise.all(inFlight).then(() => true),

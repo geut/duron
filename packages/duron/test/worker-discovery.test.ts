@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
 import pino from 'pino'
 
 import { defineAction } from '../src/action.js'
@@ -112,6 +113,12 @@ async function statuses(adapter: Adapter, ids: string[]) {
 
 function count<T>(values: T[], value: T) {
   return values.filter((item) => item === value).length
+}
+
+// Fixture: reassign an active job to another owner that has no liveness row.
+async function abandonTo(adapter: Adapter, jobId: string, owner: string) {
+  const db = (adapter as unknown as { db: { execute: (query: SQL) => Promise<unknown> } }).db
+  await db.execute(sql`UPDATE duron.jobs_active SET client_id = ${owner} WHERE id = ${jobId}`)
 }
 
 // Held: pass-through wrapper on a public Adapter instance method, paused until released.
@@ -336,6 +343,9 @@ for (const factory of factories) {
           // Direct Adapter claim is outside the Client coordinator: SQL-active, never executed.
           const claimed = await instance.adapter.fetch({ batch: 1 })
           expect(claimed.map((job) => job.id)).toEqual([jobId])
+          // Fixture: hand the claim to another owner without liveness. Periodic recovery
+          // rescues other owners' work, never this worker's own claims.
+          await abandonTo(instance.adapter, jobId, 'gone-worker')
           await eventually(
             async () => (await status(instance.adapter, jobId)) === 'completed',
             'periodic recovery requeues and the worker completes the same job',
@@ -1013,67 +1023,6 @@ for (const factory of factories) {
           expect(fetch.batches).toHaveLength(1)
         } finally {
           fetch.releaseAll()
-          await closeInstance(client, instance)
-        }
-      },
-      TEST_MS,
-    )
-
-    it(
-      'stop during the recovery barrier rejects waiting calls and starts no recovery (held)',
-      async () => {
-        const instance = await factory.create()
-        let client: Client<any, any> | null = null
-        const release = Promise.withResolvers<void>()
-        try {
-          let started = 0
-          let aborted = false
-          const action = defineAction()({
-            name: 'stop-barrier',
-            handler: async (ctx) => {
-              started++
-              await ctx.step('hold', async ({ signal }) => {
-                signal.addEventListener('abort', () => {
-                  aborted = true
-                })
-                await release.promise
-                return {}
-              })
-              return {}
-            },
-          })
-          client = new Client({
-            database: instance.adapter,
-            actions: { 'stop-barrier': action },
-            syncPattern: false,
-            recoverJobsOnStart: true,
-            recoverJobsInterval: 100,
-            logger: 'silent',
-          })
-          const realRecover = instance.adapter.recoverJobs.bind(instance.adapter)
-          let recoveries = 0
-          instance.adapter.recoverJobs = async (options) => {
-            recoveries++
-            return realRecover(options)
-          }
-          await client.runAction('stop-barrier', {})
-          expect(await client.fetch()).toHaveLength(1)
-          await eventually(() => started === 1, 'handler holds local work')
-          await Bun.sleep(150) // recovery is now due
-          const waiting = client.fetch().then(
-            () => 'resolved',
-            (error: Error) => error.message,
-          )
-          await Bun.sleep(50)
-          const before = recoveries
-          const stopped = client.stop()
-          expect(await waiting).toBe('Lifecycle is not accepting work')
-          expect(aborted).toBe(true)
-          release.resolve()
-          expect(await stopped).toBe(true)
-          expect(recoveries).toBe(before)
-        } finally {
-          release.resolve()
           await closeInstance(client, instance)
         }
       },

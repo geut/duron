@@ -73,6 +73,25 @@ function countCalls(adapter: Adapter, name: 'fetch' | 'recoverJobs') {
   return () => calls
 }
 
+// Held: pass-through wrapper on the public Adapter.recoverJobs; every call after install
+// waits for release before the real recovery runs.
+function holdRecovery(adapter: Adapter) {
+  const real = adapter.recoverJobs.bind(adapter)
+  const gate = Promise.withResolvers<void>()
+  let entered = 0
+  adapter.recoverJobs = async (options) => {
+    entered++
+    await gate.promise
+    return real(options)
+  }
+  return {
+    get entered() {
+      return entered
+    },
+    release: () => gate.resolve(),
+  }
+}
+
 // Pass-through wrapper on the public Adapter.fetch that counts settled claims.
 function countSettledClaims(adapter: Adapter) {
   const real = adapter.fetch.bind(adapter)
@@ -132,12 +151,13 @@ const factories: AdapterFactory[] = [
 for (const factory of factories) {
   describe(`Cross-mechanism acceptance with ${factory.name}`, () => {
     it(
-      'settles a wait through wait reconciliation while a due recovery barrier blocks worker discovery (held, fault-injected)',
+      'settles a wait through wait reconciliation while a held due recovery blocks worker discovery (held, fault-injected)',
       async () => {
         const instance = await factory.create()
         const adapter = instance.adapter
         const release = Promise.withResolvers<void>()
         await withOwnedDatabase(instance, async (owned) => {
+          let recovery: ReturnType<typeof holdRecovery> | null = null
           try {
             let runs = 0
             const action = defineAction()({
@@ -163,12 +183,14 @@ for (const factory of factories) {
             // The fixture claim below bypasses the Client's discovery chain and its counter.
             const directClaim = adapter.fetch.bind(adapter)
             const discoveries = countCalls(adapter, 'fetch')
-            const recoveries = countCalls(adapter, 'recoverJobs')
             expect(await client.start()).toBe(true)
             const heldId = await client.runAction('held', {})
             await eventually(() => runs === 1, 'the held handler occupies the only automatic slot')
-            // Recovery is now due. It waits for the held handler, and so does all discovery.
-            await Bun.sleep(300)
+            // The next periodic recovery comes due while the handler runs and is held there.
+            // Worker discovery runs one chain at a time, so all discovery waits behind it.
+            recovery = holdRecovery(adapter)
+            const held = recovery
+            await eventually(() => held.entered === 1, 'a due periodic recovery is held')
             let manualSettled = false
             const manual = client.fetch({ batchSize: 1 }).finally(() => {
               manualSettled = true
@@ -176,7 +198,6 @@ for (const factory of factories) {
             // Observed so an early body failure cannot leave it as an unhandled rejection.
             void manual.catch(() => undefined)
             const discoveriesBlocked = discoveries()
-            const recoveriesBlocked = recoveries()
 
             const id = (await adapter.createJob(jobOptions))!
             expect((await directClaim({ batch: 1 })).map((job) => job.id)).toEqual([id])
@@ -202,21 +223,25 @@ for (const factory of factories) {
             })
             expect(dropped['job-status-changed']).toBeGreaterThan(0)
 
-            // Worker discovery stayed blocked behind the barrier the whole time.
+            // Worker discovery stayed blocked behind the held recovery the whole time.
             expect(manualSettled).toBe(false)
             expect(discoveries()).toBe(discoveriesBlocked)
-            expect(recoveries()).toBe(recoveriesBlocked)
+            expect(held.entered).toBe(1)
             expect(runs).toBe(1)
             expect(await status(adapter, heldId)).toBe('active')
 
-            release.resolve()
+            held.release()
             await manual
+            // The released recovery left this worker's own running job alone.
+            expect(await status(adapter, heldId)).toBe('active')
+            release.resolve()
             await eventually(
               async () => (await status(adapter, heldId)) === 'completed',
               'the held job completes after release',
             )
-            expect(recoveries()).toBeGreaterThan(recoveriesBlocked)
+            expect(runs).toBe(1)
           } finally {
+            recovery?.release()
             release.resolve()
           }
         })

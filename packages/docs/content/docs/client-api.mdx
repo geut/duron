@@ -170,6 +170,8 @@ B is not the number of handlers that run at once. That is `actionConcurrencyLimi
 
 **Optional.** Whether to recover stuck jobs on startup. Defaults to `true`.
 
+Startup recovery also rescues jobs that a previous process with the same Client `id` left active. Only the first successful recovery after start does this; when `recoverJobsOnStart` is `false`, the first periodic recovery does it instead.
+
 ```ts
 {
   recoverJobsOnStart: true,
@@ -182,7 +184,7 @@ B is not the number of handlers that run at once. That is `actionConcurrencyLimi
 
 Periodic recovery is part of worker discovery, not a separate timer: when a discovery turn runs and more than this interval has elapsed, recovery runs first. Elapsed time is measured with a process-local monotonic clock (`performance.now()`, whole milliseconds), so changes to the system clock do not affect it. A successful startup recovery starts the interval; after that, each recovery attempt starts it again when that attempt finishes, whether it succeeded or failed. Exactly reaching the interval is not enough; it must be exceeded. Without startup recovery, the first discovery turn recovers. If a recovery attempt fails, that turn claims nothing and the `pullInterval` cooldown applies.
 
-Before recovery runs, the Client stops making new claims, including `fetch()` calls, and waits until all of its locally claimed jobs have settled, so recovery does not requeue jobs this Client is still running. A slow or stuck handler therefore also delays recovery and `fetch()`. One recovery call can affect any number of jobs and has no time limit.
+Recovery runs while this Client's jobs are running and does not pause claiming: after the recovery, the same discovery turn claims as usual. Periodic recovery rescues other workers' abandoned jobs and never touches this Client's own running jobs. As a trade-off, if one of this Client's own jobs is lost locally while the process keeps running, periodic recovery does not rescue it; its own timeout and expiry handling still applies. One recovery call can affect any number of jobs and has no time limit.
 
 Recovery checks for:
 
@@ -293,8 +295,6 @@ Manually fetch and process jobs from the database.
 
 Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. Direct `client.database.fetch()` calls are outside this coordination.
 
-**Warning:** Do not await `client.fetch()` inside a job handler. While periodic recovery is due, `fetch()` waits for this Client's running jobs to settle, including the handler that is waiting for it. The call can then wait until `client.stop()` rejects it.
-
 ```ts
 const jobs = await client.fetch({
   batchSize: 20,
@@ -328,7 +328,7 @@ What happens depends on where the job is:
 - **Claimed by this Client but not started**: the claim reply is still pending, or the job is queued behind `actionConcurrencyLimit`. Once a call is admitted, the job's handler never starts, even if the write rejects. Duron does not retry, replay or compensate the write. A job that a rejected write left active can later be recovered: requeued (and run again) if it has not expired, or archived as `failed` if it has. The suppressed claim keeps its slot in the automatic claim ceiling until the overlapping cancellation writes settle.
 - **Running on another Client**: the database cancellation does not stop it. Its handler continues until a step write finds the job inactive, then follows the normal failed-job path. A job that another Client has claimed or queued is not suppressed by a cancellation made elsewhere: its handler can still start and then fail when step creation returns `null`.
 
-This is in-process handling for this Client's own claims, not a durable or fenced cancellation guarantee. Cancellation never waits for worker discovery or the recovery barrier. After `stop()`, new external calls reject; a call made from a running handler during shutdown is still admitted, starts no handler, and its write is observed (or reported as incomplete) by the drain.
+This is in-process handling for this Client's own claims, not a durable or fenced cancellation guarantee. Cancellation never waits for worker discovery or recovery. After `stop()`, new external calls reject; a call made from a running handler during shutdown is still admitted, starts no handler, and its write is observed (or reported as incomplete) by the drain.
 
 ### `retryJob(jobId)`
 

@@ -15,13 +15,35 @@ import { type AdapterFactory, pgliteFactory, postgresFactory } from './adapters.
 //   both spies are restored before stop so lifecycle budgets observe the real clock.
 
 const OBSERVE_MS = 10_000
+const SHORT_MS = 2_000
 const TEST_MS = 40_000
 
-async function eventually(check: () => boolean | Promise<boolean>, message: string) {
-  const end = performance.now() + OBSERVE_MS
+async function eventually(
+  check: () => boolean | Promise<boolean>,
+  message: string,
+  bound = OBSERVE_MS,
+) {
+  const end = performance.now() + bound
   while (!(await check())) {
     if (performance.now() >= end) throw new Error(`Bounded observation exceeded: ${message}`)
     await Bun.sleep(5)
+  }
+}
+
+async function within<T>(promise: Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Bounded observation exceeded: ${message}`)),
+          SHORT_MS,
+        )
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -92,7 +114,94 @@ const factories: AdapterFactory[] = [
 for (const factory of factories) {
   describe(`Worker recovery with ${factory.name}`, () => {
     it(
-      'due recovery under a full ceiling waits for actual local settlement and precedes the next claim (held)',
+      'due recovery runs while a long local job holds; claiming continues and the own running job is untouched (held)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const release = Promise.withResolvers<void>()
+        const events: Event[] = []
+        try {
+          let longRuns = 0
+          let shortRuns = 0
+          const long = defineAction()({
+            name: 'long',
+            handler: async () => {
+              longRuns++
+              await release.promise
+              return {}
+            },
+          })
+          const short = defineAction()({
+            name: 'short',
+            handler: async () => {
+              shortRuns++
+              return {}
+            },
+          })
+          client = new Client({
+            id: 'no-pause-worker',
+            database: instance.adapter,
+            actions: { long, short },
+            syncPattern: 'pull',
+            pullInterval: 20,
+            batchSize: 5,
+            recoverJobsOnStart: true,
+            recoverJobsInterval: 150,
+            logger: 'silent',
+          })
+          const trace = traceCalls(instance.adapter, events)
+          expect(await client.start()).toBe(true)
+          const longId = await client.runAction('long', {})
+          await eventually(() => longRuns === 1, 'the long handler holds local work', SHORT_MS)
+          const claimed = await instance.adapter.getJobById(longId)
+          expect(claimed).toMatchObject({ status: 'active', clientId: 'no-pause-worker' })
+
+          // Recovery comes due while the long job runs; it is not deferred behind it.
+          const recoveriesWhileHeld = trace.recoveries()
+          await eventually(
+            () => trace.recoveries() > recoveriesWhileHeld + 1,
+            'periodic recovery runs while local work holds',
+            SHORT_MS,
+          )
+          // Claiming continues: automatic discovery and a manual call both run new work.
+          const shortId = await client.runAction('short', {})
+          await eventually(
+            async () => (await status(instance.adapter, shortId)) === 'completed',
+            'automatic discovery claims and runs new work',
+            SHORT_MS,
+          )
+          const manualId = await client.runAction('short', {})
+          await within(client.fetch({ batchSize: 5 }), 'manual fetch while local work holds')
+          await eventually(
+            async () => (await status(instance.adapter, manualId)) === 'completed',
+            'new work completes while the long job holds',
+            SHORT_MS,
+          )
+          expect(shortRuns).toBe(2)
+
+          // Periodic recovery never requeued this worker's own running job.
+          const held = await instance.adapter.getJobById(longId)
+          expect(held).toMatchObject({ status: 'active', clientId: 'no-pause-worker' })
+          expect(held?.startedAt?.getTime()).toBe(claimed?.startedAt?.getTime())
+          release.resolve()
+          await eventually(
+            async () => (await status(instance.adapter, longId)) === 'completed',
+            'the long job completes once',
+            SHORT_MS,
+          )
+          expect(longRuns).toBe(1)
+          expect(trace.overlap).toBe(0)
+        } finally {
+          release.resolve()
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'under a full automatic ceiling a due recovery still runs and issues no automatic claim (held)',
       async () => {
         const instance = await factory.create()
         let client: Client<any, any> | null = null
@@ -101,18 +210,16 @@ for (const factory of factories) {
         try {
           let runs = 0
           const action = defineAction()({
-            name: 'barrier',
+            name: 'full',
             handler: async () => {
               runs++
-              events.push('handler:start')
               await release.promise
-              events.push('handler:end')
               return {}
             },
           })
           client = new Client({
             database: instance.adapter,
-            actions: { barrier: action },
+            actions: { full: action },
             syncPattern: 'pull',
             pullInterval: 20,
             batchSize: 1,
@@ -122,35 +229,27 @@ for (const factory of factories) {
           })
           const trace = traceCalls(instance.adapter, events)
           expect(await client.start()).toBe(true)
-          const first = await client.runAction('barrier', {})
-          await eventually(() => runs === 1, 'first handler holds the only automatic slot')
-          const recoveriesWhileHeld = trace.recoveries()
-          // A manual call issued while recovery is due must wait behind the barrier.
-          await Bun.sleep(300)
-          let manualSettled = false
-          const manual = client.fetch({ batchSize: 5 }).finally(() => {
-            manualSettled = true
-          })
-          await Bun.sleep(100)
-          expect(trace.recoveries()).toBe(recoveriesWhileHeld)
-          expect(manualSettled).toBe(false)
-          const second = await client.runAction('barrier', {})
-          await Bun.sleep(100)
+          const first = await client.runAction('full', {})
+          await eventually(() => runs === 1, 'the first handler holds the only slot', SHORT_MS)
+          const second = await client.runAction('full', {})
+          const claims = () => events.filter((event) => event === 'fetch:start').length
+          const claimsWhileFull = claims()
+          const recoveriesWhileFull = trace.recoveries()
+          await eventually(
+            () => trace.recoveries() > recoveriesWhileFull + 1,
+            'periodic recovery runs under a full ceiling',
+            SHORT_MS,
+          )
+          expect(claims()).toBe(claimsWhileFull)
           expect(await status(instance.adapter, second)).toBe('created')
-          // Still-live local work was not requeued by a recovery pass.
           expect(await status(instance.adapter, first)).toBe('active')
           release.resolve()
-          await manual
           await eventually(
             async () => (await status(instance.adapter, second)) === 'completed',
-            'claiming resumes after recovery',
+            'claiming resumes when the slot frees',
+            SHORT_MS,
           )
-          expect(await status(instance.adapter, first)).toBe('completed')
           expect(runs).toBe(2)
-          const firstEnd = events.indexOf('handler:end')
-          const nextRecovery = events.indexOf('recover:start', firstEnd)
-          expect(nextRecovery).toBeGreaterThan(firstEnd)
-          expect(events.indexOf('fetch:start', firstEnd)).toBeGreaterThan(nextRecovery)
           expect(trace.overlap).toBe(0)
         } finally {
           release.resolve()

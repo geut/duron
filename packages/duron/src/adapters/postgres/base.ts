@@ -108,6 +108,8 @@ export abstract class PostgresBaseAdapter<
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
   private initialized = false
+  // Set by the first successful recovery after start; later recoveries skip own jobs.
+  private ownJobsRecovered = false
   protected ownedClosed = false
   private listenerObligations: Array<{ done: boolean }> = []
   private readonly waitReadContext = new AsyncLocalStorage<{
@@ -223,6 +225,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected async _start() {
+    this.ownJobsRecovered = false
     if (!lifecycleFor(this).accepting) return
     // Prune ancient client liveness rows (garbage collection for instances
     // that died long ago without a graceful release). The threshold is
@@ -1261,6 +1264,8 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    * Uses the clients liveness table to detect dead owners: a client whose heartbeat is older than staleTimeoutMs (or missing) is considered dead.
+   * This adapter's own id is included only until one call succeeds after start, to rescue jobs left
+   * by a previous process with the same id. Later calls never touch this adapter's own jobs.
    * Expired archival and then requeue each run in their own transaction (see `_recoverLockedJobs`).
    *
    * @returns Promise resolving to the number of jobs recovered
@@ -1269,8 +1274,9 @@ export abstract class PostgresBaseAdapter<
     const { checksums, staleTimeoutMs = 15_000 } = options
 
     // Find owners of active jobs that are dead: no liveness row or stale heartbeat.
-    // This instance's own id is always included to recover jobs left behind
-    // by a previous run of the same client.
+    // This instance's own id is included until the first successful recovery after start,
+    // to recover jobs left behind by a previous run of the same client.
+    const includeOwn = !this.ownJobsRecovered
     const deadOwners: { client_id: string }[] = this._map(
       await this.db.execute<{ client_id: string }>(sql`
         SELECT DISTINCT j.client_id
@@ -1286,7 +1292,11 @@ export abstract class PostgresBaseAdapter<
       `),
     )
 
-    const unresponsiveClientIds: string[] = [this.id, ...deadOwners.map((row) => row.client_id)]
+    const unresponsiveClientIds: string[] = [
+      ...(includeOwn ? [this.id] : []),
+      ...deadOwners.map((row) => row.client_id),
+    ]
+    if (unresponsiveClientIds.length === 0) return 0
 
     let recoveredCount = 0
 
@@ -1396,6 +1406,7 @@ export abstract class PostgresBaseAdapter<
       )
     }
 
+    if (includeOwn) this.ownJobsRecovered = true
     return recoveredCount
   }
 

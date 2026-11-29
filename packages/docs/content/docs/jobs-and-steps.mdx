@@ -79,7 +79,7 @@ You can cancel a job:
 await client.cancelJob(jobId)
 ```
 
-A cancelled job is archived with every step marked `cancelled`. For how cancellation interacts with concurrent step writes, completion, claims and recovery on PostgreSQL, and its limits, see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps).
+A cancelled job is archived with every step marked `cancelled`. `cancelJob` returns `true` only when the job is running on this Client and was aborted in memory; a job this Client has claimed but not started never starts its handler. See [`cancelJob`](/docs/client-api#canceljobjobid) for the local and remote guarantees. For how cancellation interacts with concurrent step writes, completion, claims and recovery on PostgreSQL, and its limits, see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps).
 
 ### Retrying Jobs
 

@@ -234,7 +234,7 @@ Limits of this protection:
 - If a claim's commit reply is lost, the outcome is uncertain. Duron does not run or replay that claim; existing liveness and recovery handle a job that was committed.
 - Driver version: Duron is tested with postgres.js 4.1.1. Two driver failures reproduced with postgres.js 3.4.9 do not occur with 4.1.1 for the reproduced triggers. Applications that pin postgres.js 3.x keep both:
   - If the database connection closes while any built-in transaction is open, including a claim, the driver can throw an uncaught exception from its own rollback attempt and keep that pooled connection unusable until the adapter closes. Under Node.js's default handling, an uncaught exception terminates the process. The uncommitted claim is not returned.
-  - After `stop()`, work still waiting for a pooled connection can open a new connection that the stopped adapter does not close. That session stays open until the process exits.
+  - After `stop()`, work still waiting for a pooled connection can open a new connection that the stopped adapter does not close. That idle session stays open until the driver's `max_lifetime` closes it (a random 30 to 60 minutes by default) or the process exits.
 
   With 4.1.1, work queued while the adapter closes after a lost connection has not been verified.
 

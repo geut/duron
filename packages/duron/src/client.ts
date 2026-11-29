@@ -201,8 +201,8 @@ export interface BaseOptionsInput {
   actionConcurrencyLimit?: number
 
   /**
-   * Maximum number of jobs that can run concurrently per group key.
-   * Jobs with the same group key will respect this limit.
+   * Maximum number of jobs that can run concurrently per action name and group key.
+   * Jobs of one action with the same group key share this limit.
    * This is the default value; it can be overridden per-job using `action.groups.concurrency`.
    *
    * @default 10

@@ -40,6 +40,42 @@ async function eventually(check: () => boolean | Promise<boolean>, message: stri
   }
 }
 
+/** Bounded wait for a single held event (claim reply, wrapper entry, barrier). */
+async function within<T>(promise: Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Bounded observation exceeded: ${message}`)),
+          OBSERVE_MS,
+        )
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// Every hold installed on an adapter registers its release here; the harness close() releases
+// them all before stopping the Client, so a failed assertion never leaves admitted work held.
+const holds = new WeakMap<Adapter, Set<() => void>>()
+
+function registerHold(adapter: Adapter, release: () => void) {
+  let set = holds.get(adapter)
+  if (!set) {
+    set = new Set()
+    holds.set(adapter, set)
+  }
+  set.add(release)
+}
+
+function releaseHolds(adapter: Adapter) {
+  for (const release of holds.get(adapter) ?? []) release()
+  holds.delete(adapter)
+}
+
 async function status(adapter: Adapter, jobId: string) {
   return (await adapter.getJobById(jobId))?.status
 }
@@ -87,6 +123,7 @@ function holdReplyFor(adapter: Adapter, jobId: () => string | null) {
     }
     return jobs
   }
+  registerHold(adapter, () => gate.resolve())
   return {
     reached: reached.promise,
     release: () => gate.resolve(),
@@ -106,6 +143,7 @@ function holdFetchBeforeClaim(adapter: Adapter) {
     await gate.promise
     return real(options)
   }
+  registerHold(adapter, () => gate.resolve())
   return { entered: entered.promise, release: () => gate.resolve() }
 }
 
@@ -128,6 +166,7 @@ function controlCancel(adapter: Adapter) {
   const calls: CancelCall[] = []
   const plan: CancelBehavior[] = []
   const planned = new Map<string, CancelBehavior[]>()
+  let released = false
   adapter.cancelJob = async (options) => {
     const behavior = planned.get(options.jobId)?.shift() ?? plan.shift() ?? 'pass'
     const gate = Promise.withResolvers<void>()
@@ -139,8 +178,9 @@ function controlCancel(adapter: Adapter) {
       settled: done.promise,
     }
     calls.push(call)
+    if (released) call.release()
     try {
-      if (behavior === 'hold') await gate.promise
+      if (behavior === 'hold' && !released) await gate.promise
       if (behavior === 'reject') throw injected()
       call.result = await real(options)
       if (behavior === 'uncertain') throw injected()
@@ -152,6 +192,10 @@ function controlCancel(adapter: Adapter) {
       done.resolve()
     }
   }
+  registerHold(adapter, () => {
+    released = true
+    for (const call of calls) call.release()
+  })
   return {
     calls,
     plan: (...behaviors: CancelBehavior[]) => plan.push(...behaviors),
@@ -175,6 +219,7 @@ function holdRecovery(adapter: Adapter) {
     await gate.promise
     return real(options)
   }
+  registerHold(adapter, () => gate.resolve())
   return { entered: entered.promise, release: () => gate.resolve() }
 }
 
@@ -319,6 +364,7 @@ async function harness(factory: AdapterFactory, options: HarnessOptions = {}): P
       return id
     },
     async close() {
+      releaseHolds(instance.adapter)
       for (const entry of gates.values()) entry.resolve()
       await c.stop().catch(() => undefined)
       await instance.deleteDb()
@@ -355,7 +401,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
           expect(await status(h.adapter, target)).toBe('active')
 
           expect(await h.client.cancelJob(target)).toBe(false)
@@ -429,7 +475,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
 
           cancels.plan('reject')
           await expect(h.client.cancelJob(target)).rejects.toThrow(
@@ -478,7 +524,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
 
           cancels.plan('hold', 'hold')
           const first = h.client.cancelJob(target)
@@ -519,7 +565,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
 
           cancels.plan('hold', 'reject')
           const first = h.client.cancelJob(target)
@@ -555,7 +601,7 @@ for (const factory of factories) {
           const fails = countCalls(h.adapter, 'failJob')
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
 
           cancels.plan('reject')
           await expect(h.client.cancelJob(target)).rejects.toThrow(
@@ -601,7 +647,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run()
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
           cancels.plan('uncertain')
           await expect(h.client.cancelJob(target)).rejects.toThrow(
             'injected cancellation write failure',
@@ -631,7 +677,7 @@ for (const factory of factories) {
           const cancels = controlCancel(h.adapter)
           target = await h.run({ mode: 'quick' }, 'short')
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
           cancels.plan('reject')
           await expect(h.client.cancelJob(target)).rejects.toThrow()
           reply.release()
@@ -794,7 +840,7 @@ for (const factory of factories) {
           }, 'waited job claimed behind the blocker')
           await expect(waiting).rejects.toThrow('Operation timed out')
           await eventually(() => cancels.for(target!).length === 1, 'fire-and-forget cancel')
-          await cancels.for(target!)[0]!.settled
+          await within(cancels.for(target!)[0]!.settled, 'background cancel settled')
 
           h.gate(blocker).resolve()
           await h.sentinel()
@@ -842,7 +888,7 @@ for (const factory of factories) {
           const reply = holdReplyFor(h.adapter, () => target)
           const cancels = controlCancel(h.adapter)
           target = await h.run()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
           cancels.plan('hold', 'hold')
           const first = h.client.cancelJob(target)
           await eventually(() => cancels.for(target!).length === 1, 'first write entered')
@@ -941,7 +987,7 @@ for (const factory of factories) {
           const target = await h.run()
           const held = holdFetchBeforeClaim(h.adapter)
           const fetching = h.client.fetch()
-          await held.entered
+          await within(held.entered, 'claim held')
           expect(await h.client.cancelJob(target)).toBe(false)
           expect(await status(h.adapter, target)).toBe('cancelled')
           held.release()
@@ -963,7 +1009,7 @@ for (const factory of factories) {
           const recovery = holdRecovery(h.adapter)
           await Bun.sleep(5)
           const fetching = h.client.fetch()
-          await recovery.entered
+          await within(recovery.entered, 'recovery held')
           expect(await h.client.cancelJob(target)).toBe(false)
           expect(await status(h.adapter, target)).toBe('cancelled')
           recovery.release()
@@ -1250,12 +1296,12 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             const reply = holdReplyFor(h.adapter, () => target)
             target = await h.run({ mode: 'step' })
             const fetching = h.client.fetch()
-            await reply.reached
+            await within(reply.reached, 'claim reply held')
             expect(await status(h.adapter, target)).toBe('active')
 
             gate = gateNextTransaction(h.adapter as PostgresAdapter, pause)
             const cancelling = h.client.cancelJob(target)
-            await gate.reached
+            await within(gate.reached, 'transaction barrier reached')
             // The claim reply is released while the cancellation is still uncommitted.
             reply.release()
             expect((await fetching).map((job) => job.id)).toEqual([target])
@@ -1294,11 +1340,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           const fails = countCalls(h.adapter, 'failJob')
           target = await h.run({ mode: 'step' })
           const fetching = h.client.fetch()
-          await reply.reached
+          await within(reply.reached, 'claim reply held')
 
           gate = gateNextTransaction(h.adapter as PostgresAdapter, 'commit')
           const cancelling = h.client.cancelJob(target)
-          await gate.reached
+          await within(gate.reached, 'transaction barrier reached')
           reply.release()
           await fetching
           gate.fail(new Error('injected rollback before COMMIT'))

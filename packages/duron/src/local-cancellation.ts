@@ -9,7 +9,21 @@ interface Intent {
   /** A queued entry for this job must not start its handler when dequeued. */
   queuedItemPending: boolean
   /** Resolves when pendingWrites next reaches zero. */
-  idle: PromiseWithResolvers<void> | null
+  idle: Deferred | null
+}
+
+interface Deferred {
+  promise: Promise<void>
+  resolve: () => void
+}
+
+// Local deferred instead of Promise.withResolvers, which needs Node.js 22.
+function deferred(): Deferred {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 export interface LocalCancellationSnapshot {
@@ -46,6 +60,9 @@ export function inspectLocalCancellation(client: object): LocalCancellationSnaps
  * writes a cancellation itself. Intents add no ledger units; a suppressed claim keeps its existing
  * unit until the cancellation writes it overlaps have settled. No coordinator is involved, so
  * cancellation never waits for worker discovery or recovery.
+ *
+ * State is keyed by job ID and assumes at most one local queued entry per job, as the
+ * ActionManager's active-job map already does.
  */
 export class LocalCancellation {
   #issued = new Set<FetchToken>()
@@ -157,7 +174,7 @@ export class LocalCancellation {
 
   #writesIdle(intent: Intent): Promise<void> {
     if (intent.pendingWrites === 0) return Promise.resolve()
-    intent.idle ??= Promise.withResolvers<void>()
+    intent.idle ??= deferred()
     return intent.idle.promise
   }
 

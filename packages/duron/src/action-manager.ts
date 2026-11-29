@@ -191,6 +191,10 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     // without an ActionJob or another cancellation write.
     const suppressed = this.#cancellation.startQueued(job.id)
     if (suppressed) {
+      this.#logger.debug(
+        { jobId: job.id },
+        `[ActionManager] Cancelled queued job ${job.id} not started`,
+      )
       track(() => suppressed)
       return
     }

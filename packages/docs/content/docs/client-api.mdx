@@ -293,6 +293,8 @@ Manually fetch and process jobs from the database.
 
 Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. Direct `client.database.fetch()` calls are outside this coordination.
 
+**Warning:** Do not await `client.fetch()` inside a job handler. While periodic recovery is due, `fetch()` waits for this Client's running jobs to settle, including the handler that is waiting for it. The call can then wait until `client.stop()` rejects it.
+
 ```ts
 const jobs = await client.fetch({
   batchSize: 20,

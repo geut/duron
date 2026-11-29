@@ -206,7 +206,7 @@ for (const factory of [
     )
 
     it.serial(
-      'keeps the worker delay fractional while normalizing only the wait timer',
+      'normalizes the worker and wait timers independently without rewriting config',
       async () => {
         const instance = await factory.create()
         const action = defineAction()({
@@ -225,24 +225,28 @@ for (const factory of [
         })
         const abort = new AbortController()
         let observation: ReturnType<typeof observeTimers> | undefined
+        // Automatic discovery calls the Adapter's public fetch (ticket 10), not Client.fetch.
         let fetches = 0
-        const fetch = client.fetch.bind(client)
-        client.fetch = async (options) => {
+        const fetch = instance.adapter.fetch.bind(instance.adapter)
+        instance.adapter.fetch = async (options) => {
           fetches++
           return fetch(options)
         }
         try {
-          // Existing worker validation is not broadened by wait normalization.
+          // Existing constructor validation is not broadened by cadence normalization.
           for (const pullInterval of [NaN, Infinity, -Infinity]) {
             expect(() => new Client({ database: instance.adapter, pullInterval })).toThrow()
           }
           observation = observeTimers()
           await client.start()
           await eventually(() => fetches >= 2)
-          expect(observation.scheduled.some((entry) => entry.delay === 0.4)).toBe(true)
-          expect(observation.scheduled.some((entry) => entry.delay === 1)).toBe(false)
+          // Worker discovery floors/clamps 0.4 to 1 ms (worker policy), like waits.
+          expect(observation.scheduled.some((entry) => entry.delay === 0.4)).toBe(false)
+          expect(observation.scheduled.some((entry) => entry.delay === 1)).toBe(true)
+          // The wait loop's own normalization is covered by the cases above.
           const wait = client.waitForJob(crypto.randomUUID(), { signal: abort.signal })
-          await eventually(() => observation!.scheduled.some((entry) => entry.delay === 1))
+          await Bun.sleep(20)
+          expect(observation.scheduled.some((entry) => entry.delay === 0.4)).toBe(false)
           expect(client.getConfig().pullInterval).toBe(0.4)
           abort.abort()
           expect(await wait).toBeNull()

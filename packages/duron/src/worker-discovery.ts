@@ -1,0 +1,278 @@
+import type { Logger } from 'pino'
+
+import type { Job } from './adapters/adapter.js'
+import type { Lifecycle } from './lifecycle.js'
+
+export type DiscoveryTrigger = 'startup' | 'periodic' | 'hint'
+
+interface AutomaticRequest {
+  kind: 'automatic'
+  batch: number
+  triggers: Set<DiscoveryTrigger>
+}
+
+interface ManualRequest {
+  kind: 'manual'
+  batch: number
+  resolve: (jobs: Job[]) => void
+  reject: (error: unknown) => void
+}
+
+type DiscoveryRequest = AutomaticRequest | ManualRequest
+
+export interface WorkerDiscoveryOptions {
+  lifecycle: Lifecycle
+  logger: Logger
+  /** False for syncPattern:false; explicit fetch remains available. */
+  automatic: boolean
+  pullInterval: number
+  batchSize: number
+  recoverJobsInterval: number
+  recover: () => Promise<unknown>
+  claim: (batch: number) => Promise<Job[]>
+  /** Queue a claimed job locally; resolves (never rejects) at its actual local settlement. */
+  dispatch: (job: Job) => Promise<void>
+}
+
+/** Worker cadence: floor/clamp positive finite values to 1–2,147,483,647 ms; otherwise 5000. */
+export function workerInterval(value: number): number {
+  return Number.isFinite(value) && value > 0
+    ? Math.min(2_147_483_647, Math.max(1, Math.floor(value)))
+    : 5_000
+}
+
+/** Automatic batch B: floor/clamp positive finite values to 1–MAX_SAFE_INTEGER; otherwise 10. */
+export function automaticBatch(value: number): number {
+  return Number.isFinite(value) && value > 0
+    ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(value)))
+    : 10
+}
+
+// Process-local whole-millisecond monotonic sample. Never persisted or compared with job dates.
+function monotonicMs(): number {
+  return Math.floor(performance.now())
+}
+
+const notAccepting = () => new Error('Lifecycle is not accepting work')
+
+/**
+ * Client-local worker discovery coordinator (internal; not a public API).
+ *
+ * - One actual discovery chain at a time across startup, periodic safety, hints and manual
+ *   fetch calls. A chain is: optional due recovery, then at most one Adapter.fetch claim.
+ * - At most one coalesced automatic request. Requests are served FIFO among eligible ones;
+ *   cooldown, automatic claim room and the recovery barrier decide eligibility.
+ * - Automatic claims use only the room left under a Client-wide ceiling of B outstanding
+ *   local claims (claimed, queued, running and finalizing work, plus reservations). Manual
+ *   calls keep their own batch and returned jobs and may exceed B.
+ * - Due recovery pauses every new claim until local work actually settles. Its interval is
+ *   measured monotonically from startup recovery success or any attempt's settlement.
+ * - Any chain failure applies one effective pullInterval cooldown to all triggers.
+ * - Direct Adapter calls (including via client.database) are outside this coordinator.
+ */
+export class WorkerDiscovery {
+  readonly #options: WorkerDiscoveryOptions
+  readonly #interval: number
+  readonly #batch: number
+  #queue: DiscoveryRequest[] = []
+  #automatic: AutomaticRequest | null = null
+  #chain = false
+  #started = false
+  #stopped = false
+  #cooldownUntil = -Infinity
+  #recoveredAt = -Infinity
+  #reserved = 0
+  #local = new Set<Promise<void>>()
+  #tick: ReturnType<typeof setTimeout> | null = null
+  #wake: ReturnType<typeof setTimeout> | null = null
+
+  constructor(options: WorkerDiscoveryOptions) {
+    this.#options = options
+    this.#interval = workerInterval(options.pullInterval)
+    this.#batch = automaticBatch(options.batchSize)
+  }
+
+  /** Successful startup recovery anchors the next periodic recovery interval. */
+  anchorRecovery(): void {
+    this.#recoveredAt = monotonicMs()
+  }
+
+  /** Admit discovery after the Client is running: one immediate pass, then periodic safety. */
+  start(): void {
+    if (this.#started || this.#stopped || !this.#options.lifecycle.accepting) return
+    this.#started = true
+    if (this.#options.automatic) {
+      this.#scheduleTick()
+      this.request('startup')
+    }
+    this.#pump()
+  }
+
+  /** Merge automatic demand. Hints request one job; startup/periodic request B. */
+  request(trigger: DiscoveryTrigger): void {
+    if (!this.#options.automatic || this.#stopped || !this.#options.lifecycle.accepting) return
+    this.#mergeAutomatic(trigger === 'hint' ? 1 : this.#batch, [trigger])
+    this.#pump()
+  }
+
+  /** A distinct manual call: its own batch and actual claimed jobs, never merged. */
+  fetch(batch: number): Promise<Job[]> {
+    if (this.#stopped || !this.#options.lifecycle.accepting) return Promise.reject(notAccepting())
+    return new Promise<Job[]>((resolve, reject) => {
+      this.#queue.push({ kind: 'manual', batch, resolve, reject })
+      this.#pump()
+    })
+  }
+
+  /** Close admission immediately; admitted chains and local work keep their own tracking. */
+  stop(): void {
+    if (this.#stopped) return
+    this.#stopped = true
+    if (this.#tick) clearTimeout(this.#tick)
+    if (this.#wake) clearTimeout(this.#wake)
+    this.#tick = null
+    this.#wake = null
+    const queued = this.#queue
+    this.#queue = []
+    this.#automatic = null
+    for (const request of queued) {
+      if (request.kind === 'manual') request.reject(notAccepting())
+    }
+  }
+
+  get #open(): boolean {
+    return this.#started && !this.#stopped && this.#options.lifecycle.accepting
+  }
+
+  get #room(): number {
+    return this.#batch - this.#local.size - this.#reserved
+  }
+
+  #mergeAutomatic(batch: number, triggers: Iterable<DiscoveryTrigger>): void {
+    if (this.#automatic) {
+      this.#automatic.batch = Math.max(this.#automatic.batch, batch)
+      for (const trigger of triggers) this.#automatic.triggers.add(trigger)
+      return
+    }
+    this.#automatic = { kind: 'automatic', batch, triggers: new Set(triggers) }
+    this.#queue.push(this.#automatic)
+  }
+
+  #scheduleTick(): void {
+    // Independent of hints/manual calls and of chain settlement; no catch-up of missed ticks.
+    this.#tick = setTimeout(() => {
+      this.#tick = null
+      if (this.#stopped || !this.#options.lifecycle.accepting) return
+      this.#scheduleTick()
+      this.request('periodic')
+    }, this.#interval)
+  }
+
+  #recoveryDue(now: number): boolean {
+    const interval = this.#options.recoverJobsInterval
+    return interval > 0 && now - this.#recoveredAt > interval
+  }
+
+  #pump(): void {
+    if (this.#chain || !this.#open || this.#queue.length === 0) return
+    const now = monotonicMs()
+    if (now < this.#cooldownUntil) {
+      this.#wake ??= setTimeout(() => {
+        this.#wake = null
+        this.#pump()
+      }, this.#cooldownUntil - now)
+      return
+    }
+    if (this.#recoveryDue(now)) {
+      // Quiescent barrier: no new claim (manual included) until local work actually settles.
+      if (this.#local.size === 0) this.#serve(this.#queue[0]!, true)
+      return
+    }
+    const request = this.#queue.find((item) => item.kind === 'manual' || this.#room > 0)
+    if (request) this.#serve(request, false)
+  }
+
+  #serve(request: DiscoveryRequest, recover: boolean): void {
+    this.#queue.splice(this.#queue.indexOf(request), 1)
+    if (request === this.#automatic) this.#automatic = null
+    this.#chain = true
+    let chain: Promise<void>
+    try {
+      chain = this.#options.lifecycle.run(() => this.#chainWork(request, recover))
+    } catch (error) {
+      chain = Promise.reject(error)
+    }
+    void chain
+      .catch((error: unknown) => {
+        // Admission itself was refused; nothing was issued.
+        if (request.kind === 'manual') request.reject(error)
+      })
+      .finally(() => {
+        this.#chain = false
+        this.#pump()
+      })
+  }
+
+  async #chainWork(request: DiscoveryRequest, recover: boolean): Promise<void> {
+    let stage: 'recovery' | 'claim' = 'recovery'
+    let reserved = 0
+    try {
+      if (recover) {
+        try {
+          await this.#options.recover()
+        } finally {
+          this.#recoveredAt = monotonicMs()
+        }
+      }
+      stage = 'claim'
+      // No new claim after the stop gate; an admitted manual call rejects.
+      if (this.#stopped || !this.#options.lifecycle.accepting) {
+        if (request.kind === 'manual') request.reject(notAccepting())
+        return
+      }
+      let batch = request.batch
+      if (request.kind === 'automatic') {
+        batch = Math.min(batch, this.#room)
+        if (batch <= 0) {
+          this.#mergeAutomatic(request.batch, request.triggers)
+          return
+        }
+        reserved = batch
+        this.#reserved += reserved
+      }
+      this.#options.lifecycle.assertContinuation()
+      const jobs = await this.#options.claim(batch)
+      // Transfer the reservation into local accounting without a gap or double count.
+      this.#reserved -= reserved
+      reserved = 0
+      if (!this.#stopped && this.#options.lifecycle.accepting) {
+        for (const job of jobs) this.#track(this.#options.dispatch(job))
+      }
+      if (request.kind === 'manual') request.resolve(jobs)
+    } catch (error) {
+      this.#cooldownUntil = monotonicMs() + this.#interval
+      if (request.kind === 'manual') {
+        request.reject(error)
+      } else {
+        this.#options.logger.error(
+          { error, stage, triggers: [...request.triggers] },
+          `[Duron] [WorkerDiscovery] Background ${stage} failed`,
+        )
+        // A fresh claim after cooldown, never a replay of the uncertain one.
+        if (this.#options.automatic && !this.#stopped && this.#options.lifecycle.accepting) {
+          this.#mergeAutomatic(request.batch, request.triggers)
+        }
+      }
+    } finally {
+      this.#reserved -= reserved
+    }
+  }
+
+  #track(settlement: Promise<void>): void {
+    this.#local.add(settlement)
+    void settlement.finally(() => {
+      this.#local.delete(settlement)
+      this.#pump()
+    })
+  }
+}

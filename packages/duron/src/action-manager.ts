@@ -7,6 +7,18 @@ import type { Action } from './action.js'
 import type { Adapter, Job } from './adapters/adapter.js'
 import { lifecycleFor } from './lifecycle.js'
 
+export interface QueuedJob {
+  /** Execution outcome, as before: rejects when execution throws. */
+  done: Promise<void>
+  /** Actual local settlement across queued, running and finalizing stages. Never rejects. */
+  settled: Promise<void>
+}
+
+interface QueueEntry {
+  job: Job
+  settle: (settlement: Promise<void>) => void
+}
+
 export interface ActionManagerOptions<TAction extends Action<any, any, any>> {
   action: TAction
   database: Adapter
@@ -28,7 +40,8 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   #tracer: Tracer
   #variables: Record<string, unknown>
   #logger: Logger
-  #queue: fastq.queueAsPromised<Job, void>
+  #queue: fastq.queueAsPromised<QueueEntry, void>
+  #unstarted = new Set<QueueEntry>()
   #concurrencyLimit: number
   #activeJobs = new Map<string, ActionJob<TAction>>()
   #stopped: boolean = false
@@ -51,12 +64,23 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     this.#concurrencyLimit = options.concurrencyLimit
 
     // Create fastq queue with action concurrency limit
-    this.#queue = fastq.promise(async (job: Job) => {
+    this.#queue = fastq.promise(async (entry: QueueEntry) => {
+      this.#unstarted.delete(entry)
       if (this.#stopped || !lifecycleFor(this.#database).accepting) {
+        entry.settle(Promise.resolve())
         return
       }
 
-      await lifecycleFor(this.#database).run(() => this.#executeJob(job))
+      let actionJob: ActionJob<TAction> | undefined
+      try {
+        await lifecycleFor(this.#database).run(() =>
+          this.#executeJob(entry.job, (created) => {
+            actionJob = created
+          }),
+        )
+      } finally {
+        entry.settle(actionJob?.settled() ?? Promise.resolve())
+      }
     }, this.#concurrencyLimit)
   }
 
@@ -68,10 +92,18 @@ export class ActionManager<TAction extends Action<any, any, any>> {
    * Queue a job for execution.
    *
    * @param job - The job to queue
-   * @returns Promise that resolves when the job is queued
+   * @returns The execution outcome and its actual local settlement
    */
-  async push(job: Job): Promise<void> {
-    return this.#queue.push(job)
+  push(job: Job): QueuedJob {
+    let settle!: (settlement: Promise<void>) => void
+    const settled = new Promise<void>((resolve) => {
+      settle = (settlement) => {
+        void settlement.then(resolve, resolve)
+      }
+    })
+    const entry: QueueEntry = { job, settle }
+    this.#unstarted.add(entry)
+    return { done: this.#queue.push(entry), settled }
   }
 
   /**
@@ -129,7 +161,11 @@ export class ActionManager<TAction extends Action<any, any, any>> {
 
     this.#stopped = true
     this.abortAll()
-    await this.#queue.killAndDrain()
+    const drained = this.#queue.killAndDrain()
+    // Killed queue entries never start a handler; their local accounting settles now.
+    for (const entry of this.#unstarted) entry.settle(Promise.resolve())
+    this.#unstarted.clear()
+    await drained
     await Promise.all(
       Array.from(this.#activeJobs.values()).map((actionJob) => actionJob.waitForDone()),
     )
@@ -144,7 +180,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
    *
    * @param job - The job to execute
    */
-  async #executeJob(job: Job) {
+  async #executeJob(job: Job, created: (actionJob: ActionJob<TAction>) => void) {
     // Create ActionJob for this job
     const actionJob = new ActionJob({
       job: {
@@ -161,6 +197,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       logger: this.#logger,
     })
     this.#activeJobs.set(job.id, actionJob)
+    created(actionJob)
 
     try {
       // Execute the job - all error handling is done inside ActionJob.execute()

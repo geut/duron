@@ -1132,7 +1132,7 @@ export abstract class PostgresBaseAdapter<
 
   /**
    * Internal method to fetch jobs from the database respecting concurrency limits per group.
-   * Uses the concurrency limit from the latest job created for each groupKey.
+   * Uses the concurrency limit from the latest job created for each action name and group key.
    *
    * Each claim runs the unchanged row-locking claim query in its own SERIALIZABLE
    * transaction, so concurrent claimants cannot both commit admissions from a stale

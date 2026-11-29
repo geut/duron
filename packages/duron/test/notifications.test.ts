@@ -414,6 +414,8 @@ for (const factory of [
       const second: string[] = []
       const unrelated: string[] = []
       const handles: { unlisten: () => void | Promise<void> }[] = []
+      let primary: { error: unknown } | undefined
+      let released = false
       const delivery = async (data: unknown, event = 'Exact.Event') => {
         const received = Promise.withResolvers<void>()
         const barrier = await adapter._listen(event, () => received.resolve())
@@ -482,17 +484,28 @@ for (const factory of [
           expect(rows.map((row) => row.channel)).not.toContain(`${schema}.Exact.Event`)
           expect(rows.map((row) => row.channel)).toContain(`${schema}.exact.event`)
         }
-      } finally {
+      } catch (error) {
+        primary = { error }
+      }
+      // Same immediate post-stop session check; the observer is always closed, the database is
+      // dropped only after that check passes, and no cleanup failure replaces the body failure.
+      const failures: unknown[] = primary ? [primary.error] : []
+      try {
         for (const handle of handles) await handle.unlisten()
         await adapter.stop()
         if (observer) {
           expect(
             await observer`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`,
           ).toHaveLength(0)
-          await observer.end({ timeout: 5 })
         }
-        await instance.deleteDb()
+        released = true
+      } catch (error) {
+        failures.push(error)
       }
+      await observer?.end({ timeout: 5 }).catch((error: unknown) => failures.push(error))
+      if (released) await instance.deleteDb().catch((error: unknown) => failures.push(error))
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'Test or cleanup failed')
     })
 
     it.each(['a'.repeat(57), `${'λ'.repeat(28)}a`])(

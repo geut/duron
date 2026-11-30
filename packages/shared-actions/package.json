@@ -2,13 +2,12 @@
   "name": "shared-actions",
   "private": true,
   "dependencies": {
-    "@ai-sdk/openai": "^3.0.12",
-    "@opentelemetry/api": "^1.9.0",
-    "ai": "^6.0.42",
-    "zod": "^4.1.12"
+    "@ai-sdk/openai": "^3.0.147",
+    "@opentelemetry/api": ">=1.9.0 <1.10.0",
+    "ai": "^6.0.339",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "latest",
     "duron": "workspace:*"
   },
   "peerDependencies": {

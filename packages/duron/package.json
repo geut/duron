@@ -81,28 +81,40 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@opentelemetry/api": "^1.9.0",
-    "@opentelemetry/resources": "^2.4.0",
-    "@opentelemetry/sdk-trace-base": "^2.4.0",
-    "@opentelemetry/sdk-trace-node": "^2.4.0",
-    "@opentelemetry/semantic-conventions": "^1.39.0",
+    "@opentelemetry/api": ">=1.9.0 <1.10.0",
+    "@opentelemetry/resources": "^2.12.1",
+    "@opentelemetry/sdk-trace-base": "^2.12.1",
+    "@opentelemetry/sdk-trace-node": "^2.12.1",
+    "@opentelemetry/semantic-conventions": "^1.45.0",
     "@standard-schema/spec": "^1.1.0",
     "@standard-schema/utils": "^0.3.0",
-    "elysia": "^1.4.22",
-    "fastq": "^1.19.1",
-    "jose": "^6.1.2",
-    "p-retry": "^7.1.0",
-    "pino": "^10.1.0",
-    "zod": "^4.5.0"
+    "elysia": "^1.4.32",
+    "fastq": "^1.20.3",
+    "jose": "^6.2.18",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
-    "@opentelemetry/core": "^2.4.0",
     "@types/bun": "latest",
-    "@types/node": "^24.0.15",
+    "@types/node": "^24.19.4",
     "drizzle-kit": "1.0.0-rc.6",
     "drizzle-orm": "1.0.0-rc.6",
-    "postgres": "^4.1.1",
+    "p-retry": "^7.1.1",
+    "postgres": "^4.2.0",
     "typescript": "^7"
+  },
+  "peerDependencies": {
+    "@electric-sql/pglite": "^0.5.17",
+    "drizzle-orm": "1.0.0-rc.6 || ^1.0.0",
+    "postgres": "^4.1.1"
+  },
+  "peerDependenciesMeta": {
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
   }
 }

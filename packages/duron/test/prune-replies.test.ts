@@ -1,11 +1,15 @@
 import { expect, it } from 'bun:test'
 
 import pino from 'pino'
-import postgres, { type Sql } from 'postgres'
+import postgres, { type ReservedSql, type Sql } from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
 
 import { getPostgresConnection } from './docker.js'
+
+// postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
+// Promise, which is enough because PostgresPruneLock only awaits the reservation.
+type ReserveStub = { reserve: () => Promise<ReservedSql> }
 
 async function eventually(check: () => Promise<void>): Promise<void> {
   const deadline = performance.now() + 8_000
@@ -41,7 +45,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             installed = true
             const { client } = (this as unknown as { pruneLock: { client: Sql } }).pruneLock
             const reserve = client.reserve.bind(client)
-            client.reserve = async () => {
+            ;(client as ReserveStub).reserve = async () => {
               const session = await reserve()
               const release = session.release.bind(session)
               session.release = () => {

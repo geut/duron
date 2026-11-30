@@ -25,8 +25,9 @@ yarn add duron-dashboard
 Import and use the `DuronDashboard` component in your React application:
 
 ```tsx
-import { DuronDashboard } from 'duron-dashboard'
 import 'duron-dashboard/index.css'
+
+import { DuronDashboard } from 'duron-dashboard'
 
 function App() {
   return <DuronDashboard url="https://api.example.com/api" />
@@ -42,8 +43,8 @@ Use the `getHTML` function to render a fully inlined HTML application. This is u
 #### Elysia
 
 ```ts
-import { Elysia } from 'elysia'
 import { getHTML } from 'duron-dashboard/get-html'
+import { Elysia } from 'elysia'
 
 const app = new Elysia()
 
@@ -60,8 +61,8 @@ app.listen(3000)
 #### Hono
 
 ```ts
-import { Hono } from 'hono'
 import { getHTML } from 'duron-dashboard/get-html'
+import { Hono } from 'hono'
 
 const app = new Hono()
 
@@ -74,8 +75,8 @@ app.get('/dashboard', async (c) => {
 #### Express
 
 ```ts
-import express from 'express'
 import { getHTML } from 'duron-dashboard/get-html'
+import express from 'express'
 
 const app = express()
 
@@ -88,8 +89,8 @@ app.get('/dashboard', async (req, res) => {
 #### Fastify
 
 ```ts
-import Fastify from 'fastify'
 import { getHTML } from 'duron-dashboard/get-html'
+import Fastify from 'fastify'
 
 const app = Fastify()
 

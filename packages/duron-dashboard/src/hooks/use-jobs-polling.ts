@@ -2,8 +2,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 
 import { usePollingInterval } from '@/contexts/polling-context'
-import type { GetJobsResponse } from '@/lib/api'
 import { useApiRequest } from '@/lib/api'
+import type { GetJobsResponse } from '@/lib/api'
 
 /**
  * Hook to poll for job updates and trigger refetch when updates are detected.

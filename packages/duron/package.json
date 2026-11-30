@@ -73,12 +73,12 @@
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.node.json",
+    "build": "rm -rf dist && tsc --project tsconfig.node.json",
     "dev": "tsc --watch --project tsconfig.node.json",
     "prepublishOnly": "bun run build",
     "test": "bun test --concurrent",
-    "generate:postgres": "bunx --bun drizzle-kit generate --config ./src/adapters/postgres/drizzle.config.ts",
-    "typecheck": "tsc --noEmit"
+    "generate:postgres": "bunx --bun drizzle-kit generate --config ./drizzle.config.ts",
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@opentelemetry/api": ">=1.9.0 <1.10.0",
@@ -97,7 +97,7 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
     "@types/bun": "latest",
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.11",
     "drizzle-kit": "1.0.0-rc.6",
     "drizzle-orm": "1.0.0-rc.6",
     "p-retry": "^7.1.1",

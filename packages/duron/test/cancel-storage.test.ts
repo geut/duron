@@ -83,6 +83,7 @@ function gateNextTransaction(adapter: PostgresAdapter, pause: StatementPause | '
     reached.resolve()
     await open.promise
   }
+  const endedEarly = () => reached.reject(new Error('Transaction ended before the barrier'))
   db.transaction = (work: (tx: unknown) => Promise<unknown>, config: unknown) => {
     db.transaction = guarded
     const transaction = guarded.call(
@@ -97,7 +98,6 @@ function gateNextTransaction(adapter: PostgresAdapter, pause: StatementPause | '
       },
       config,
     )
-    const endedEarly = () => reached.reject(new Error('Transaction ended before the barrier'))
     transaction.then(endedEarly, endedEarly)
     return transaction
   }

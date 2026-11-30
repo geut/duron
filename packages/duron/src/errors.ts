@@ -69,10 +69,6 @@ export abstract class DuronError extends Error {
     this.metadata = options?.metadata ?? {}
     // Set the name to the class name
     this.name = this.constructor.name
-    // Ensure stack trace points to the error location
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, this.constructor)
-    }
   }
 
   /**

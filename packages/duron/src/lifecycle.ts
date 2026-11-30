@@ -329,9 +329,10 @@ export class Lifecycle {
     this.#drained = await this.#settlePhase('admitted-work drain', this.#work, failures)
     this.#ordinaryOpen = false
     failures.push(
-      ...this.#quiesceFailures.map(
-        (error): LifecycleFailure => ({ error, phase: 'admitted-work drain' }),
-      ),
+      ...this.#quiesceFailures.map((error): LifecycleFailure => ({
+        error,
+        phase: 'admitted-work drain',
+      })),
     )
     for (const phase of ['database cleanup', 'owned close'] as const) {
       const obligations = [...this.#obligations].filter(

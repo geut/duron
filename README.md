@@ -149,8 +149,8 @@ const jobId = await client.runAction('sendEmail', {
 The server includes authentication and can serve the dashboard as standalone HTML:
 
 ```typescript
-import { createServer } from 'duron/server'
 import { getHTML } from 'duron-dashboard/get-html'
+import { createServer } from 'duron/server'
 import { Elysia } from 'elysia'
 
 // Define variables (same type used in defineAction)

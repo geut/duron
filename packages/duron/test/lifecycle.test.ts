@@ -501,15 +501,15 @@ for (const factory of [
         const release = Promise.withResolvers<void>()
         let finished = false
         let timer: ReturnType<typeof setTimeout> | undefined
+        const run = async () => {
+          entered.resolve()
+          await release.promise
+          finished = true
+          return { done: true }
+        }
         const action = defineAction()({
           name: `held-${kind}`,
           handler: async (ctx) => {
-            const run = async () => {
-              entered.resolve()
-              await release.promise
-              finished = true
-              return { done: true }
-            }
             return kind === 'step' ? ctx.step('held-step', run) : run()
           },
         })

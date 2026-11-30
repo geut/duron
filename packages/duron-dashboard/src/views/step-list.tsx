@@ -1,6 +1,6 @@
 'use client'
 
-import clsx from 'clsx'
+import { clsx } from 'clsx'
 import { Clock, GitBranch, History, List, Search } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useDebounceValue } from 'usehooks-ts'

@@ -100,25 +100,25 @@ function failNextTransaction(adapter: Adapter, error: Error): void {
 }
 
 for (const engine of engines) {
-  describe(`Own-id recovery scope with ${engine.name}`, () => {
-    // Each test owns its store and adapters (tests in a file may run concurrently).
-    async function withStore(test: (start: () => Promise<Adapter>) => Promise<void>) {
-      const store = await engine.store()
-      const adapters: Adapter[] = []
-      try {
-        await test(async () => {
-          const adapter = store.open()
-          adapter.setId(OWN)
-          adapters.push(adapter)
-          expect(await adapter.start()).toBe(true)
-          return adapter
-        })
-      } finally {
-        for (const adapter of adapters) await adapter.stop()
-        await store.cleanup()
-      }
+  // Each test owns its store and adapters (tests in a file may run concurrently).
+  async function withStore(test: (start: () => Promise<Adapter>) => Promise<void>) {
+    const store = await engine.store()
+    const adapters: Adapter[] = []
+    try {
+      await test(async () => {
+        const adapter = store.open()
+        adapter.setId(OWN)
+        adapters.push(adapter)
+        expect(await adapter.start()).toBe(true)
+        return adapter
+      })
+    } finally {
+      for (const adapter of adapters) await adapter.stop()
+      await store.cleanup()
     }
+  }
 
+  describe(`Own-id recovery scope with ${engine.name}`, () => {
     it(
       'the first recovery after start requeues own running jobs and archives own expired jobs',
       () =>

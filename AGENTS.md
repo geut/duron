@@ -34,7 +34,7 @@ bun run dev:dashboard      # dashboard dev server
 bun run dev:examples:basic # basic example
 
 # Verification (CI runs in this order)
-bun run typecheck   # tsc --noEmit across packages
+bun run typecheck   # bun check across packages (Bun's built-in type checker)
 bun run lint        # oxlint check
 bun run lint:fix    # oxlint fix
 bun run fmt:check   # oxfmt check
@@ -76,7 +76,7 @@ bun run build:docs  # docs only
 
 ## Build Details
 
-- `packages/duron`: `tsc --project tsconfig.node.json`
+- `packages/duron`: `tsc --project tsconfig.node.json` (tsc only emits `dist`; type checking uses `bun check --no-script`)
 - `packages/duron-dashboard`: `NODE_ENV=production bun run build.ts && bun run build:get-html`
 - Docs: `vite build`
 

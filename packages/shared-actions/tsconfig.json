@@ -26,7 +26,6 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false,
     "customConditions": ["dev-source"],
-    "baseUrl": ".",
     "paths": {
       "duron/*": ["../duron/src/*"]
     }

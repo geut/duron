@@ -32,7 +32,7 @@
     "build": "NODE_ENV=production bun run build.ts && bun run build:get-html",
     "build:get-html": "tsc --project tsconfig.node.json",
     "prepublishOnly": "bun run build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

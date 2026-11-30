@@ -3,7 +3,6 @@
 import type { Column, RowData } from '@tanstack/react-table'
 import { CalendarIcon, XCircle } from 'lucide-react'
 import * as React from 'react'
-import type { DateRange } from 'react-day-picker'
 
 import InputDateTime from '@/components/input-date-time'
 import { Button } from '@/components/ui/button'
@@ -11,6 +10,9 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Separator } from '@/components/ui/separator'
 import type { DataTableFeatures } from '@/lib/data-table-features'
 import { formatDate } from '@/lib/format'
+
+// Same shape as react-day-picker's DateRange (the calendar it came from is no longer used).
+type DateRange = { from: Date | undefined; to?: Date | undefined }
 
 type DateSelection = Date[] | DateRange
 

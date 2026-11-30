@@ -96,7 +96,7 @@
     "zod": "^4.5.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.3.14",
+    "@electric-sql/pglite": "^0.5.17",
     "@opentelemetry/core": "^2.4.0",
     "@types/bun": "latest",
     "@types/node": "^24.0.15",

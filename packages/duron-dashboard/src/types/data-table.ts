@@ -1,16 +1,21 @@
-import type { ColumnSort, Row, RowData } from '@tanstack/react-table'
+import type { CellData, ColumnSort, Row, RowData, TableFeatures } from '@tanstack/react-table'
 
 import type { DataTableConfig } from '@/config/data-table'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import type { FilterItemSchema } from '@/lib/parsers'
 
 declare module '@tanstack/react-table' {
   // oxlint-disable-next-line no-unused-vars
-  interface TableMeta<TData extends RowData> {
+  interface TableMeta<in out TFeatures extends TableFeatures, in out TData extends RowData> {
     queryKeys?: QueryKeys
   }
 
   // oxlint-disable-next-line no-unused-vars
-  interface ColumnMeta<TData extends RowData, TValue> {
+  interface ColumnMeta<
+    in out TFeatures extends TableFeatures,
+    in out TData extends RowData,
+    TValue extends CellData = CellData,
+  > {
     label?: string
     placeholder?: string
     variant?: FilterVariant
@@ -48,7 +53,7 @@ export interface ExtendedColumnFilter<TData> extends FilterItemSchema {
   id: Extract<keyof TData, string>
 }
 
-export interface DataTableRowAction<TData> {
-  row: Row<TData>
+export interface DataTableRowAction<TData extends RowData> {
+  row: Row<DataTableFeatures, TData>
   variant: 'update' | 'delete'
 }

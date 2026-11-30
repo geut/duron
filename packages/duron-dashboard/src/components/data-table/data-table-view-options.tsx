@@ -1,6 +1,6 @@
 'use client'
 
-import type { Table } from '@tanstack/react-table'
+import type { RowData, Table } from '@tanstack/react-table'
 import { Check, Settings2 } from 'lucide-react'
 import * as React from 'react'
 
@@ -14,13 +14,19 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { cn } from '@/lib/utils'
 
-interface DataTableViewOptionsProps<TData> extends React.ComponentProps<typeof PopoverContent> {
-  table: Table<TData>
+interface DataTableViewOptionsProps<TData extends RowData> extends React.ComponentProps<
+  typeof PopoverContent
+> {
+  table: Table<DataTableFeatures, TData>
 }
 
-export function DataTableViewOptions<TData>({ table, ...props }: DataTableViewOptionsProps<TData>) {
+export function DataTableViewOptions<TData extends RowData>({
+  table,
+  ...props
+}: DataTableViewOptionsProps<TData>) {
   const columns = React.useMemo(
     () =>
       table

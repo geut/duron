@@ -1,6 +1,6 @@
 'use client'
 
-import type { ColumnSort, SortDirection, Table } from '@tanstack/react-table'
+import type { ColumnSort, RowData, SortDirection, Table } from '@tanstack/react-table'
 import { ArrowDownUp, ChevronsUpDown, GripVertical, Trash2 } from 'lucide-react'
 import * as React from 'react'
 
@@ -30,23 +30,29 @@ import {
   SortableOverlay,
 } from '@/components/ui/sortable'
 import { dataTableConfig } from '@/config/data-table'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { cn } from '@/lib/utils'
 
 const SORT_SHORTCUT_KEY = 's'
 const REMOVE_SORT_SHORTCUTS = ['backspace', 'delete']
 
-interface DataTableSortListProps<TData> extends React.ComponentProps<typeof PopoverContent> {
-  table: Table<TData>
+interface DataTableSortListProps<TData extends RowData> extends React.ComponentProps<
+  typeof PopoverContent
+> {
+  table: Table<DataTableFeatures, TData>
 }
 
-export function DataTableSortList<TData>({ table, ...props }: DataTableSortListProps<TData>) {
+export function DataTableSortList<TData extends RowData>({
+  table,
+  ...props
+}: DataTableSortListProps<TData>) {
   const id = React.useId()
   const labelId = React.useId()
   const descriptionId = React.useId()
   const [open, setOpen] = React.useState(false)
   const addButtonRef = React.useRef<HTMLButtonElement>(null)
 
-  const sorting = table.getState().sorting
+  const sorting = table.store.state.sorting
   const onSortingChange = table.setSorting
 
   const { columnLabels, columns } = React.useMemo(() => {

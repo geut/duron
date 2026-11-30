@@ -30,8 +30,15 @@ const preciseInput = '{"n": 12345678901234567890.123456789}'
 const preciseOutput = '{"o": 1.000000000000000000001}'
 const preciseError = '{"e": 0.1000000000000000000001, "message": "seeded"}'
 
+// Columns a terminator replaces; every other column must be copied unchanged.
+const REPLACED = sql`ARRAY['status', 'output', 'error', 'finished_at', 'updated_at']`
+
+// The active row's copied columns, captured after seeding.
+const keptBefore = new Map<string, string>()
+
 type ArchivedRow = {
-  status: string
+  id: string
+  kept: string
   created: string
   started: string
   expires: string
@@ -48,13 +55,14 @@ type ArchivedRow = {
 // jsonb numbers set by SQL.
 async function seedActiveJob(adapter: Adapter, clientId: string, expiresAt: string) {
   const jobId = await adapter.createJob({
-    queue: 'test-action',
-    groupKey: 'test-group',
+    queue: 'lossless-action',
+    groupKey: 'lossless-group',
+    description: 'lossless description',
     input: {},
-    timeoutMs: 10000,
+    timeoutMs: 12345,
     checksum: 'abc123',
-    concurrencyLimit: 10,
-    concurrencyStepLimit: 10,
+    concurrencyLimit: 3,
+    concurrencyStepLimit: 7,
   })
   expectToBeDefined(jobId)
   expect((await adapter.fetch({ batch: 10 })).map((job) => job.id)).toEqual([jobId])
@@ -73,6 +81,12 @@ async function seedActiveJob(adapter: Adapter, clientId: string, expiresAt: stri
       WHERE id = ${jobId}
     `,
   )
+  const [active] = await rawSql<{ kept: string }>(
+    adapter,
+    sql`SELECT (to_jsonb(j) - ${REPLACED})::text AS kept FROM duron.jobs_active j WHERE id = ${jobId}`,
+  )
+  expectToBeDefined(active)
+  keptBefore.set(jobId, active.kept)
   return jobId
 }
 
@@ -80,7 +94,7 @@ async function archivedRow(adapter: Adapter, jobId: string) {
   const [row] = await rawSql<ArchivedRow>(
     adapter,
     sql`
-      SELECT status,
+      SELECT id, status, (to_jsonb(j) - ${REPLACED})::text AS kept,
              to_char(created_at AT TIME ZONE 'UTC', ${US}) AS created,
              to_char(started_at AT TIME ZONE 'UTC', ${US}) AS started,
              to_char(expires_at AT TIME ZONE 'UTC', ${US}) AS expires,
@@ -88,7 +102,7 @@ async function archivedRow(adapter: Adapter, jobId: string) {
              to_char(updated_at AT TIME ZONE 'UTC', ${US}) AS updated,
              input::text AS input, output::text AS output, error::text AS error, client_id,
              (SELECT count(*)::int FROM duron.jobs_active WHERE id = ${jobId}) AS active
-      FROM duron.jobs_archive WHERE id = ${jobId}
+      FROM duron.jobs_archive j WHERE id = ${jobId}
     `,
   )
   expectToBeDefined(row)
@@ -104,9 +118,78 @@ function expectSeededValues(row: ArchivedRow, clientId: string, expires: string)
     client_id: clientId,
     active: 0,
   })
+  // Every column the terminator does not replace is copied exactly.
+  expect(row.kept).toBe(keptBefore.get(row.id)!)
+  expect(JSON.parse(row.kept)).toMatchObject({
+    action_name: 'lossless-action',
+    group_key: 'lossless-group',
+    description: 'lossless description',
+    checksum: 'abc123',
+    timeout_ms: 12345,
+    concurrency_limit: 3,
+    concurrency_step_limit: 7,
+  })
   // finished_at and updated_at are both the terminator's finish time.
   expect(row.updated).toBe(row.finished)
   expect(row.finished > '2026-01-01 00:00:02.345678').toBe(true)
+}
+
+// Values the former insert accepted for output and error, with their stored jsonb text.
+const encodingCases: { name: string; value: unknown; stored: string }[] = [
+  { name: 'string', value: 'text', stored: '"text"' },
+  { name: 'number', value: 42, stored: '42' },
+  { name: 'boolean', value: false, stored: 'false' },
+  { name: 'array', value: [1, 'a', null], stored: '[1, "a", null]' },
+  {
+    name: 'object with a Date and an undefined field',
+    value: { d: new Date('2026-01-01T00:00:00.123Z'), u: undefined, n: { x: 1 } },
+    stored: '{"d": "2026-01-01T00:00:00.123Z", "n": {"x": 1}}',
+  },
+]
+
+async function activeJob(adapter: Adapter, input: unknown = {}) {
+  const jobId = await adapter.createJob({
+    queue: 'test-action',
+    groupKey: 'test-group',
+    input,
+    timeoutMs: 10000,
+    checksum: 'abc123',
+    concurrencyLimit: 10,
+    concurrencyStepLimit: 10,
+  })
+  expectToBeDefined(jobId)
+  expect((await adapter.fetch({ batch: 10 })).map((job) => job.id)).toEqual([jobId])
+  return jobId
+}
+
+async function storedJson(adapter: Adapter, jobId: string) {
+  const [row] = await rawSql<{
+    input: string
+    output: string | null
+    error: string | null
+    active: number
+  }>(
+    adapter,
+    sql`
+      SELECT input::text AS input, output::text AS output, error::text AS error,
+             (SELECT count(*)::int FROM duron.jobs_active WHERE id = ${jobId}) AS active
+      FROM duron.jobs_archive WHERE id = ${jobId}
+    `,
+  )
+  return row
+}
+
+// Rejects with a BigInt serialization error, possibly wrapped by drizzle as the cause.
+async function expectBigIntRejection(promise: Promise<unknown>) {
+  const error = await promise.then(
+    () => {
+      throw new Error('Expected a rejection')
+    },
+    (reason: unknown) => reason,
+  )
+  const messages: string[] = []
+  for (let e: unknown = error; e instanceof Error; e = e.cause) messages.push(e.message)
+  expect(messages.join(' | ')).toMatch(/BigInt/)
 }
 
 function runArchiveTests(adapterFactory: AdapterFactory) {
@@ -413,6 +496,58 @@ function runArchiveTests(adapterFactory: AdapterFactory) {
       expect(job.status).toBe(JOB_STATUS_CREATED)
     })
 
+    describe('replacement output and error keep the driver JSON encoding', () => {
+      for (const { name, value, stored } of encodingCases) {
+        it(`${name}`, async () => {
+          const completedId = await activeJob(adapter)
+          expect(await adapter.completeJob({ jobId: completedId, output: value })).toBe(true)
+          const failedId = await activeJob(adapter)
+          expect(await adapter.failJob({ jobId: failedId, error: value })).toBe(true)
+
+          expect(await storedJson(adapter, completedId)).toMatchObject({
+            output: stored,
+            active: 0,
+          })
+          expect(await storedJson(adapter, failedId)).toMatchObject({ error: stored, active: 0 })
+        })
+      }
+
+      if (adapterFactory.name === 'pglite') {
+        it('nested BigInt is stored as a string (PGlite serializer)', async () => {
+          const completedId = await activeJob(adapter, { big: 10n })
+          expect(
+            await adapter.completeJob({ jobId: completedId, output: { n: { big: 10n } } }),
+          ).toBe(true)
+          const failedId = await activeJob(adapter)
+          expect(
+            await adapter.failJob({ jobId: failedId, error: { message: 'boom', code: 10n } }),
+          ).toBe(true)
+
+          expect(await storedJson(adapter, completedId)).toMatchObject({
+            input: '{"big": "10"}',
+            output: '{"n": {"big": "10"}}',
+            active: 0,
+          })
+          expect(await storedJson(adapter, failedId)).toMatchObject({
+            error: '{"code": "10", "message": "boom"}',
+            active: 0,
+          })
+          const job = await adapter.getJobById(completedId)
+          expect(job?.output).toEqual({ n: { big: '10' } })
+        })
+      } else {
+        it('nested BigInt is rejected and the job stays active (postgres.js serializer)', async () => {
+          await expectBigIntRejection(activeJob(adapter, { big: 10n }))
+          const jobId = await activeJob(adapter)
+          await expectBigIntRejection(adapter.completeJob({ jobId, output: { n: { big: 10n } } }))
+          await expectBigIntRejection(
+            adapter.failJob({ jobId, error: { message: 'boom', code: 10n } }),
+          )
+          expect((await adapter.getJobById(jobId))?.status).toBe(JOB_STATUS_ACTIVE)
+        })
+      }
+    })
+
     describe('archived job row keeps stored values exactly', () => {
       const future = '2999-01-01T00:00:00.654321Z'
       const futureText = '2999-01-01 00:00:00.654321'
@@ -430,14 +565,16 @@ function runArchiveTests(adapterFactory: AdapterFactory) {
         })
       })
 
-      it('completeJob and failJob with a null value store SQL NULL', async () => {
-        const jobId = await seedActiveJob(adapter, 'test-adapter', future)
-        expect(await adapter.completeJob({ jobId, output: null })).toBe(true)
-        const failedId = await seedActiveJob(adapter, 'test-adapter', future)
-        expect(await adapter.failJob({ jobId: failedId, error: null })).toBe(true)
+      it('completeJob and failJob with a null or undefined value store SQL NULL', async () => {
+        for (const value of [null, undefined]) {
+          const jobId = await seedActiveJob(adapter, 'test-adapter', future)
+          expect(await adapter.completeJob({ jobId, output: value })).toBe(true)
+          const failedId = await seedActiveJob(adapter, 'test-adapter', future)
+          expect(await adapter.failJob({ jobId: failedId, error: value })).toBe(true)
 
-        expect(await archivedRow(adapter, jobId)).toMatchObject({ output: null })
-        expect(await archivedRow(adapter, failedId)).toMatchObject({ error: null })
+          expect(await archivedRow(adapter, jobId)).toMatchObject({ output: null })
+          expect(await archivedRow(adapter, failedId)).toMatchObject({ error: null })
+        }
       })
 
       it('failJob', async () => {

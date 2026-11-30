@@ -74,13 +74,13 @@ export type { Job, JobStep } from '../adapter.js'
 type DrizzleDatabase = PgAsyncDatabase<any, AnyRelations>
 
 /**
- * A jsonb SQL value, or SQL NULL for `null` and `undefined`. The parameter is typed
- * text: postgres.js would JSON-encode a jsonb-typed string again.
+ * A jsonb SQL value bound with `column`, so the driver's JSON encoding applies as
+ * in an insert of that column. `null` and `undefined` give SQL NULL.
  */
-function jsonValue(value: unknown): SQL {
+function jsonParam(value: unknown, column: PgColumn): SQL {
   return value === null || value === undefined
     ? sql`NULL::jsonb`
-    : sql`${JSON.stringify(value)}::text::jsonb`
+    : sql`${sql.param(value, column)}::jsonb`
 }
 
 export interface PruneSchedulerConfig {
@@ -576,6 +576,7 @@ export abstract class PostgresBaseAdapter<
    * trip through JavaScript would cut timestamps to milliseconds and round jsonb
    * numbers. `finished_at` and `updated_at` become `finishedAt`; `output` and
    * `error` are replaced only when given (`null` or `undefined` stores SQL NULL).
+   * Replacement values keep the driver's JSON encoding (see jsonParam).
    * Callers must already hold the job row lock (see _cancelJob).
    */
   #archiveJobRow(
@@ -585,16 +586,17 @@ export abstract class PostgresBaseAdapter<
     replace: { output?: unknown; error?: unknown } = {},
   ): SQL {
     const finished = finishedAt.toISOString()
+    const archive = this.tables.jobsArchiveTable
     return sql`
-      INSERT INTO ${this.tables.jobsArchiveTable} (
+      INSERT INTO ${archive} (
         id, action_name, group_key, description, status, checksum, input, output, error,
         timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
         concurrency_step_limit, created_at, updated_at
       )
       SELECT
         id, action_name, group_key, description, ${status}, checksum, input,
-        ${'output' in replace ? jsonValue(replace.output) : sql`output`},
-        ${'error' in replace ? jsonValue(replace.error) : sql`error`},
+        ${'output' in replace ? jsonParam(replace.output, archive.output) : sql`output`},
+        ${'error' in replace ? jsonParam(replace.error, archive.error) : sql`error`},
         timeout_ms, expires_at, started_at, ${finished}::timestamptz, client_id, concurrency_limit,
         concurrency_step_limit, created_at, ${finished}::timestamptz
       FROM ${this.tables.jobsActiveTable}

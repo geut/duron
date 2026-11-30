@@ -183,9 +183,10 @@ remain visible under their status filters.
 SQL adapters apply sort keys in the supplied order, followed by job ID for ties in the
 direction of the last sort key, so pages are stable while the jobs do not change. The
 default sort is `startedAt:desc`. Nulls sort last ascending and first descending; text
-uses byte (Unicode code point) order, independent of the database locale; dates sort by
-their stored microsecond precision; and `duration` sorts numeric `durationMs`. Sorts by
-`createdAt`, `startedAt` and `status` are indexed.
+uses byte order (Unicode code point order in a UTF-8 database), independent of the
+database locale; dates sort by their stored microsecond precision; and `duration` sorts
+numeric `durationMs`. Unfiltered sorts by `createdAt`, `startedAt` and `status` use
+indexes; filtered listings may scan and sort the matching jobs instead.
 
 `total` includes all matching jobs even when the page is empty. Count and page are
 separate queries, not a method-wide or cross-request snapshot. At most `pageSize`

@@ -740,7 +740,10 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         // Two createdAt groups (3 + 4 jobs) over both storages; page size 2 splits every group.
         const ids = await createListingJobs(7)
         const groups = [1, 0, 1, 0, 1, 0, 0]
-        for (const [rank, id] of ids.entries()) {
+        // Archive and seed in a non-monotonic rank (= id) order, so the physical row order is
+        // neither id ascending nor descending: both directions fail without the id tie-break.
+        for (const rank of [3, 0, 6, 2, 5, 1, 4]) {
+          const id = ids[rank]!
           const storage = rank % 2 === 0 ? 'active' : 'archive'
           if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
           await seedListingJob(

@@ -5,23 +5,21 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import react from '@vitejs/plugin-react'
 import mdx from 'fumadocs-mdx/vite'
 import { defineConfig } from 'vite'
-import tsConfigPaths from 'vite-tsconfig-paths'
 
 export default defineConfig({
   server: {
     port: 3001,
   },
   resolve: {
+    // Vite 8 resolves tsconfig `paths` natively (replaces the vite-tsconfig-paths plugin).
+    tsconfigPaths: true,
     alias: {
-      '@assets': resolve(__dirname, '../assets'),
+      '@assets': resolve(import.meta.dirname, '../assets'),
     },
   },
   plugins: [
-    mdx(await import('./source.config')),
+    mdx(await import('./source.config.ts')),
     tailwindcss(),
-    tsConfigPaths({
-      projects: ['./tsconfig.json'],
-    }),
     tanstackStart({
       spa: {
         enabled: true,

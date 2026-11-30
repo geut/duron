@@ -78,7 +78,7 @@
     "prepublishOnly": "bun run build",
     "test": "bun test --concurrent",
     "generate:postgres": "bunx --bun drizzle-kit generate --config ./src/adapters/postgres/drizzle.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@opentelemetry/api": ">=1.9.0 <1.10.0",

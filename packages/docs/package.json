@@ -7,7 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "start": "serve dist/client",
-    "types:check": "fumadocs-mdx && tsc --noEmit",
+    "types:check": "fumadocs-mdx && bun check --no-script",
     "postinstall": "fumadocs-mdx"
   },
   "dependencies": {

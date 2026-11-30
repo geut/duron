@@ -97,7 +97,7 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
     "@types/bun": "latest",
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.11",
     "drizzle-kit": "1.0.0-rc.6",
     "drizzle-orm": "1.0.0-rc.6",
     "p-retry": "^7.1.1",

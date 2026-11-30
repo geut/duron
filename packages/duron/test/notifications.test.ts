@@ -67,7 +67,7 @@ function interceptSubmission(
   }
 }
 
-it('keeps installed PGLite identifier-helper and escaped-listen-map controls discriminating', async () => {
+it('keeps the escaped-listen-map control discriminating with the installed PGLite identifier helper', async () => {
   const instance = await pgliteFactory.create({ schema: 'Quote"Name', migrateOnStart: false })
   const adapter = instance.adapter as NotificationProbe
   adapter.setId('pglite-rejected-candidates')
@@ -81,10 +81,11 @@ it('keeps installed PGLite identifier-helper and escaped-listen-map controls dis
   })
   let selected: { unlisten: () => void | Promise<void> } | undefined
   try {
+    // PGlite 0.3 left `"` unescaped here (42601); 0.5.16+ escapes it. Duron quotes channel names
+    // itself, so its behaviour below must hold either way.
     const candidate = templateQuery`LISTEN ${identifier`${channel}`}`
-    await expect(engine.query(candidate.query, candidate.params)).rejects.toMatchObject({
-      code: '42601',
-    })
+    await engine.query(candidate.query, candidate.params)
+    await engine.query(`UNLISTEN ${candidate.query.slice('LISTEN '.length)}`)
     const quoted = (
       await engine.query<{ identifier: string }>('SELECT quote_ident($1) AS identifier', [channel])
     ).rows[0]!.identifier

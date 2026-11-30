@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
+import { type SQL, sql } from 'drizzle-orm'
+
 import {
   JOB_STATUS_ACTIVE,
   JOB_STATUS_CANCELLED,
@@ -10,6 +12,102 @@ import {
 
 import { type Adapter, type AdapterFactory, pgliteFactory, postgresFactory } from './adapters.js'
 import { expectToBeDefined } from './asserts.js'
+
+// Native SQL fixture seam: public writers cannot set microsecond timestamps or
+// jsonb numbers beyond JavaScript precision.
+async function rawSql<Row>(adapter: Adapter, query: SQL): Promise<Row[]> {
+  const { db } = adapter as unknown as {
+    db: { execute: (query: SQL) => Promise<Row[] | { rows: Row[] }> }
+  }
+  const result = await db.execute(query)
+  return 'rows' in result ? result.rows : result
+}
+
+const US = 'YYYY-MM-DD HH24:MI:SS.US'
+
+// Numbers jsonb keeps but a JavaScript round trip rounds.
+const preciseInput = '{"n": 12345678901234567890.123456789}'
+const preciseOutput = '{"o": 1.000000000000000000001}'
+const preciseError = '{"e": 0.1000000000000000000001, "message": "seeded"}'
+
+type ArchivedRow = {
+  status: string
+  created: string
+  started: string
+  expires: string
+  finished: string
+  updated: string
+  input: string
+  output: string | null
+  error: string | null
+  client_id: string
+  active: number
+}
+
+// An active job owned by `clientId` with sub-millisecond timestamps and precise
+// jsonb numbers set by SQL.
+async function seedActiveJob(adapter: Adapter, clientId: string, expiresAt: string) {
+  const jobId = await adapter.createJob({
+    queue: 'test-action',
+    groupKey: 'test-group',
+    input: {},
+    timeoutMs: 10000,
+    checksum: 'abc123',
+    concurrencyLimit: 10,
+    concurrencyStepLimit: 10,
+  })
+  expectToBeDefined(jobId)
+  expect((await adapter.fetch({ batch: 10 })).map((job) => job.id)).toEqual([jobId])
+  await rawSql(
+    adapter,
+    sql`
+      UPDATE duron.jobs_active
+      SET created_at = '2026-01-01T00:00:00.123456Z'::timestamptz,
+          started_at = '2026-01-01T00:00:01.234567Z'::timestamptz,
+          expires_at = ${expiresAt}::timestamptz,
+          updated_at = '2026-01-01T00:00:02.345678Z'::timestamptz,
+          input = ${preciseInput}::text::jsonb,
+          output = ${preciseOutput}::text::jsonb,
+          error = ${preciseError}::text::jsonb,
+          client_id = ${clientId}
+      WHERE id = ${jobId}
+    `,
+  )
+  return jobId
+}
+
+async function archivedRow(adapter: Adapter, jobId: string) {
+  const [row] = await rawSql<ArchivedRow>(
+    adapter,
+    sql`
+      SELECT status,
+             to_char(created_at AT TIME ZONE 'UTC', ${US}) AS created,
+             to_char(started_at AT TIME ZONE 'UTC', ${US}) AS started,
+             to_char(expires_at AT TIME ZONE 'UTC', ${US}) AS expires,
+             to_char(finished_at AT TIME ZONE 'UTC', ${US}) AS finished,
+             to_char(updated_at AT TIME ZONE 'UTC', ${US}) AS updated,
+             input::text AS input, output::text AS output, error::text AS error, client_id,
+             (SELECT count(*)::int FROM duron.jobs_active WHERE id = ${jobId}) AS active
+      FROM duron.jobs_archive WHERE id = ${jobId}
+    `,
+  )
+  expectToBeDefined(row)
+  return row
+}
+
+function expectSeededValues(row: ArchivedRow, clientId: string, expires: string) {
+  expect(row).toMatchObject({
+    created: '2026-01-01 00:00:00.123456',
+    started: '2026-01-01 00:00:01.234567',
+    expires,
+    input: preciseInput,
+    client_id: clientId,
+    active: 0,
+  })
+  // finished_at and updated_at are both the terminator's finish time.
+  expect(row.updated).toBe(row.finished)
+  expect(row.finished > '2026-01-01 00:00:02.345678').toBe(true)
+}
 
 function runArchiveTests(adapterFactory: AdapterFactory) {
   describe(`Archive Tests with ${adapterFactory.name}`, () => {
@@ -313,6 +411,76 @@ function runArchiveTests(adapterFactory: AdapterFactory) {
       job = await adapter.getJobById(jobId)
       expectToBeDefined(job)
       expect(job.status).toBe(JOB_STATUS_CREATED)
+    })
+
+    describe('archived job row keeps stored values exactly', () => {
+      const future = '2999-01-01T00:00:00.654321Z'
+      const futureText = '2999-01-01 00:00:00.654321'
+
+      it('completeJob', async () => {
+        const jobId = await seedActiveJob(adapter, 'test-adapter', future)
+        expect(await adapter.completeJob({ jobId, output: { result: 'done' } })).toBe(true)
+
+        const row = await archivedRow(adapter, jobId)
+        expectSeededValues(row, 'test-adapter', futureText)
+        expect(row).toMatchObject({
+          status: JOB_STATUS_COMPLETED,
+          output: '{"result": "done"}',
+          error: preciseError,
+        })
+      })
+
+      it('completeJob and failJob with a null value store SQL NULL', async () => {
+        const jobId = await seedActiveJob(adapter, 'test-adapter', future)
+        expect(await adapter.completeJob({ jobId, output: null })).toBe(true)
+        const failedId = await seedActiveJob(adapter, 'test-adapter', future)
+        expect(await adapter.failJob({ jobId: failedId, error: null })).toBe(true)
+
+        expect(await archivedRow(adapter, jobId)).toMatchObject({ output: null })
+        expect(await archivedRow(adapter, failedId)).toMatchObject({ error: null })
+      })
+
+      it('failJob', async () => {
+        const jobId = await seedActiveJob(adapter, 'test-adapter', future)
+        expect(await adapter.failJob({ jobId, error: { message: 'boom', name: 'Error' } })).toBe(
+          true,
+        )
+
+        const row = await archivedRow(adapter, jobId)
+        expectSeededValues(row, 'test-adapter', futureText)
+        expect(row).toMatchObject({
+          status: JOB_STATUS_FAILED,
+          output: preciseOutput,
+          error: '{"name": "Error", "message": "boom"}',
+        })
+      })
+
+      it('cancelJob', async () => {
+        const jobId = await seedActiveJob(adapter, 'test-adapter', future)
+        expect(await adapter.cancelJob({ jobId })).toBe(true)
+
+        const row = await archivedRow(adapter, jobId)
+        expectSeededValues(row, 'test-adapter', futureText)
+        expect(row).toMatchObject({
+          status: JOB_STATUS_CANCELLED,
+          output: preciseOutput,
+          error: preciseError,
+        })
+      })
+
+      it('recoverJobs archives an expired job', async () => {
+        // Owned by a client without a liveness row, so recovery treats it as dead.
+        const jobId = await seedActiveJob(adapter, 'dead-client', '2026-01-01T00:00:03.456789Z')
+        expect(await adapter.recoverJobs({ checksums: ['abc123'] })).toBe(1)
+
+        const row = await archivedRow(adapter, jobId)
+        expectSeededValues(row, 'dead-client', '2026-01-01 00:00:03.456789')
+        expect(row).toMatchObject({
+          status: JOB_STATUS_FAILED,
+          output: preciseOutput,
+          error: '{"message": "Job expired after exceeding timeout"}',
+        })
+      })
     })
   })
 }

@@ -155,21 +155,21 @@ const result = await ctx.step('annotated', async ({ telemetry }) => {
 Use `getTracer()` to get an OpenTelemetry tracer for external library integration. The tracer automatically links spans to the current job/step trace:
 
 ```ts
-import { generateText } from 'ai'
 import { openai } from '@ai-sdk/openai'
+import { OpenTelemetry } from '@ai-sdk/otel'
+import { generateText } from 'ai'
 
 const aiAction = defineAction()({
   name: 'ai-generation',
   input: z.object({ prompt: z.string() }),
   handler: async (ctx) => {
     const response = await ctx.step('generate', async ({ telemetry }) => {
-      // Pass the tracer to AI SDK - spans are automatically linked
+      // Pass the tracer to the AI SDK's OpenTelemetry integration - spans are automatically linked
       const result = await generateText({
         prompt: ctx.input.prompt,
         model: openai('gpt-4o-mini'),
-        experimental_telemetry: {
-          isEnabled: true,
-          tracer: telemetry.getTracer('ai'),
+        telemetry: {
+          integrations: [new OpenTelemetry({ tracer: telemetry.getTracer('ai') })],
         },
       })
 

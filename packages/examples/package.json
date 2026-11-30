@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "basic": "bun --hot basic/start.ts",
-    "multi-worker": "bun multi-worker/parent.ts"
+    "multi-worker": "bun multi-worker/parent.ts",
+    "typecheck": "bun check --no-script"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -24,7 +24,7 @@ export const Route = createFileRoute('/docs/$')({
 const loader = createServerFn({
   method: 'GET',
 })
-  .inputValidator((slugs: string[]) => slugs)
+  .validator((slugs: string[]) => slugs)
   .middleware([staticFunctionMiddleware])
   .handler(async ({ data: slugs }) => {
     const page = source.getPage(slugs)
@@ -36,7 +36,8 @@ const loader = createServerFn({
     }
   })
 
-const clientLoader = browserCollections.docs.createClientLoader({
+// Props is `object`: the page component is rendered without props (`<Content />`).
+const clientLoader = browserCollections.docs.createClientLoader<object>({
   component({ toc, frontmatter, default: MDX }) {
     return (
       <DocsPage toc={toc}>
@@ -57,7 +58,7 @@ const clientLoader = browserCollections.docs.createClientLoader({
 function Page() {
   const data = Route.useLoaderData()
   const Content = clientLoader.getComponent(data.path)
-  const tree = useMemo(() => transformPageTree(data.tree as PageTree.Folder), [data.tree])
+  const tree = useMemo(() => transformPageTree(data.tree as PageTree.Root), [data.tree])
 
   return (
     <DocsLayout {...baseOptions()} tree={tree}>

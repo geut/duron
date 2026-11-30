@@ -683,7 +683,9 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         }
       })
 
-      it('should preserve secondary keys and final ID ties, including empty sorts (seeded keys)', async () => {
+      // Listing order contract: the sort keys, then `id` in the direction of the last sort key
+      // (ascending when there are no sort keys). The order is total, so pages are stable.
+      it('should preserve secondary keys and direction-following ID ties, including empty sorts (seeded keys)', async () => {
         const ids = await createListingJobs(4)
         for (const [rank, id] of ids.entries()) {
           const storage = rank % 2 === 0 ? 'active' : 'archive'
@@ -702,26 +704,90 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
             { field: 'createdAt', order: 'desc' },
           ],
         })
-        expect(secondary.jobs.map((job) => job.id)).toEqual([ids[1]!, ids[2]!, ids[3]!, ids[0]!])
+        // ranks 2 and 3 tie on both keys; the last key is desc, so the id tie-break is desc too
+        expect(secondary.jobs.map((job) => job.id)).toEqual([ids[1]!, ids[3]!, ids[2]!, ids[0]!])
         expect(secondary.total).toBe(4)
-        for (const sort of [
-          [],
-          [{ field: 'description', order: 'desc' }],
+        for (const [sort, expected] of [
+          [[], ids],
+          [[{ field: 'description', order: 'asc' }], ids],
+          [[{ field: 'description', order: 'desc' }], ids.toReversed()],
           [
-            { field: 'description', order: 'asc' },
-            { field: 'description', order: 'desc' },
+            [
+              { field: 'description', order: 'asc' },
+              { field: 'description', order: 'desc' },
+            ],
+            ids.toReversed(),
+          ],
+          [
+            [
+              { field: 'description', order: 'desc' },
+              { field: 'description', order: 'asc' },
+            ],
+            ids,
           ],
         ] as const) {
           for (const page of [1, 2, 2, 3]) {
             const result = await adapter.getJobs({ page, pageSize: 2, sort: [...sort] })
-            expect(result.jobs.map((job) => job.id)).toEqual(ids.slice((page - 1) * 2, page * 2))
+            expect(result.jobs.map((job) => job.id)).toEqual(
+              expected.slice((page - 1) * 2, page * 2),
+            )
             expect(result.total).toBe(4)
           }
         }
       })
 
+      it('should keep pages stable when equal sort values span page boundaries (seeded keys)', async () => {
+        // Two createdAt groups (3 + 4 jobs) over both storages; page size 2 splits every group.
+        const ids = await createListingJobs(7)
+        const groups = [1, 0, 1, 0, 1, 0, 0]
+        // Archive and seed in a non-monotonic rank (= id) order, so the physical row order is
+        // neither id ascending nor descending: both directions fail without the id tie-break.
+        for (const rank of [3, 0, 6, 2, 5, 1, 4]) {
+          const id = ids[rank]!
+          const storage = rank % 2 === 0 ? 'active' : 'archive'
+          if (storage === 'archive') expect(await adapter.cancelJob({ jobId: id })).toBe(true)
+          await seedListingJob(
+            id,
+            storage,
+            sql`created_at = ${`2026-01-0${groups[rank]! + 1}T00:00:00Z`}::timestamptz`,
+          )
+        }
+        // Ranks follow id order, so key-then-id ascending is a sort by (key, rank).
+        const byKey = (key: (rank: number) => string | number) =>
+          ids
+            .map((_, rank) => rank)
+            .toSorted((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a - b))
+        for (const [field, ascending] of [
+          ['createdAt', byKey((rank) => groups[rank]!)],
+          ['status', byKey((rank) => (rank % 2 === 0 ? JOB_STATUS_CREATED : JOB_STATUS_CANCELLED))],
+          ['startedAt', byKey(() => 0)], // all NULL: one tie group
+        ] as const) {
+          for (const order of ['asc', 'desc'] as const) {
+            // desc is the exact reverse of asc: NULLS FIRST and the id tie-break flip with it
+            const expected = (order === 'asc' ? ascending : ascending.toReversed()).map(
+              (rank) => ids[rank]!,
+            )
+            const whole = await adapter.getJobs({ pageSize: 100, sort: { field, order } })
+            expect(whole.jobs.map((job) => job.id)).toEqual(expected)
+            const paged: string[] = []
+            for (let page = 1; page <= 4; page++) {
+              const first = await adapter.getJobs({ page, pageSize: 2, sort: { field, order } })
+              const again = await adapter.getJobs({ page, pageSize: 2, sort: { field, order } })
+              expect(again.jobs.map((job) => job.id)).toEqual(first.jobs.map((job) => job.id))
+              expect(first.total).toBe(7)
+              paged.push(...first.jobs.map((job) => job.id))
+            }
+            expect(paged).toEqual(expected)
+            expect(new Set(paged).size).toBe(7)
+          }
+        }
+      })
+
       for (const field of ['description', 'actionName'] as const) {
-        it(`should order ${field} by UTF-16 units with prefixes and nulls (seeded text)`, async () => {
+        // Text sorts by byte order (COLLATE "C"), i.e. Unicode code point order for UTF-8. This is
+        // not JS UTF-16 order: U+E000..U+FFFF sort before supplementary characters (U+10000+),
+        // whose UTF-16 surrogates would sort first. It does not depend on the database locale.
+        it(`should order ${field} by code point (byte) order with prefixes and nulls (seeded text)`, async () => {
           const values = [
             '\uE000',
             '\u{10000}',
@@ -748,10 +814,12 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
               sql`${sql.identifier(field === 'actionName' ? 'action_name' : field)} = ${value}`,
             )
           }
+          // '' < 'A' < 'a' < 'a\uE000' < 'a\u{10000}' < 'e\u0301' < ('z') < 'é' < '\uD7FF'
+          //   < '\uE000' < '\uFFFF' < '\u{10000}' < '\u{10FFFF}' < null (asc, NULLS LAST)
           const ascending =
             field === 'description'
-              ? [4, 12, 5, 3, 2, 11, 10, 8, 1, 9, 0, 7, 6]
-              : [4, 12, 5, 3, 2, 11, 6, 10, 8, 1, 9, 0, 7]
+              ? [4, 12, 5, 2, 3, 11, 10, 8, 0, 7, 1, 9, 6]
+              : [4, 12, 5, 2, 3, 11, 6, 10, 8, 0, 7, 1, 9]
           for (const order of ['asc', 'desc'] as const) {
             const expected = order === 'asc' ? ascending : ascending.toReversed()
             for (let page = 1; page <= 6; page++) {
@@ -775,7 +843,9 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         ['finishedAt', 'finished_at'],
         ['expiresAt', 'expires_at'],
       ] as const) {
-        it(`should order ${field} by public Date milliseconds (seeded native precision)`, async () => {
+        // Timestamps sort by their stored (microsecond) precision, so jobs whose public Dates show
+        // the same millisecond still have a definite order; NULLs last for asc, first for desc.
+        it(`should order ${field} by stored timestamp precision (seeded native precision)`, async () => {
           const timestamps = [
             '1970-01-01T00:00:00.000900Z',
             '1970-01-01T00:00:00.000100Z',
@@ -798,9 +868,11 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
             )
           }
           for (const order of ['asc', 'desc'] as const) {
-            const nulls = field === 'createdAt' ? [] : [7, 8]
+            // the two NULLs tie: id tie-break follows the direction (asc 7, 8; desc 8, 7)
+            const nulls = field === 'createdAt' ? [] : order === 'asc' ? [7, 8] : [8, 7]
+            const ascending = [6, 4, 3, 5, 1, 0, 2]
             const expected =
-              order === 'asc' ? [6, 3, 4, 0, 1, 5, 2, ...nulls] : [...nulls, 2, 0, 1, 5, 3, 4, 6]
+              order === 'asc' ? [...ascending, ...nulls] : [...nulls, ...ascending.toReversed()]
             for (let page = 1; page <= 4; page++) {
               const result = await adapter.getJobs({ page, pageSize: 3, sort: { field, order } })
               expect(result.jobs.map((job) => job.id)).toEqual(
@@ -835,7 +907,9 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           )
         }
         for (const order of ['asc', 'desc'] as const) {
-          const expected = order === 'asc' ? [5, 2, 3, 1, 0, 6, 7, 4] : [4, 6, 7, 0, 1, 3, 2, 5]
+          // ranks 6 and 7 tie as Numbers (sub-millisecond SQL difference); the id tie-break follows
+          // the direction of the last sort key
+          const expected = order === 'asc' ? [5, 2, 3, 1, 0, 6, 7, 4] : [4, 7, 6, 0, 1, 3, 2, 5]
           for (const sort of [
             [{ field: 'duration', order }],
             [
@@ -887,8 +961,9 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
             expect(result.total).toBe(expected.length)
           }
         }
+        // Default sort is startedAt desc; all are unstarted (NULL) ties, so id desc
         const defaults = await adapter.getJobs()
-        expect(defaults.jobs.map((job) => job.id)).toEqual(ids)
+        expect(defaults.jobs.map((job) => job.id)).toEqual(ids.toReversed())
         expect(defaults).toMatchObject({ total: 6, page: 1, pageSize: 10 })
         const statuses = await adapter.getJobs({ sort: { field: 'status', order: 'asc' } })
         expect(statuses.jobs.map((job) => job.id)).toEqual([

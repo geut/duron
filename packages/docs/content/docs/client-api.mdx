@@ -466,11 +466,18 @@ Get matching jobs from active and archive storage with global sorting and pagina
 Job records include input, output, and error, but not steps. A terminal job restored to
 active storage remains visible under its status filter.
 
-SQL adapters apply every requested sort key in order, then use job ID ascending to
-break ties. An empty sort array uses only ID ascending. The default is `startedAt`
-descending. Nulls sort last ascending and first descending; text uses JavaScript
-UTF-16 lexical order, dates use public millisecond precision, and `duration` sorts
-numeric `durationMs` (including fractional or negative values).
+SQL adapters apply every requested sort key in order, then break ties by job ID in the
+direction of the last sort key (ID descending when that key is descending). An empty
+sort array uses only ID ascending. The order is total, so while the jobs do not change,
+every job appears on exactly one page. The default is `startedAt` descending. Nulls
+sort last ascending and first descending. Text (`status`, `actionName`, `description`)
+uses byte order (Unicode code point order in a UTF-8 database): it does not depend on
+the database locale and, unlike JavaScript UTF-16 order, sorts characters above U+FFFF
+after U+E000–U+FFFF. Dates sort by their stored microsecond precision, finer than the
+millisecond `Date` values returned. `duration` sorts numeric `durationMs` (including
+fractional or negative values). Unfiltered sorts by `createdAt`, `startedAt` and
+`status` use indexes in both storages; with filters (for example a status filter), the
+database may scan and sort the matching jobs instead.
 
 `total` counts all matching jobs even for an empty or out-of-range page. Count and
 page queries do not share a method-wide snapshot, and separate page requests do

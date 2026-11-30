@@ -159,6 +159,64 @@ To generate new migrations:
 bun run generate:postgres
 ```
 
+#### Upgrading to the job listing indexes
+
+The migration `20261130153037_silly_layla_miller` adds six btree indexes that serve the job
+listing sorts by `createdAt`, `startedAt` and `status`, on both `jobs_active` and `jobs_archive`.
+It is the first migration that existing installations apply to populated tables.
+
+Duron applies all pending migrations in one transaction. Each `CREATE INDEX` holds a lock on its
+table until that transaction commits, so **writes to both `jobs_active` and `jobs_archive` are
+blocked until the whole migration finishes**: creating jobs, claiming, completing, moving jobs to
+the archive and pruning wait; reads continue. In a rolling deploy, instances still running the
+previous version stall on every write for that time. The time grows with the size of the tables:
+about 0.3 seconds for 200,000 archived jobs in our tests, growing roughly linearly, so expect a
+minute or more for tens of millions.
+
+For small tables nothing needs to be done. For large tables, either:
+
+- run the upgrade in a maintenance window, or start a single instance with `migrateOnStart` while
+  the other instances are stopped; or
+- build the indexes beforehand without blocking writes. The migration creates them with
+  `CREATE INDEX IF NOT EXISTS` under the same names, so with the indexes already in place it
+  builds nothing and only takes the table locks briefly.
+
+To build them beforehand, run these statements against the database while the current version
+keeps running. `CREATE INDEX CONCURRENTLY` cannot run inside a transaction block, so run each
+statement on its own (for example with `psql`, which runs each `-c` statement in autocommit
+mode). The names, columns and collation must be exactly these:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_active_created_at_id" ON "duron"."jobs_active" ("created_at", "id");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_active_started_at_id" ON "duron"."jobs_active" ("started_at", "id");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_active_status_c_id" ON "duron"."jobs_active" ("status" COLLATE "C", "id");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_archive_created_at_id" ON "duron"."jobs_archive" ("created_at", "id");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_archive_started_at_id" ON "duron"."jobs_archive" ("started_at", "id");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_jobs_archive_status_c_id" ON "duron"."jobs_archive" ("status" COLLATE "C", "id");
+```
+
+A concurrent build that fails or is cancelled leaves an invalid index with that name, and
+`IF NOT EXISTS` would then skip it. Before upgrading, check that all six indexes are valid:
+
+```sql
+SELECT c.relname, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'duron' AND c.relname IN (
+  'idx_jobs_active_created_at_id', 'idx_jobs_active_started_at_id', 'idx_jobs_active_status_c_id',
+  'idx_jobs_archive_created_at_id', 'idx_jobs_archive_started_at_id', 'idx_jobs_archive_status_c_id'
+);
+```
+
+For any row with `indisvalid = false`, run `DROP INDEX CONCURRENTLY "duron"."<name>";` and run its
+`CREATE INDEX CONCURRENTLY` statement again.
+
+If you manage Duron's tables with your own Drizzle migrations (see below), the generated
+migration contains plain `CREATE INDEX` statements in your schema: the same locking applies, and
+you can pre-build the indexes the same way in your schema and add `IF NOT EXISTS` to your
+migration.
+
 ## Integrating Duron Schema into Your Own Drizzle Schema
 
 If you're already using Drizzle ORM in your project and want to manage all migrations together, you can include Duron's schema in your own Drizzle schema instead of using Duron's automatic migrations.

@@ -1,0 +1,277 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "c4593ee7-008a-498f-9118-be27682c978e",
+  "prevIds": ["2669b14e-39af-408d-bed1-71acb119e105"],
+  "footprints": [
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_created_at_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_created_at_id",
+        "n|idx|duron.idx_jobs_active_created_at_id",
+        "e|idx|duron.idx_jobs_active_created_at_id",
+        "n|rel|duron.idx_jobs_active_created_at_id"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_active",
+        "n|sch|duron",
+        "n|col|duron.jobs_active.created_at",
+        "n|col|duron.jobs_active.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_started_at_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_started_at_id",
+        "n|idx|duron.idx_jobs_active_started_at_id",
+        "e|idx|duron.idx_jobs_active_started_at_id",
+        "n|rel|duron.idx_jobs_active_started_at_id"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_active",
+        "n|sch|duron",
+        "n|col|duron.jobs_active.started_at",
+        "n|col|duron.jobs_active.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_status_c_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_status_c_id",
+        "n|idx|duron.idx_jobs_active_status_c_id",
+        "e|idx|duron.idx_jobs_active_status_c_id",
+        "n|rel|duron.idx_jobs_active_status_c_id"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.id"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_created_at_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_created_at_id",
+        "n|idx|duron.idx_jobs_archive_created_at_id",
+        "e|idx|duron.idx_jobs_archive_created_at_id",
+        "n|rel|duron.idx_jobs_archive_created_at_id"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_archive",
+        "n|sch|duron",
+        "n|col|duron.jobs_archive.created_at",
+        "n|col|duron.jobs_archive.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_started_at_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_started_at_id",
+        "n|idx|duron.idx_jobs_archive_started_at_id",
+        "e|idx|duron.idx_jobs_archive_started_at_id",
+        "n|rel|duron.idx_jobs_archive_started_at_id"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_archive",
+        "n|sch|duron",
+        "n|col|duron.jobs_archive.started_at",
+        "n|col|duron.jobs_archive.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_status_c_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_status_c_id",
+        "n|idx|duron.idx_jobs_archive_status_c_id",
+        "e|idx|duron.idx_jobs_archive_status_c_id",
+        "n|rel|duron.idx_jobs_archive_status_c_id"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron", "n|col|duron.jobs_archive.id"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_active",
+        "name": "idx_jobs_active_created_at_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "created_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_active",
+        "name": "idx_jobs_active_started_at_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "started_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_active",
+        "name": "idx_jobs_active_status_c_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "\"status\" COLLATE \"C\"",
+            "isExpression": true,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_archive",
+        "name": "idx_jobs_archive_created_at_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "created_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_archive",
+        "name": "idx_jobs_archive_started_at_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "started_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_archive",
+        "name": "idx_jobs_archive_status_c_id",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "\"status\" COLLATE \"C\"",
+            "isExpression": true,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    }
+  ]
+}

@@ -2107,50 +2107,30 @@ export abstract class PostgresBaseAdapter<
       .from(matchingIds)
     const sortInput = options?.sort ?? { field: 'startedAt', order: 'desc' }
     const sorts = Array.isArray(sortInput) ? sortInput : [sortInput]
+    // Sort keys are the stored columns so the per-table (column, id) indexes can serve them
+    // (Merge Append over index scans of jobs_active and jobs_archive):
+    // - timestamps sort by their stored (microsecond) precision;
+    // - text sorts by byte order (`COLLATE "C"`, Unicode code point order for UTF-8),
+    //   independent of the database locale;
+    // - duration is computed, so it has no index; its key is the public Number precision.
+    // asc places NULLs last and desc first; a btree index scans forward or backward for these.
     const order = sorts.map((sort) => {
       const column = matching[sort.field === 'duration' ? 'durationMs' : sort.field]
       let key = sql`${column}`
       if (sort.field === 'description' || sort.field === 'actionName' || sort.field === 'status') {
-        // SQL locale/code-point order differs from JS UTF-16 lexical order. Decode explicitly
-        // converted UTF8 bytes, then emit BMP units or surrogate pairs without installing a function.
-        key = sql`CASE WHEN ${column} IS NULL THEN NULL ELSE ARRAY(
-          SELECT unit FROM generate_series(1, char_length(${column})) AS positions(pos)
-          CROSS JOIN LATERAL (
-            SELECT convert_to(substr(${column}, positions.pos, 1), 'UTF8') AS bytes
-          ) AS encoded
-          CROSS JOIN LATERAL (SELECT CASE octet_length(bytes)
-            WHEN 1 THEN get_byte(bytes, 0)
-            WHEN 2 THEN (get_byte(bytes, 0) - 192) * 64 + get_byte(bytes, 1) - 128
-            WHEN 3 THEN (get_byte(bytes, 0) - 224) * 4096
-              + (get_byte(bytes, 1) - 128) * 64 + get_byte(bytes, 2) - 128
-            WHEN 4 THEN (get_byte(bytes, 0) - 240) * 262144
-              + (get_byte(bytes, 1) - 128) * 4096
-              + (get_byte(bytes, 2) - 128) * 64 + get_byte(bytes, 3) - 128
-          END AS codepoint) AS decoded
-          CROSS JOIN LATERAL unnest(CASE WHEN codepoint < 65536 THEN ARRAY[codepoint]
-            ELSE ARRAY[55296 + ((codepoint - 65536) / 1024),
-                       56320 + ((codepoint - 65536) % 1024)] END)
-            WITH ORDINALITY AS units(unit, ordinal)
-          ORDER BY positions.pos, units.ordinal
-        ) END`
-      } else if (
-        sort.field === 'createdAt' ||
-        sort.field === 'startedAt' ||
-        sort.field === 'finishedAt' ||
-        sort.field === 'expiresAt'
-      ) {
-        // Match the selected timestamp's ORM Date precision, including before the epoch.
-        key = sql`date_trunc('milliseconds', ${column})`
+        key = sql`${column} COLLATE "C"`
       } else if (sort.field === 'duration') {
-        // The public duration is a Number, so SQL-only extra precision must not break its ties.
         key = sql`${column}::double precision`
       }
       return sql`${key} ${sql.raw(sort.order === 'asc' ? 'ASC NULLS LAST' : 'DESC NULLS FIRST')}`
     })
+    // The id tie-break follows the direction of the last sort key, so one (column, id) index
+    // serves both directions. The order stays total and deterministic, so pages are stable.
+    const tieBreak = (sorts.at(-1)?.order ?? 'asc') === 'asc' ? 'ASC' : 'DESC'
     const jobs = await this.db
       .select()
       .from(matching)
-      .orderBy(...order, sql`${matching.id} ASC`)
+      .orderBy(...order, sql`${matching.id} ${sql.raw(tieBreak)}`)
       .offset((page - 1) * pageSize)
       .limit(pageSize)
 

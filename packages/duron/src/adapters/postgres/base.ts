@@ -73,6 +73,16 @@ export type { Job, JobStep } from '../adapter.js'
 
 type DrizzleDatabase = PgAsyncDatabase<any, AnyRelations>
 
+/**
+ * A jsonb SQL value bound with `column`, so the driver's JSON encoding applies as
+ * in an insert of that column. `null` and `undefined` give SQL NULL.
+ */
+function jsonParam(value: unknown, column: PgColumn): SQL {
+  return value === null || value === undefined
+    ? sql`NULL::jsonb`
+    : sql`${sql.param(value, column)}::jsonb`
+}
+
 export interface PruneSchedulerConfig {
   olderThan: string | Date | number
   intervalMs: number
@@ -561,6 +571,40 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
+   * Build the statement that copies an active job row into the archive with its
+   * terminal status. The copy is SQL-native so stored values stay exact: a round
+   * trip through JavaScript would cut timestamps to milliseconds and round jsonb
+   * numbers. `finished_at` and `updated_at` become `finishedAt`; `output` and
+   * `error` are replaced only when given (`null` or `undefined` stores SQL NULL).
+   * Replacement values keep the driver's JSON encoding (see jsonParam).
+   * Callers must already hold the job row lock (see _cancelJob).
+   */
+  #archiveJobRow(
+    jobId: string,
+    status: typeof JOB_STATUS_COMPLETED | typeof JOB_STATUS_FAILED | typeof JOB_STATUS_CANCELLED,
+    finishedAt: Date,
+    replace: { output?: unknown; error?: unknown } = {},
+  ): SQL {
+    const finished = finishedAt.toISOString()
+    const archive = this.tables.jobsArchiveTable
+    return sql`
+      INSERT INTO ${archive} (
+        id, action_name, group_key, description, status, checksum, input, output, error,
+        timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
+        concurrency_step_limit, created_at, updated_at
+      )
+      SELECT
+        id, action_name, group_key, description, ${status}, checksum, input,
+        ${'output' in replace ? jsonParam(replace.output, archive.output) : sql`output`},
+        ${'error' in replace ? jsonParam(replace.error, archive.error) : sql`error`},
+        timeout_ms, expires_at, started_at, ${finished}::timestamptz, client_id, concurrency_limit,
+        concurrency_step_limit, created_at, ${finished}::timestamptz
+      FROM ${this.tables.jobsActiveTable}
+      WHERE id = ${jobId}
+    `
+  }
+
+  /**
    * Internal method to mark a job as completed.
    *
    * @returns Promise resolving to `true` if completed, `false` otherwise
@@ -571,7 +615,7 @@ export abstract class PostgresBaseAdapter<
 
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -588,13 +632,7 @@ export abstract class PostgresBaseAdapter<
       }
 
       // 2. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_COMPLETED,
-        output,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_COMPLETED, finishedAt, { output }))
 
       // 3. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
       await tx.execute(sql`
@@ -631,7 +669,7 @@ export abstract class PostgresBaseAdapter<
 
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -647,13 +685,7 @@ export abstract class PostgresBaseAdapter<
       }
 
       // 2. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_FAILED,
-        error,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_FAILED, finishedAt, { error }))
 
       // 3. Archive steps using INSERT ... SELECT
       await tx.execute(sql`
@@ -700,7 +732,7 @@ export abstract class PostgresBaseAdapter<
 
       // 1. Lock the job row first, with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -728,12 +760,7 @@ export abstract class PostgresBaseAdapter<
         .where(eq(this.tables.jobStepsActiveTable.job_id, jobId))
 
       // 3. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_CANCELLED,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_CANCELLED, finishedAt))
 
       // 4. Archive steps using INSERT ... SELECT
       await tx.execute(sql`

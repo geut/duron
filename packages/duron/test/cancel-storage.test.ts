@@ -62,10 +62,11 @@ type StatementStarter = 'select' | 'insert' | 'update' | 'delete' | 'execute'
 type StatementPause = { beforeStatement: number; starter: StatementStarter }
 
 // Statement roles inside the built-in terminators; statement 1 is the job-row lock.
+// The job-row archive copy is a raw INSERT ... SELECT, so its builder kind is execute.
 const CANCEL_AFTER_LOCK: StatementPause = { beforeStatement: 2, starter: 'update' }
-const CANCEL_AFTER_STEP_UPDATE: StatementPause = { beforeStatement: 3, starter: 'insert' }
+const CANCEL_AFTER_STEP_UPDATE: StatementPause = { beforeStatement: 3, starter: 'execute' }
 const CANCEL_AFTER_STEP_ARCHIVE: StatementPause = { beforeStatement: 5, starter: 'delete' }
-const TERMINATE_AFTER_LOCK: StatementPause = { beforeStatement: 2, starter: 'insert' }
+const TERMINATE_AFTER_LOCK: StatementPause = { beforeStatement: 2, starter: 'execute' }
 
 // Test-only barrier: pauses the adapter's next transaction before the given
 // statement (checked by its builder kind), or before COMMIT. fail() rejects

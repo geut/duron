@@ -12,7 +12,7 @@ const icons = {
   cancelled: Ban,
 }
 
-export const statusConfig = {
+const statusConfig = {
   created: {
     label: 'Created',
     variant: 'outline',
@@ -48,7 +48,7 @@ export const statusConfig = {
   },
 } as const
 
-export type Status = keyof typeof statusConfig
+type Status = keyof typeof statusConfig
 
 export function BadgeStatus({ status, justIcon = false }: { status: string; justIcon?: boolean }) {
   const Icon = icons[status as Status]

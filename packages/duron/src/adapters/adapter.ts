@@ -775,7 +775,7 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   }
 
   /**
-   * Get all matching steps for a job, ordered by created_at ASC, without pagination.
+   * Get all matching steps for a job, ordered by created_at ASC (ties by id), without pagination.
    * Search matches step names or output; results omit output.
    * updatedAfter applies a strict millisecond boundary to every match.
    *
@@ -911,7 +911,8 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   protected abstract _getJobById(jobId: string): Promise<Job | null>
 
   /**
-   * Internal method to get all matching steps, ordered by created_at ASC, without pagination.
+   * Internal method to get all matching steps, ordered by created_at ASC (ties by id), without
+   * pagination.
    * Search matches step names or output; results omit output.
    * updatedAfter applies a strict millisecond boundary to every match.
    *

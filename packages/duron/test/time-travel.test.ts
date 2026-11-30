@@ -31,6 +31,18 @@ import { getPostgresConnection } from './docker.js'
 // =============================================================================
 
 /**
+ * Time travel keeps a completed step only if it was created strictly before the target step
+ * (by created_at). PGLite's clock has millisecond resolution, so two sequential steps created
+ * in the same millisecond tie and the earlier one is not "before" the target. Steps that a
+ * test expects to be kept wait for the next millisecond before returning, so the next step is
+ * always created in a later millisecond.
+ */
+async function waitForNextMillisecond() {
+  const start = Date.now()
+  while (Date.now() <= start) await Bun.sleep(1)
+}
+
+/**
  * Simple linear action with 3 steps
  */
 const linearAction = defineAction()({
@@ -53,12 +65,14 @@ const linearAction = defineAction()({
     await ctx.step('step-1', async () => {
       if (ctx.input['failAtStep'] === 1) throw new Error('Step 1 failed')
       steps.push('step-1')
+      await waitForNextMillisecond()
       return { completed: 'step-1' }
     })
 
     await ctx.step('step-2', async () => {
       if (ctx.input['failAtStep'] === 2) throw new Error('Step 2 failed')
       steps.push('step-2')
+      await waitForNextMillisecond()
       return { completed: 'step-2' }
     })
 
@@ -98,6 +112,7 @@ const nestedAction = defineAction()({
       await stepCtx.step('child-1-1', async () => {
         if (ctx.input['failAtStep'] === 'child-1-1') throw new Error('child-1-1 failed')
         executed.push('child-1-1')
+        await waitForNextMillisecond()
         return { done: true }
       })
 
@@ -108,6 +123,7 @@ const nestedAction = defineAction()({
       })
 
       executed.push('parent-1-end')
+      await waitForNextMillisecond()
       return { completed: true }
     })
 
@@ -225,6 +241,7 @@ const nestedBranchAction = defineAction()({
             await branchBCtx.step('child-b-1', async () => {
               if (ctx.input['failAtStep'] === 'child-b-1') throw new Error('child-b-1 failed')
               executed.push('child-b-1')
+              await waitForNextMillisecond()
               return { done: true }
             })
             await branchBCtx.step('child-b-2', async () => {
@@ -464,6 +481,61 @@ function runTests(name: string, factory: AdapterFactory) {
         expectToBeDefined(child12After)
         expect(child12After?.status).toBe(STEP_STATUS_ACTIVE) // Target - reset
         expect(parent2After).toBeUndefined() // Deleted (came after parent-1)
+      })
+
+      it('keeps an earlier sibling created less than a millisecond before the target', async () => {
+        // On native PostgreSQL, sequential steps can be created in the same millisecond with
+        // distinct microseconds. Restoring the archived job must keep those microseconds:
+        // otherwise both siblings tie, and the strict "created before the target" rule deletes
+        // the completed earlier one.
+        const jobId = await client.runAction('nestedAction', {})
+        await client.fetch({ batchSize: 1 })
+        const job = await client.waitForJob(jobId, { timeout: 5000 })
+        expect(job?.status).toBe(JOB_STATUS_COMPLETED)
+
+        const { steps } = await client.getJobSteps({ jobId })
+        const child12 = steps.find((s) => s.name === 'child-1-2')
+        expectToBeDefined(child12)
+
+        // Completed jobs are archived; set sub-millisecond creation times there.
+        await elapsedSql(
+          adapterInstance.adapter,
+          sql`
+          UPDATE duron.job_steps_archive
+          SET created_at = CASE name
+            WHEN 'parent-1' THEN '2026-01-01T00:00:00.000000Z'::timestamptz
+            WHEN 'child-1-1' THEN '2026-01-01T00:00:00.000100Z'::timestamptz
+            WHEN 'child-1-2' THEN '2026-01-01T00:00:00.000900Z'::timestamptz
+            WHEN 'parent-2' THEN '2026-01-01T00:00:00.002000Z'::timestamptz
+          END
+          WHERE job_id = ${jobId}
+        `,
+        )
+
+        expect(await client.timeTravelJob(jobId, child12!.id)).toBe(true)
+
+        const after = await elapsedSql<{
+          name: string
+          status: string
+          output: unknown
+          us: string
+        }>(
+          adapterInstance.adapter,
+          sql`
+          SELECT name, status, output, to_char(created_at AT TIME ZONE 'UTC', 'SS.US') AS us
+          FROM duron.job_steps_active WHERE job_id = ${jobId} ORDER BY created_at
+        `,
+        )
+        expect(after).toEqual([
+          { name: 'parent-1', status: STEP_STATUS_ACTIVE, output: null, us: '00.000000' },
+          {
+            name: 'child-1-1',
+            status: STEP_STATUS_COMPLETED,
+            output: { done: true },
+            us: '00.000100',
+          },
+          { name: 'child-1-2', status: STEP_STATUS_ACTIVE, output: null, us: '00.000900' },
+        ])
       })
     })
 
@@ -942,40 +1014,29 @@ function runElapsedTests(factory: AdapterFactory) {
           WHERE id IN (${retainedId}, ${unfinished!.id})
         `,
           )
-          const readTimes = (
-            source: ReturnType<typeof sql.identifier>,
-            afterDateConversion = false,
-          ) => {
-            // Archive restoration passes through Date. Compare the shift against that
-            // millisecond-normalized input, not an unsupported lossless-restoration promise.
-            const timestamp = (column: string) =>
-              afterDateConversion
-                ? sql`date_trunc('milliseconds', ${sql.identifier(column)})`
-                : sql`${sql.identifier(column)}`
-            return elapsedSql<RetainedTimes>(
+          // Archive restoration is SQL-native, so both storages keep microseconds.
+          const readTimes = (source: ReturnType<typeof sql.identifier>) =>
+            elapsedSql<RetainedTimes>(
               adapter,
               sql`
-            SELECT id, (extract(epoch FROM ${timestamp('started_at')}) * 1000000)::bigint::text AS start,
-              (extract(epoch FROM ${timestamp('finished_at')}) * 1000000)::bigint::text AS finish,
-              ${timestamp('created_at')}::text AS created, ${timestamp('expires_at')}::text AS expires,
+            SELECT id, (extract(epoch FROM started_at) * 1000000)::bigint::text AS start,
+              (extract(epoch FROM finished_at) * 1000000)::bigint::text AS finish,
+              created_at::text AS created, expires_at::text AS expires,
               history_failed_attempts AS history, status, output,
               (extract(epoch FROM updated_at) * 1000000)::bigint::text AS updated
             FROM duron.${source}
             WHERE id IN (${retainedId}, ${unfinished!.id}) ORDER BY id
           `,
             )
-          }
-          const before = await readTimes(table, storage === 'archive')
+          const before = await readTimes(table)
           expect(before).toHaveLength(2)
           expect(await adapter.timeTravelJob({ jobId, stepId: targetId })).toBe(true)
           const after = await readTimes(sql.identifier('job_steps_active'))
           expect(after).toHaveLength(2)
           const retained = after.find((step) => step.id === retainedId)!
-          // Independent literals: one elapsed hour plus the original fractional
-          // difference (or its Date-normalized value after archive restoration).
-          expect(BigInt(retained.finish!) - BigInt(retained.start)).toBe(
-            storage === 'archive' ? 3600531000n : 3600530865n,
-          )
+          // Independent literal: one elapsed hour plus the original fractional difference,
+          // from active and archive storage alike.
+          expect(BigInt(retained.finish!) - BigInt(retained.start)).toBe(3600530865n)
           const [reference] = await elapsedSql<{ time: string; zone: string; pid: number }>(
             adapter,
             sql`

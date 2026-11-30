@@ -313,7 +313,7 @@ Retry a failed job.
 
 #### `POST /jobs/:id/time-travel`
 
-Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status.
+Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status. Which steps are kept is described in [`timeTravelJob`](/docs/client-api#timetraveljobjobid-stepid).
 
 **Request Body:**
 

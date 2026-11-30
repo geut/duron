@@ -861,7 +861,8 @@ export abstract class PostgresBaseAdapter<
    * 1. Validate job is in terminal state (completed/failed/cancelled)
    * 2. Find the target step and all its ancestors (using parent_step_id)
    * 3. Determine which steps to keep:
-   *    - Steps completed BEFORE the target step (by created_at)
+   *    - Steps completed BEFORE the target step (strictly earlier created_at; a step created
+   *      at the same timestamp as the target is not before it)
    *    - Branch siblings that are completed (independent)
    * 4. Delete steps that should not be kept
    * 5. Reset ancestor steps to active status (they need to re-run)
@@ -872,40 +873,43 @@ export abstract class PostgresBaseAdapter<
    */
   protected async _timeTravelJob({ jobId, stepId }: TimeTravelJobOptions): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      // First, check if the job is in the archive and restore it if needed
-      const archivedJob = await tx
-        .select()
-        .from(this.tables.jobsArchiveTable)
+      // If the job is archived, restore it and its steps to the active tables. The copy is
+      // SQL-native so timestamps keep their microseconds: the "created before the target" rule
+      // below compares created_at, and a millisecond round trip through Date would tie steps
+      // created in the same millisecond. Each statement is a no-op for a job that is not
+      // archived. ON CONFLICT DO NOTHING handles concurrent time travel of the same job.
+      await tx.execute(sql`
+        INSERT INTO ${this.tables.jobsActiveTable} (
+          id, action_name, group_key, description, status, checksum, input, output, error,
+          timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
+          concurrency_step_limit, created_at, updated_at
+        )
+        SELECT
+          id, action_name, group_key, description, status, checksum, input, output, error,
+          timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
+          concurrency_step_limit, created_at, updated_at
+        FROM ${this.tables.jobsArchiveTable}
+        WHERE id = ${jobId}
+        ON CONFLICT DO NOTHING
+      `)
+      await tx.execute(sql`
+        INSERT INTO ${this.tables.jobStepsActiveTable} (
+          id, job_id, parent_step_id, parallel, name, status, output, error,
+          started_at, finished_at, timeout_ms, expires_at, retries_limit,
+          retries_count, delayed_ms, history_failed_attempts, created_at, updated_at
+        )
+        SELECT
+          id, job_id, parent_step_id, parallel, name, status, output, error,
+          started_at, finished_at, timeout_ms, expires_at, retries_limit,
+          retries_count, delayed_ms, history_failed_attempts, created_at, updated_at
+        FROM ${this.tables.jobStepsArchiveTable}
+        WHERE job_id = ${jobId}
+        ON CONFLICT DO NOTHING
+      `)
+      // Delete the archived job and its steps (cascade via FK on steps)
+      await tx
+        .delete(this.tables.jobsArchiveTable)
         .where(eq(this.tables.jobsArchiveTable.id, jobId))
-        .limit(1)
-
-      if (archivedJob.length > 0) {
-        // Restore job from archive to active
-        // Use ON CONFLICT DO NOTHING to handle concurrent time-travel gracefully
-        const job = archivedJob[0]!
-        await tx
-          .insert(this.tables.jobsActiveTable)
-          .values({ ...job })
-          .onConflictDoNothing()
-
-        // Restore steps from archive to active
-        const archivedSteps = await tx
-          .select()
-          .from(this.tables.jobStepsArchiveTable)
-          .where(eq(this.tables.jobStepsArchiveTable.job_id, jobId))
-
-        if (archivedSteps.length > 0) {
-          await tx
-            .insert(this.tables.jobStepsActiveTable)
-            .values(archivedSteps.map((s) => ({ ...s })))
-            .onConflictDoNothing()
-        }
-
-        // Delete archived job and steps (cascade via FK on steps)
-        await tx
-          .delete(this.tables.jobsArchiveTable)
-          .where(eq(this.tables.jobsArchiveTable.id, jobId))
-      }
 
       const result = this._map(
         await tx.execute<{ success: boolean }>(sql`
@@ -992,7 +996,7 @@ export abstract class PostgresBaseAdapter<
         SELECT id FROM parallel_descendants
       ),
       -- One elapsed delta from the transaction-frozen SQL time and earliest retained start.
-      -- UTC intermediates avoid calendar-day/DST shifts; prior Date restoration may lose fractions.
+      -- UTC intermediates avoid calendar-day/DST shifts.
       time_offset AS (
         SELECT
           (now() AT TIME ZONE 'UTC') - (MIN(s.started_at) AT TIME ZONE 'UTC') AS offset_interval
@@ -1752,7 +1756,7 @@ export abstract class PostgresBaseAdapter<
 
   /**
    * Internal method to get all steps for a job with optional fuzzy search.
-   * Steps are always ordered by created_at ASC.
+   * Steps are always ordered by created_at ASC, ties by id.
    * Steps do not include output data.
    */
   protected async _getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
@@ -1837,7 +1841,7 @@ export abstract class PostgresBaseAdapter<
             ? sql`${fuzzySearch && fuzzySearch.length > 0 ? sql`AND` : sql`WHERE`} date_trunc('milliseconds', s."updatedAt") > ${options.updatedAfter.toISOString()}::timestamptz`
             : sql``
         }
-        ORDER BY s."createdAt" ASC
+        ORDER BY s."createdAt" ASC, s.id ASC
       `),
     )
 

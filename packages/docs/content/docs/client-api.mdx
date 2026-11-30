@@ -411,6 +411,22 @@ const success = await client.timeTravelJob(jobId, stepId)
 
 **Returns:** Promise resolving to `true` if time travel succeeded, `false` otherwise
 
+Which steps are kept:
+
+- The target step and its ancestor steps are reset to active and run again.
+- A completed step is kept if it was created strictly before the target step (by its
+  `createdAt` timestamp). Kept steps return their stored output when the job runs again.
+- Completed `parallel` siblings of the target and of its ancestors are kept with their child
+  steps, whenever they were created.
+- All other steps are deleted, and run again when the job reaches them.
+
+<Callout type="warn">
+  With PGLite, step timestamps have millisecond resolution. A completed step created in the same
+  millisecond as the target step is not "before" it, so time travel deletes it and the step runs
+  again. PostgreSQL timestamps have microsecond resolution. Mark steps that do not depend on each
+  other as `parallel: true` to keep them regardless of their timestamps.
+</Callout>
+
 ### `deleteJob(jobId)`
 
 Delete a job by its ID. Active jobs cannot be deleted.

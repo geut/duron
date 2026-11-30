@@ -100,8 +100,8 @@
     "@opentelemetry/core": "^2.4.0",
     "@types/bun": "latest",
     "@types/node": "^24.0.15",
-    "drizzle-kit": "^1.0.0-rc.4",
-    "drizzle-orm": "^1.0.0-rc.4",
+    "drizzle-kit": "1.0.0-rc.6",
+    "drizzle-orm": "1.0.0-rc.6",
     "postgres": "^4.1.1",
     "typescript": "^7"
   }

@@ -12,17 +12,19 @@ Install Duron using your preferred package manager:
 
 ```bash
 # Using npm
-npm install duron drizzle-orm@beta
+npm install duron drizzle-orm@rc
 
 # Using pnpm
-pnpm add duron drizzle-orm@beta
+pnpm add duron drizzle-orm@rc
 
 # Using yarn
-yarn add duron drizzle-orm@beta
+yarn add duron drizzle-orm@rc
 
 # Using bun
-bun add duron drizzle-orm@beta
+bun add duron drizzle-orm@rc
 ```
+
+Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.1.1. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
 Install postgres for the current database:
 

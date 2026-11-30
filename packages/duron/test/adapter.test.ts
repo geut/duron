@@ -646,6 +646,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         return ids.toSorted()
       }
 
+      // Seed JSON as `${text}::text::jsonb`: postgres.js serializes a jsonb-typed string parameter again.
       async function seedListingJob(id: string, storage: 'active' | 'archive', fields: SQL) {
         const { db } = adapter as unknown as {
           db: { execute: (query: SQL) => Promise<unknown> }
@@ -908,7 +909,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           await seedListingJob(
             id,
             storage,
-            sql`output = ${JSON.stringify({ payload: 'o'.repeat(16_384) })}::jsonb`,
+            sql`output = ${JSON.stringify({ payload: 'o'.repeat(16_384) })}::text::jsonb`,
           )
         }
         const payloadBatches: number[] = []
@@ -1044,8 +1045,8 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
               id,
               storage,
               sql`
-              input = ${JSON.stringify(inputs[rank])}::jsonb,
-              output = ${JSON.stringify({ text: rank === 1 ? 'running foxes' : 'unrelated' })}::jsonb,
+              input = ${JSON.stringify(inputs[rank])}::text::jsonb,
+              output = ${JSON.stringify({ text: rank === 1 ? 'running foxes' : 'unrelated' })}::text::jsonb,
               group_key = ${rank === 1 ? 'elsewhere' : 'MiXeD-group'},
               description = ${rank === 1 ? 'haystack' : 'MiXeD-needle'},
               client_id = ${rank === 1 ? 'client-b' : 'client-a'},

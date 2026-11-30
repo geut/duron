@@ -3,8 +3,8 @@ import './index.css'
 import { StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 
-import type { DuronDashboardProps } from './DuronDashboard'
 import { DuronDashboard } from './DuronDashboard'
+import type { DuronDashboardProps } from './DuronDashboard'
 
 export interface InitDuronOptions extends DuronDashboardProps {}
 

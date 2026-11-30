@@ -1,12 +1,16 @@
 import { expect, it } from 'bun:test'
 
 import pino from 'pino'
-import postgres, { type Sql } from 'postgres'
+import postgres, { type ReservedSql, type Sql } from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
 
 import { getPostgresConnection } from './docker.js'
 import { PruneRelay } from './prune-relay.js'
+
+// postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
+// Promise, which is enough because PostgresPruneLock only awaits the reservation.
+type ReserveStub = { reserve: () => Promise<ReservedSql> }
 
 async function eventually(check: () => Promise<void>, timeout = 7_000): Promise<void> {
   const deadline = performance.now() + timeout
@@ -52,7 +56,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             client.options.host[0] = '127.0.0.1'
             client.options.port[0] = relay.port
             const reserve = client.reserve.bind(client)
-            client.reserve = async () => {
+            ;(client as ReserveStub).reserve = async () => {
               reserves++
               const session = await reserve()
               reservedPid = (await session<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]!
@@ -300,7 +304,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
               if (query.includes('pg_try_advisory_lock')) acquisitions++
             }
             const reserve = client.reserve.bind(client)
-            client.reserve = async () => {
+            ;(client as ReserveStub).reserve = async () => {
               reserves++
               return reserve()
             }

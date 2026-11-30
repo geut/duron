@@ -1,11 +1,15 @@
 import { expect, it } from 'bun:test'
 
 import pino from 'pino'
-import postgres, { type Sql } from 'postgres'
+import postgres, { type ReservedSql, type Sql } from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
 
 import { getPostgresConnection } from './docker.js'
+
+// postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
+// Promise, which is enough because PostgresPruneLock only awaits the reservation.
+type ReserveStub = { reserve: () => Promise<ReservedSql> }
 
 async function eventually(check: () => Promise<void>, timeout = 7_000): Promise<void> {
   const deadline = performance.now() + timeout
@@ -140,7 +144,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId('failed-start-owned-lock')
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         pid = (await session<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]!.pid
         allocated.resolve()
@@ -210,7 +214,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId('retained-session')
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         reserves++
         const session = await reserve()
         const release = session.release.bind(session)
@@ -320,7 +324,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId(application)
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         const release = session.release.bind(session)
         session.release = () => {
@@ -387,7 +391,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId('uncertain-reserved-identity')
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         reserveCalls++
         const session = await reserve()
         const release = session.release.bind(session)
@@ -464,7 +468,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId('shared-fault-close-deadline')
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         const release = session.release.bind(session)
         session.release = () => {
@@ -556,7 +560,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         closeCalls++
         await end(options)
       }
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         const release = session.release.bind(session)
         // Native release is synchronous. This deliberately delays only its JS
@@ -657,7 +661,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     adapter.setId('independent-return-close-errors')
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         session.release = () => {
           returns++
@@ -739,7 +743,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         closeCalls++
         await end(options)
       }
-      client.reserve = async () => {
+      ;(client as ReserveStub).reserve = async () => {
         const session = await reserve()
         const release = session.release.bind(session)
         session.release = () => {

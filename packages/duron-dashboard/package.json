@@ -56,7 +56,7 @@
     "@radix-ui/react-tooltip": "^1.4.1",
     "@tanstack/react-query": "^5.108.4",
     "@tanstack/react-table": "^9.3.1",
-    "@tanstack/react-virtual": "^3.14.30",
+    "@tanstack/react-virtual": "^3.14.31",
     "bun-plugin-tailwind": "^0.1.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

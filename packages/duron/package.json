@@ -100,7 +100,7 @@
     "@types/node": "^26.6.11",
     "drizzle-kit": "1.0.0-rc.6",
     "drizzle-orm": "1.0.0-rc.6",
-    "p-retry": "^7.1.1",
+    "p-retry": "^9.0.0",
     "postgres": "^4.2.0",
     "typescript": "^7"
   },

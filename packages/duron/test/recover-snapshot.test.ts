@@ -103,6 +103,7 @@ function gateRecovery(
   reached.promise.catch(() => undefined)
   open.promise.catch(() => undefined)
   let transactions = 0
+  const endedEarly = () => reached.reject(new Error('Transaction ended before the barrier'))
   db.transaction = (work, config) => {
     if (++transactions < pause.transaction) return guarded.call(db, work, config)
     db.transaction = guarded
@@ -130,7 +131,6 @@ function gateRecovery(
       },
       config,
     )
-    const endedEarly = () => reached.reject(new Error('Transaction ended before the barrier'))
     transaction.then(endedEarly, endedEarly)
     return transaction
   }
@@ -1075,28 +1075,28 @@ const engines: AdapterFactory[] = [
 ]
 
 for (const factory of engines) {
+  async function withAdapter(test: (adapter: Adapter) => Promise<void>): Promise<void> {
+    const instance = await factory.create()
+    instance.adapter.setId('r')
+    try {
+      await instance.adapter.start()
+      await test(instance.adapter)
+    } finally {
+      // A failed stop retains the database rather than dropping it.
+      await instance.adapter.stop()
+      await instance.deleteDb()
+    }
+  }
+
+  async function claimAs(adapter: Adapter, owner: string, timeoutMs: number, checksum: string) {
+    adapter.setId(owner)
+    const jobId = await createJob(adapter, { timeoutMs, checksum })
+    expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
+    const step = (await createStep(adapter, jobId, 's1'))!
+    return { jobId, stepId: step.id }
+  }
+
   describe(`Recovery selection and binding with ${factory.name}`, () => {
-    async function withAdapter(test: (adapter: Adapter) => Promise<void>): Promise<void> {
-      const instance = await factory.create()
-      instance.adapter.setId('r')
-      try {
-        await instance.adapter.start()
-        await test(instance.adapter)
-      } finally {
-        // A failed stop retains the database rather than dropping it.
-        await instance.adapter.stop()
-        await instance.deleteDb()
-      }
-    }
-
-    async function claimAs(adapter: Adapter, owner: string, timeoutMs: number, checksum: string) {
-      adapter.setId(owner)
-      const jobId = await createJob(adapter, { timeoutMs, checksum })
-      expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
-      const step = (await createStep(adapter, jobId, 's1'))!
-      return { jobId, stepId: step.id }
-    }
-
     it(
       'KR6: keeps selection, counts, checksum retention and written fields',
       async () => {

@@ -620,40 +620,40 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
       })
     })
 
+    // Native fixture seam for listing precision/order cases. All IDs come from public creation;
+    // archives use public cancellation. SQL seeds are labeled at each test, never public-only.
+    async function createListingJobs(count: number) {
+      const ids: string[] = []
+      for (let index = 0; index < count; index++) {
+        const id = await adapter.createJob({
+          queue: 'listing-order',
+          groupKey: 'test-group',
+          input: { marker: 'input', payload: 'i'.repeat(16_384) },
+          timeoutMs: 60_000,
+          checksum: 'abc123',
+          concurrencyLimit: 10,
+          concurrencyStepLimit: 1,
+        })
+        expectToBeDefined(id)
+        ids.push(id)
+      }
+      // Rank fixture IDs, never sort the returned listing before asserting it.
+      return ids.toSorted()
+    }
+
+    // Seed JSON as `${text}::text::jsonb`: postgres.js serializes a jsonb-typed string parameter again.
+    async function seedListingJob(id: string, storage: 'active' | 'archive', fields: SQL) {
+      const { db } = adapter as unknown as {
+        db: { execute: (query: SQL) => Promise<unknown> }
+      }
+      await db.execute(sql`UPDATE duron.${sql.identifier(`jobs_${storage}`)}
+        SET ${fields} WHERE id = ${id}`)
+    }
+
     describe('Query Methods', () => {
       beforeEach(async () => {
         await adapter.start()
       })
-
-      // Native fixture seam for listing precision/order cases. All IDs come from public creation;
-      // archives use public cancellation. SQL seeds are labeled at each test, never public-only.
-      async function createListingJobs(count: number) {
-        const ids: string[] = []
-        for (let index = 0; index < count; index++) {
-          const id = await adapter.createJob({
-            queue: 'listing-order',
-            groupKey: 'test-group',
-            input: { marker: 'input', payload: 'i'.repeat(16_384) },
-            timeoutMs: 60_000,
-            checksum: 'abc123',
-            concurrencyLimit: 10,
-            concurrencyStepLimit: 1,
-          })
-          expectToBeDefined(id)
-          ids.push(id)
-        }
-        // Rank fixture IDs, never sort the returned listing before asserting it.
-        return ids.toSorted()
-      }
-
-      // Seed JSON as `${text}::text::jsonb`: postgres.js serializes a jsonb-typed string parameter again.
-      async function seedListingJob(id: string, storage: 'active' | 'archive', fields: SQL) {
-        const { db } = adapter as unknown as {
-          db: { execute: (query: SQL) => Promise<unknown> }
-        }
-        await db.execute(sql`UPDATE duron.${sql.identifier(`jobs_${storage}`)}
-          SET ${fields} WHERE id = ${id}`)
-      }
 
       it('should paginate the globally interleaved population (seeded creation times)', async () => {
         const ids = await createListingJobs(6)

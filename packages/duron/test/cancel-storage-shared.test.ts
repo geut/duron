@@ -33,20 +33,20 @@ async function stepStatuses(adapter: Adapter, jobId: string): Promise<Record<str
 }
 
 function runCancelStorageTests(factory: AdapterFactory) {
-  describe(`Cancellation storage with ${factory.name}`, () => {
-    async function withAdapter(test: (adapter: Adapter) => Promise<void>): Promise<void> {
-      const instance = await factory.create()
-      instance.adapter.setId('cancel-shared')
-      try {
-        await instance.adapter.start()
-        await test(instance.adapter)
-      } finally {
-        // A failed stop retains the database rather than dropping it.
-        await instance.adapter.stop()
-        await instance.deleteDb()
-      }
+  async function withAdapter(test: (adapter: Adapter) => Promise<void>): Promise<void> {
+    const instance = await factory.create()
+    instance.adapter.setId('cancel-shared')
+    try {
+      await instance.adapter.start()
+      await test(instance.adapter)
+    } finally {
+      // A failed stop retains the database rather than dropping it.
+      await instance.adapter.stop()
+      await instance.deleteDb()
     }
+  }
 
+  describe(`Cancellation storage with ${factory.name}`, () => {
     it('archives every step cancelled and rejects later writes with the existing results', async () => {
       await withAdapter(async (adapter) => {
         const jobId = await createClaimedJob(adapter)

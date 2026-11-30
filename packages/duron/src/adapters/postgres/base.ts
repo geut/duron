@@ -1639,11 +1639,12 @@ export abstract class PostgresBaseAdapter<
         delayed_ms: delayMs,
         retries_count: sql`${jobStepsTable.retries_count} + 1`,
         expires_at: sql`now() + (${jobStepsTable.timeout_ms} || ' milliseconds')::interval + (${delayMs} || ' milliseconds')::interval`,
+        // The error JSON parameter is typed text: postgres.js would JSON-encode a jsonb-typed string again.
         history_failed_attempts: sql`COALESCE(${jobStepsTable.history_failed_attempts}, '{}'::jsonb) || jsonb_build_object(
           extract(epoch from now())::text,
           jsonb_build_object(
             'failedAt', now(),
-            'error', ${JSON.stringify(error)}::jsonb,
+            'error', ${JSON.stringify(error)}::text::jsonb,
             'delayedMs', ${delayMs}::integer
           )
         )`,
@@ -2419,8 +2420,9 @@ export abstract class PostgresBaseAdapter<
             )`
           } else {
             // For non-string values, use exact containment
-            // Note: JSON.stringify is safe here because drizzle-orm parameterizes the value
-            return sql`${arrayPath} @> ${JSON.stringify([arrayValue])}::jsonb`
+            // Note: JSON.stringify is safe here because drizzle-orm parameterizes the value.
+            // Type the parameter as text: postgres.js would JSON-encode a jsonb-typed string again.
+            return sql`${arrayPath} @> ${JSON.stringify([arrayValue])}::text::jsonb`
           }
         })
 

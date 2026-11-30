@@ -73,11 +73,11 @@
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.node.json",
+    "build": "rm -rf dist && tsc --project tsconfig.node.json",
     "dev": "tsc --watch --project tsconfig.node.json",
     "prepublishOnly": "bun run build",
     "test": "bun test --concurrent",
-    "generate:postgres": "bunx --bun drizzle-kit generate --config ./src/adapters/postgres/drizzle.config.ts",
+    "generate:postgres": "bunx --bun drizzle-kit generate --config ./drizzle.config.ts",
     "typecheck": "bun check --no-script"
   },
   "dependencies": {

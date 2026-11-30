@@ -159,10 +159,7 @@ function pauseBeforeStatement(
 type StepRow = { id: string; status: string }
 
 async function cancelDatabase() {
-  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-    containerName: 'duron-postgres-test',
-    port: 5440,
-  })
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
   const url = new URL(CONNECTION_URL)
   const name = url.pathname.slice(1)
   const session = (applicationName: string, max = 1) =>

@@ -206,10 +206,7 @@ function errorMessages(error: unknown): string {
 type StepRow = { id: string; status: string }
 
 async function recoveryDatabase() {
-  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-    containerName: 'duron-postgres-test',
-    port: 5440,
-  })
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
   const url = new URL(CONNECTION_URL)
   const name = url.pathname.slice(1)
   const session = (applicationName: string) =>
@@ -1059,10 +1056,7 @@ const engines: AdapterFactory[] = [
         {
           name: 'postgres' as const,
           create: async () => {
-            const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-              containerName: 'duron-postgres-test',
-              port: 5440,
-            })
+            const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
             return {
               adapter: new PostgresAdapter({ connection: CONNECTION_URL }),
               deleteDb,

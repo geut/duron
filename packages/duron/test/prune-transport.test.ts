@@ -33,10 +33,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     'unlock reply after prune error',
   ] as const) {
     it(`post-boundary ${phase} loss never reconnects or returns the reservation`, async () => {
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const relay = new PruneRelay()
       const pruneFailure = new Error('injected original prune failure before lost unlock reply')
       const reports: unknown[] = []

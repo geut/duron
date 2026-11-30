@@ -13,10 +13,7 @@ suite('Native wait pool and inherited settings', () => {
     it(
       scenario,
       async () => {
-        const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-          containerName: 'duron-postgres-test',
-          port: 5440,
-        })
+        const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
         const url = new URL(CONNECTION_URL)
         const adapter = new PostgresAdapter({
           connection: {

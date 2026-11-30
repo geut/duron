@@ -57,7 +57,7 @@
         "zod": "^4.6.7",
       },
       "devDependencies": {
-        "@electric-sql/pglite": "^0.5.17",
+        "@electric-sql/pglite": "^0.6.1",
         "@types/bun": "latest",
         "@types/node": "^26.6.11",
         "drizzle-kit": "1.0.0-rc.6",
@@ -67,7 +67,7 @@
         "typescript": "^7",
       },
       "peerDependencies": {
-        "@electric-sql/pglite": "^0.5.17",
+        "@electric-sql/pglite": "^0.5.17 || ^0.6.0",
         "drizzle-orm": "1.0.0-rc.6 || ^1.0.0",
         "postgres": "^4.1.1",
       },
@@ -208,7 +208,7 @@
 
     "@dnd-kit/utilities": ["@dnd-kit/utilities@3.2.2", "", { "dependencies": { "tslib": "^2.0.0" }, "peerDependencies": { "react": ">=16.8.0" } }, "sha512-+MKAJEOfaBe5SmV6t34p80MMKhjvUz0vRrvVJbPT0WElzaOJ/1xs+D+KDv+tD/NE5ujfrChEcshd4fLn0wpiqg=="],
 
-    "@electric-sql/pglite": ["@electric-sql/pglite@0.5.17", "", {}, "sha512-8SvKjiUjaU+0O0dbxjOfN+jXz14TEqDWbwDkYOW1aQ11y/ph2JvFVI27ABBo5nfw+ZfSqy4hKCNlbnbB1TDE+g=="],
+    "@electric-sql/pglite": ["@electric-sql/pglite@0.6.1", "", {}, "sha512-vdKk6mgzw8uqouCyPa20eNhPafF1OI5LXTvdWBj2plJhDHT2j5ohDdVdZUClJrWwU5MZZB018z68qZec/JmjRw=="],
 
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.28.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ=="],
 

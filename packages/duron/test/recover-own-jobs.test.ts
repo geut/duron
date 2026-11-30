@@ -44,10 +44,7 @@ const pglite: Engine = {
 const postgres: Engine = {
   name: 'postgres',
   store: async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     return {
       open: () => new PostgresAdapter({ connection: CONNECTION_URL, migrateOnStart: true }),
       cleanup: deleteDb,

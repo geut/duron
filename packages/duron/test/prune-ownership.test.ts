@@ -42,10 +42,7 @@ class InstrumentedPrune extends PostgresAdapter {
 
 if (process.env['POSTGRES_TEST'] === 'true') {
   it('retains an early close rejection when stop precedes held-hook settlement', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const finishHook = Promise.withResolvers<void>()
     const closeFailure = new Error('injected end rejection after native closure before stop')
     const reports: unknown[] = []
@@ -122,10 +119,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     }
   }, 20_000)
   it('failed public startup closes its allocated lock backend along with query and listener resources', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const allocated = Promise.withResolvers<void>()
     const failure = new Error('injected startup failure after native reservation')
     let pid = 0
@@ -179,10 +173,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     }
   }, 20_000)
   it('retains one backend and reservation across false and successful passes without stacking', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const permitNext = Promise.withResolvers<void>()
     const acquisitions: { pid: number; acquired: boolean }[] = []
     const unlocks: { pid: number; released: boolean }[] = []
@@ -289,10 +280,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('loss during a stop-held ready reservation never returns it and reports cleanup independently', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const continueReserve = Promise.withResolvers<void>()
     let pid = 0
     let returns = 0
@@ -369,10 +357,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('uncertain reserved identity never returns the native reservation as safe', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const reports: unknown[] = []
     let reserveCalls = 0
     let returnCalls = 0
@@ -446,10 +431,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('stop joins the pending fault close without resetting its deadline or skipping other resources', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const allowEnd = Promise.withResolvers<void>()
     let endStarted = 0
     let endCalls = 0
@@ -541,10 +523,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 25_000)
 
   it('pending return acknowledgment cannot consume the independent owned-close opportunity', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const acknowledge = Promise.withResolvers<void>()
     let returnCalls = 0
     let closeCalls = 0
@@ -602,10 +581,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('physical lock-client closure discharges a rejected end reply without repeating it', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const failure = new Error('injected after-physical-close reply failure')
     let closeCalls = 0
     const adapter = new InstrumentedPrune({
@@ -645,10 +621,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('retries a known before-close fault without repeating an uncertain return or replacing its error', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const returnFailure = new Error('injected before-native-return failure')
     const closeFailure = new Error('injected before-close-method failure')
     let returns = 0
@@ -724,10 +697,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 25_000)
 
   it('a return reply failure still closes all native resources and a later stop uses release evidence', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const failure = new Error('injected after-return reply failure')
     let returnCalls = 0
     let closeCalls = 0

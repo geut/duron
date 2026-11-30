@@ -42,14 +42,16 @@ The complete documentation includes detailed guides on actions, adapters, client
 ### Installation
 
 ```bash
-bun add duron postgres drizzle-orm@beta
+bun add duron postgres drizzle-orm@rc
 # or
-npm install duron postgres drizzle-orm@beta
+npm install duron postgres drizzle-orm@rc
 # or
-pnpm add duron postgres drizzle-orm@beta
+pnpm add duron postgres drizzle-orm@rc
 # or
-yarn add duron postgres drizzle-orm@beta
+yarn add duron postgres drizzle-orm@rc
 ```
+
+Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.1.1. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
 ### Creating an Action with Context
 

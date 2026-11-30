@@ -85,10 +85,7 @@ const suite = process.env['POSTGRES_TEST'] === 'true' ? describe : describe.skip
 suite('Native PostgreSQL wait deadlines', () => {
   it('interrupts real finite SQL execution rather than only observing elapsed time (owned seeded view)', async () => {
     const origin = realClock.now()
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const database = new URL(CONNECTION_URL).pathname.slice(1)
     const adapter = new PostgresAdapter({ connection: CONNECTION_URL })
     const client = new Client({
@@ -169,10 +166,7 @@ suite('Native PostgreSQL wait deadlines', () => {
     'Adapter._getJobStatus',
   ] as const) {
     it(`preserves ${seam} overrides without pinning a transaction around their arbitrary SQL`, async () => {
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const adapter = new PostgresAdapter({ connection: CONNECTION_URL })
       const client = new Client({ database: adapter, syncPattern: false, logger: 'silent' })
       const queries: string[] = []
@@ -221,10 +215,7 @@ suite('Native PostgreSQL wait deadlines', () => {
 
   it('bounds a real table-lock read and restores inherited timeout after rollback', async () => {
     const origin = realClock.now()
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const url = new URL(CONNECTION_URL)
     const database = url.pathname.slice(1)
     const adapter = new PostgresAdapter({

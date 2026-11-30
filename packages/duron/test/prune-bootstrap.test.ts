@@ -35,10 +35,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     it(`bootstrap ${mode} retains one ready reservation or stops without new work`, async () => {
       const late = mode === 'stop beyond drain'
       const retry = mode === 'permitted retry' || mode === 'stop during retry'
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const relay = new PruneRelay()
       relay.hold = (tag, connection) => tag === 'Z' && connection.ready === 1
       let reserves = 0
@@ -149,10 +146,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     }, 30_000)
   }
   it('bootstrap startup stalled past the driver end timeout still settles the owned close', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const relay = new PruneRelay()
     // Startup never reaches ready and the held reply is never released.
     relay.hold = (tag, connection) => tag === 'Z' && connection.ready === 1
@@ -247,10 +241,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     'close acknowledgment',
   ] as const) {
     it(`bootstrap ${failure} failure leaves no later lock backend before relay teardown`, async () => {
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const relay = new PruneRelay()
       relay.hold = (tag, connection) =>
         (failure === 'initial readiness' || failure === 'close acknowledgment') &&

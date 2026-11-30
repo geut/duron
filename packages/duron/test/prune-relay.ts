@@ -1,5 +1,7 @@
 import type { Socket } from 'bun'
 
+import { TEST_POSTGRES_PORT } from './docker.js'
+
 /** Diagnostic TCP relay only. Never used by production or as adapter transport. */
 export type RelayConnection = {
   number: number
@@ -39,7 +41,7 @@ export class PruneRelay {
         this.connections.push(connection)
         const work = Bun.connect<RelayConnection>({
           hostname: '127.0.0.1',
-          port: 5440,
+          port: TEST_POSTGRES_PORT,
           data: connection,
           socket: {
             open: (up) => {

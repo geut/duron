@@ -20,10 +20,7 @@ export interface AdapterFactory {
 export const postgresFactory: AdapterFactory = {
   name: 'postgres',
   create: async (options: any = {}) => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
 
     return {
       adapter: new PostgresAdapter({

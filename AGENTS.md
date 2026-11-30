@@ -48,7 +48,7 @@ bun run build:docs  # docs only
 
 ## Database
 
-- PostgreSQL for dev: `docker-compose up -d` → `postgres://duron:duron@localhost:5435/duron`
+- PostgreSQL 19 for dev: `docker-compose up -d` → `postgres://duron:duron@localhost:5435/duron`. A container created with the earlier PostgreSQL 16 image is recreated empty; its data stays in the old anonymous volume.
 - PGLite for tests/development.
 - Generate migrations:
   ```bash
@@ -62,7 +62,11 @@ bun run build:docs  # docs only
 - Tests live in `packages/duron/test/*.test.ts`
 - Run single file: `bun test specific.test.ts`
 - Core tests run with `--concurrent` via `bun test` in `packages/duron/package.json`
-- Test setup (`test/setup.ts`) auto-creates a Docker container `duron-postgres-test` on port 5440 for PostgreSQL tests. Docker must be running.
+- `test/docker.ts` auto-creates a Docker container on port 5440 for PostgreSQL tests. Docker must be running.
+  - Image: `DURON_TEST_POSTGRES_IMAGE` (default `postgres:19-alpine`). The suite is also verified on `postgres:16-alpine`.
+  - Container: `duron-postgres-test-<image>` (for example `duron-postgres-test-postgres-19-alpine`), so a changed image never reuses a container of another version. `DURON_TEST_POSTGRES_CONTAINER` overrides the name; an existing container must run the selected image.
+  - Only one test container can publish port 5440: stop the other one before switching images.
+  - Native-only tests run with `POSTGRES_TEST=true`.
 
 ## Lint / Format (Oxlint/Oxfmt)
 

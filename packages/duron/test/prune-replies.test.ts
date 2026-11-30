@@ -27,10 +27,7 @@ async function eventually(check: () => Promise<void>): Promise<void> {
 if (process.env['POSTGRES_TEST'] === 'true') {
   for (const phase of ['acquired', 'released'] as const) {
     it(`malformed ${phase} reply closes the real PostgreSQL session without returning it as reusable`, async () => {
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const observer = postgres(CONNECTION_URL, { max: 1 })
       const reports: unknown[] = []
       let installed = false

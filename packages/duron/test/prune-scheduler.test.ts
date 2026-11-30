@@ -25,10 +25,7 @@ async function eventually(check: () => Promise<void>, timeout = 2_000): Promise<
 
 if (process.env['POSTGRES_TEST'] === 'true') {
   it('scheduled PostgreSQL ownership leaves the original max-one query pool available', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const release = Promise.withResolvers<void>()
     class HeldPostgresPrune extends PostgresAdapter {
       queryPid = 0
@@ -84,10 +81,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('a real false unlock retires and closes only the isolated lock resource', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const reports: unknown[] = []
     class FalseUnlockPrune extends PostgresAdapter {
       calls = 0
@@ -145,10 +139,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 20_000)
 
   it('observed owned lock-session loss blocks a held hook continuation but not direct work', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const release = Promise.withResolvers<void>()
     let entered = false
     let settled = false

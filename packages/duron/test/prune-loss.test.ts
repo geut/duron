@@ -23,10 +23,7 @@ async function eventually(check: () => Promise<void>, timeout = 7_000): Promise<
 
 if (process.env['POSTGRES_TEST'] === 'true') {
   it('lock loss permits another owner while issued DELETE commits, but blocks its next batch', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const beginPrune = Promise.withResolvers<void>()
     const unlockTable = Promise.withResolvers<void>()
     const tableLocked = Promise.withResolvers<void>()

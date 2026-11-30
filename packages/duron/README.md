@@ -18,7 +18,7 @@ pnpm add duron postgres drizzle-orm@rc
 yarn add duron postgres drizzle-orm@rc
 ```
 
-Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
+Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0, on PostgreSQL 16 and 19, and with PGlite 0.6.1. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
 ## Quick Start
 

@@ -18,10 +18,7 @@ async function eventually(check: () => boolean | Promise<boolean>): Promise<void
 }
 
 async function fixture(timeout: number) {
-  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-    containerName: 'duron-postgres-test',
-    port: 5440,
-  })
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
   const url = new URL(CONNECTION_URL)
   const relay = new PruneRelay()
   const adapter = new PostgresAdapter({

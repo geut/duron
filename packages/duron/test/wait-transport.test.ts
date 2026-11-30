@@ -21,10 +21,7 @@ const suite = process.env['POSTGRES_TEST'] === 'true' ? describe : describe.skip
 suite('Owned native wait transport controls', () => {
   for (const phase of ['read error response', 'rollback response'] as const) {
     it(`retains actual capacity and drain accounting through withheld ${phase}`, async () => {
-      const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-        containerName: 'duron-postgres-test',
-        port: 5440,
-      })
+      const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       // Reuse the existing diagnostic relay; only this new database's owned
       // adapter traffic traverses it. No cancellation packet or native cut.
       const relay = new PruneRelay()

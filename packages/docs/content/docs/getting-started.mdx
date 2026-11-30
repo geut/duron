@@ -26,6 +26,8 @@ bun add duron drizzle-orm@rc
 
 Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
+Duron is tested with PostgreSQL 16 and 19.
+
 Install postgres for the current database:
 
 ```bash
@@ -46,19 +48,19 @@ Install pglite for the current database:
 
 ```bash
 # Using npm
-npm install @electric-sql/pglite@0.5
+npm install @electric-sql/pglite@0.6
 
 # Using pnpm
-pnpm add @electric-sql/pglite@0.5
+pnpm add @electric-sql/pglite@0.6
 
 # Using yarn
-yarn add @electric-sql/pglite@0.5
+yarn add @electric-sql/pglite@0.6
 
 # Using bun
-bun add @electric-sql/pglite@0.5
+bun add @electric-sql/pglite@0.6
 ```
 
-Duron is tested with PGlite 0.5.17 (PostgreSQL 18). PGlite 0.6 runs PostgreSQL 19 and is not tested yet.
+Duron is tested with PGlite 0.6.1 (PostgreSQL 19). PGlite 0.5.17 or later 0.5.x (PostgreSQL 18) is also supported. A persistent PGlite data directory only opens with the PostgreSQL major version that created it: PGlite 0.6 cannot open a directory created by PGlite 0.5, so keep 0.5 for an existing directory or dump and restore its data.
 
 ## Schema Library
 

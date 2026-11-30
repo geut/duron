@@ -95,7 +95,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.1",
     "@types/bun": "latest",
     "@types/node": "^26.6.11",
     "drizzle-kit": "1.0.0-rc.6",
@@ -105,7 +105,7 @@
     "typescript": "^7"
   },
   "peerDependencies": {
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.5.17 || ^0.6.0",
     "drizzle-orm": "1.0.0-rc.6 || ^1.0.0",
     "postgres": "^4.1.1"
   },

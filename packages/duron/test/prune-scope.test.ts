@@ -38,8 +38,8 @@ class ScopePrune extends PostgresAdapter {
 
 if (process.env['POSTGRES_TEST'] === 'true') {
   it('configured schemas contend database-wide, another database proceeds, and direct prune stays outside coordination', async () => {
-    const first = await getPostgresConnection({ containerName: 'duron-postgres-test', port: 5440 })
-    const other = await getPostgresConnection({ containerName: 'duron-postgres-test', port: 5440 })
+    const first = await getPostgresConnection()
+    const other = await getPostgresConnection()
     const release = Promise.withResolvers<void>()
     const pruneArchive = { olderThan: new Date('2099-01-01'), intervalMs: 30 }
     const owner = new ScopePrune({ connection: first.CONNECTION_URL, pruneArchive })
@@ -123,10 +123,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
   }, 25_000)
 
   it('without retention the public adapter allocates no lock client and direct pruning still works', async () => {
-    const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-      containerName: 'duron-postgres-test',
-      port: 5440,
-    })
+    const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
     const adapter = new ScopePrune({ connection: CONNECTION_URL })
     adapter.setId('opt-out')
     const observer = postgres(CONNECTION_URL, { max: 1 })

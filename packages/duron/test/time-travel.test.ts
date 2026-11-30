@@ -887,10 +887,7 @@ function runIsolationTests(factory: AdapterFactory) {
 // provisioning and normal database deletion use the existing factory helper.
 async function createElapsedFixture(factory: AdapterFactory): Promise<AdapterInstance> {
   if (factory.name === 'pglite') return factory.create()
-  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-    containerName: 'duron-postgres-test',
-    port: 5440,
-  })
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
   const connection = new URL(CONNECTION_URL)
   return {
     adapter: new PostgresAdapter({

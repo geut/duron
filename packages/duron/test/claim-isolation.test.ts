@@ -78,10 +78,7 @@ function observe<T>(promise: Promise<T>): Promise<Settled<T>> {
 }
 
 async function claimDatabase() {
-  const { CONNECTION_URL, deleteDb } = await getPostgresConnection({
-    containerName: 'duron-postgres-test',
-    port: 5440,
-  })
+  const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
   const url = new URL(CONNECTION_URL)
   const options = (applicationName: string, max?: number, relayPort?: number) => ({
     ...(max ? { max } : {}),

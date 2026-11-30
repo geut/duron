@@ -1,29 +1,30 @@
-import type { Column } from '@tanstack/react-table'
+import type { Column, RowData } from '@tanstack/react-table'
 
 import { dataTableConfig } from '@/config/data-table.ts'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import type { ExtendedColumnFilter, FilterOperator, FilterVariant } from '@/types/data-table.ts'
 
-export function getCommonPinningStyles<TData>({
+export function getCommonPinningStyles<TData extends RowData>({
   column,
   withBorder = false,
 }: {
-  column: Column<TData>
+  column: Column<DataTableFeatures, TData>
   withBorder?: boolean
 }): React.CSSProperties {
   const isPinned = column.getIsPinned()
-  const isLastLeftPinnedColumn = isPinned === 'left' && column.getIsLastColumn('left')
-  const isFirstRightPinnedColumn = isPinned === 'right' && column.getIsFirstColumn('right')
+  const isLastStartPinnedColumn = isPinned === 'start' && column.getIsLastColumn('start')
+  const isFirstEndPinnedColumn = isPinned === 'end' && column.getIsFirstColumn('end')
 
   return {
     boxShadow: withBorder
-      ? isLastLeftPinnedColumn
+      ? isLastStartPinnedColumn
         ? '-4px 0 4px -4px var(--border) inset'
-        : isFirstRightPinnedColumn
+        : isFirstEndPinnedColumn
           ? '4px 0 4px -4px var(--border) inset'
           : undefined
       : undefined,
-    left: isPinned === 'left' ? `${column.getStart('left')}px` : undefined,
-    right: isPinned === 'right' ? `${column.getAfter('right')}px` : undefined,
+    left: isPinned === 'start' ? `${column.getStart('start')}px` : undefined,
+    right: isPinned === 'end' ? `${column.getAfter('end')}px` : undefined,
     position: isPinned ? 'sticky' : 'relative',
     background: isPinned ? 'hsl(var(--background))' : undefined,
     width: column.getSize(),
@@ -52,7 +53,7 @@ export function getDefaultFilterOperator(filterVariant: FilterVariant) {
   return operators[0]?.value ?? (filterVariant === 'text' ? 'iLike' : 'eq')
 }
 
-export function getValidFilters<TData>(
+export function getValidFilters<TData extends RowData>(
   filters: ExtendedColumnFilter<TData>[],
 ): ExtendedColumnFilter<TData>[] {
   return filters.filter(

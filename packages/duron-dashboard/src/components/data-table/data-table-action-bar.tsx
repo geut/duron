@@ -1,6 +1,6 @@
 'use client'
 
-import type { Table } from '@tanstack/react-table'
+import type { RowData, Table } from '@tanstack/react-table'
 import { Loader, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import * as React from 'react'
@@ -9,15 +9,18 @@ import * as ReactDOM from 'react-dom'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { cn } from '@/lib/utils'
 
-interface DataTableActionBarProps<TData> extends React.ComponentProps<typeof motion.div> {
-  table: Table<TData>
+interface DataTableActionBarProps<TData extends RowData> extends React.ComponentProps<
+  typeof motion.div
+> {
+  table: Table<DataTableFeatures, TData>
   visible?: boolean
   portalContainer?: Element | DocumentFragment | null
 }
 
-function DataTableActionBar<TData>({
+function DataTableActionBar<TData extends RowData>({
   table,
   visible: visibleProp,
   portalContainer: portalContainerProp,
@@ -117,11 +120,13 @@ function DataTableActionBarAction({
   )
 }
 
-interface DataTableActionBarSelectionProps<TData> {
-  table: Table<TData>
+interface DataTableActionBarSelectionProps<TData extends RowData> {
+  table: Table<DataTableFeatures, TData>
 }
 
-function DataTableActionBarSelection<TData>({ table }: DataTableActionBarSelectionProps<TData>) {
+function DataTableActionBarSelection<TData extends RowData>({
+  table,
+}: DataTableActionBarSelectionProps<TData>) {
   const onClearSelection = React.useCallback(() => {
     table.toggleAllRowsSelected(false)
   }, [table])

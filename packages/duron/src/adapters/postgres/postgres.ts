@@ -9,7 +9,7 @@ import type { Options as PostgresOptions } from 'postgres'
 import { lifecycleFor } from '../../lifecycle.js'
 import type { WaitReadBudget } from '../../wait-read.js'
 
-import { type AdapterOptions, PostgresBaseAdapter } from './base.js'
+import { type AdapterOptions, PostgresBaseAdapter, type PruneLockReplacement } from './base.js'
 import { PostgresPruneLock } from './prune-lock.js'
 import type createSchema from './schema.js'
 
@@ -94,15 +94,8 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     await this.pruneLock?.faultClose()
   }
 
-  protected override _canReplacePruneLock(): boolean {
-    return (
-      this.pruneLock?.lostAfterEstablished === true ||
-      this.pruneLock?.replacementBootstrapFailed === true
-    )
-  }
-
-  protected override _pruneLockBootstrapFailed(): boolean {
-    return this.pruneLock?.replacementBootstrapFailed === true
+  protected override _pruneLockReplacement(): PruneLockReplacement {
+    return this.pruneLock?.replacementKind ?? 'none'
   }
 
   protected override _resetPruneLock(): void {

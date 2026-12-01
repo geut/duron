@@ -2,22 +2,79 @@ import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 
 import type { Lifecycle } from '../../lifecycle.js'
 
-// postgres.js connection-loss codes and PostgreSQL admin/crash shutdown SQLSTATEs.
+/**
+ * Errors of a statement on an established session whose server session ended. The server
+ * released the session's advisory lock with it.
+ * - `CONNECTION_CLOSED`: postgres.js, the socket closed under a pending statement;
+ * - `ECONNRESET`, `EPIPE`, `ETIMEDOUT`: the socket failed (reset, broken, keepalive timeout);
+ * - `57P01` admin shutdown (also `pg_terminate_backend`), `57P02` crash shutdown,
+ *   `57P05` `idle_session_timeout`: the server ended the session.
+ * Not included: `CONNECTION_DESTROYED` and `CONNECTION_ENDED` come only from this lock's own
+ * `end()`, during a stop (its drain timeout remains an error); `57P03` (the server is starting
+ * up) rejects only a new connection, never a statement of an established session.
+ */
 const CONNECTION_LOSS = new Set([
   'CONNECTION_CLOSED',
-  'CONNECTION_DESTROYED',
-  'CONNECTION_ENDED',
   'ECONNRESET',
   'EPIPE',
+  'ETIMEDOUT',
+  '57P01',
+  '57P02',
+  '57P05',
+])
+
+/**
+ * Errors of a replacement lock that could not open its session, or whose new session was lost
+ * during the bootstrap, while the server was unreachable, restarting or failing over:
+ * - postgres.js: `CONNECTION_CLOSED`, `CONNECT_TIMEOUT`, and `CONNECTION_DESTROYED` (also a
+ *   server that does not match `target_session_attrs`, such as a standby before promotion);
+ * - sockets: refused, reset, broken, timed out, unreachable, temporary DNS failure;
+ * - SQLSTATE class `08` (connection exception), `57P01`/`57P02`/`57P05` (the server ended the
+ *   session), `57P03` (the server is starting up).
+ * Other faults (rejected credentials `28P01`, an unknown database, configuration) are retried
+ * too, because credentials can be rotated back, but each attempt is reported as an error.
+ */
+const STARTUP_FAULT = new Set([
+  'CONNECTION_CLOSED',
+  'CONNECTION_DESTROYED',
+  'CONNECT_TIMEOUT',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
   '57P01',
   '57P02',
   '57P03',
+  '57P05',
 ])
 
-function isConnectionLoss(error: unknown): boolean {
+function errorCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code
-  return typeof code === 'string' && CONNECTION_LOSS.has(code)
+  return typeof code === 'string' ? code : undefined
 }
+
+function isConnectionLoss(error: unknown): boolean {
+  const code = errorCode(error)
+  return code !== undefined && CONNECTION_LOSS.has(code)
+}
+
+function isStartupFault(error: unknown): boolean {
+  const code = errorCode(error)
+  return code !== undefined && (STARTUP_FAULT.has(code) || /^08[0-9A-Z]{3}$/.test(code))
+}
+
+/** A bootstrap result that does not prove which backend would own key 42. */
+class SingleOwnerFault extends Error {}
+
+/**
+ * Why the bootstrap failed: `startup` (connection or server startup fault), `fault` (another
+ * fault, such as rejected credentials) or `single-owner` (identity not proven).
+ */
+type BootstrapFault = 'startup' | 'fault' | 'single-owner'
 
 /** One opt-in lock-only backend. DELETEs continue on the adapter's query pool. */
 export class PostgresPruneLock {
@@ -40,7 +97,7 @@ export class PostgresPruneLock {
   #lock: 'none' | 'held' | 'unknown' = 'none'
   #established = false
   #lostAfterEstablished = false
-  #bootstrapFailed = false
+  #bootstrapFault: BootstrapFault | undefined
 
   constructor(
     connection: Options<any> | string,
@@ -99,17 +156,24 @@ export class PostgresPruneLock {
         this.#closed = this.#observeNativeClose()
       }
       if (rows.length !== 1 || typeof rows[0]?.pid !== 'number') {
-        throw new Error('Malformed scheduled prune bootstrap identity')
+        throw new SingleOwnerFault('Malformed scheduled prune bootstrap identity')
       }
       this.#pid = rows[0].pid
       // No await between bootstrap success and reserve: the exclusive client's
       // ready connection must not become a new connection-establishment attempt.
       if (!this.lifecycle.accepting || this.#uncertain || this.#closing) return false
       this.#session = await this.client.reserve()
+      if (this.#uncertain && this.lifecycle.accepting) {
+        // The bootstrap session closed while reserve() was pending: its onclose retired this
+        // lock, whose fault close has started. A connection loss before the lock was requested.
+        this.#bootstrapFault = 'startup'
+        this.#abandonLostBootstrapReservation()
+        return false
+      }
       if (!this.lifecycle.accepting || this.#uncertain || this.#closing) return false
       const identity = await this.#session<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`
       if (identity.length !== 1 || identity[0]?.pid !== this.#pid) {
-        throw new Error('Scheduled prune reservation changed backend identity')
+        throw new SingleOwnerFault('Scheduled prune reservation changed backend identity')
       }
       this.#established = true
       return true
@@ -117,10 +181,41 @@ export class PostgresPruneLock {
       // A failed transition cannot establish safe reservation ownership, even
       // when the transport is still alive and its observed PID is malformed.
       this.#uncertain = true
-      if (!this.#established) this.#bootstrapFailed = true
+      if (!this.#established) {
+        this.#bootstrapFault ??=
+          error instanceof SingleOwnerFault
+            ? 'single-owner'
+            : isStartupFault(error)
+              ? 'startup'
+              : 'fault'
+      }
       throw error
     } finally {
       this.#bootstrapPending = false
+    }
+  }
+
+  /**
+   * The bootstrap session closed while reserve() was pending. postgres.js then opened a new
+   * connection for the pending reservation (or granted the closing one). That reservation never
+   * ran a statement and never requested key 42, and this lock never uses its client again
+   * (`#uncertain` is set and the setup is not repeated). Give the connection back so that the
+   * fault close's `end()` closes it at once: a reserved connection would stay open until the
+   * end timeout destroys it, and the close would fail its five-second budget. The client is
+   * ending, so postgres.js does not lease the connection again.
+   * `#physicallyClosed` stays true from the bootstrap session's close, although a new
+   * connection can be open here. The close is still confirmed only after that connection
+   * closed: postgres.js 4 (the supported peer) resolves `end()` only when it has no connection
+   * left, also after its timeout destroys them, and `close()` awaits `end()` first.
+   */
+  #abandonLostBootstrapReservation(): void {
+    const session = this.#session
+    if (!session) return
+    this.#session = undefined
+    try {
+      session.release()
+    } catch {
+      // The connection is closed already; the client's end() remains the cleanup.
     }
   }
 
@@ -174,12 +269,22 @@ export class PostgresPruneLock {
   }
 
   /**
-   * True when this replacement lock failed its bootstrap (the server was not reachable yet,
-   * for example during a failover). It never held key 42, so once its close is confirmed a
-   * later tick may try another replacement.
+   * How this lock may be replaced after its retirement, once its close is confirmed (see
+   * `PruneLockReplacement`):
+   * - `lost`: its established session was lost;
+   * - `unreachable`: this replacement lock failed its bootstrap with a connection or server
+   *   startup fault (for example during a failover);
+   * - `failed`: this replacement lock failed its bootstrap with another fault (rejected
+   *   credentials, configuration).
+   * A failed replacement never requested key 42, so another attempt keeps a single owner.
+   * A bootstrap failure of the first lock, and a bootstrap result that does not prove the
+   * backend identity, give `none`.
    */
-  get replacementBootstrapFailed(): boolean {
-    return this.replacement && this.#bootstrapFailed
+  get replacementKind(): 'none' | 'lost' | 'unreachable' | 'failed' {
+    if (this.#lostAfterEstablished) return 'lost'
+    if (!this.replacement || this.#bootstrapFault === undefined) return 'none'
+    if (this.#bootstrapFault === 'single-owner') return 'none'
+    return this.#bootstrapFault === 'startup' ? 'unreachable' : 'failed'
   }
 
   /**

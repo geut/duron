@@ -114,6 +114,16 @@ export interface PruneSchedulerConfig {
   maxBatches?: number
 }
 
+/**
+ * How a retired isolated prune lock may be replaced:
+ * - `none`: scheduling stays retired until the adapter restarts;
+ * - `lost`: its established session was lost; the next tick replaces it;
+ * - `unreachable`: a replacement lock could not connect; a later tick retries after a backoff;
+ * - `failed`: a replacement lock failed with another fault that is not a single-owner risk
+ *   (rejected credentials, configuration); a later tick retries after a backoff.
+ */
+export type PruneLockReplacement = 'none' | 'lost' | 'unreachable' | 'failed'
+
 export interface AdapterOptions<Connection> {
   connection: Connection
   schema?: string
@@ -143,6 +153,10 @@ export abstract class PostgresBaseAdapter<
   /** Consecutive replacement locks that failed to start, and the next attempt time. */
   private pruneReplaceFailures = 0
   private pruneReplaceAt = 0
+  /** When the current retirement started: a replacement backoff counts from the failure. */
+  private pruneRetiredAt = 0
+  /** Monotonic clock of the prune scheduler. */
+  private pruneClock = () => performance.now()
   private readonly scheduledPrune = new AsyncLocalStorage<boolean>()
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
@@ -463,6 +477,7 @@ export abstract class PostgresBaseAdapter<
 
   protected _retirePruning(error: unknown): void {
     this.pruneCoordinationErrors.push(error)
+    if (!this.pruneRetired) this.pruneRetiredAt = this.pruneClock()
     this.pruneRetired = true
     // The timer keeps ticking: a later tick re-establishes coordination once the isolated
     // lock client is confirmed closed (see `_reestablishPruning`), or reports the retired state.
@@ -483,13 +498,7 @@ export abstract class PostgresBaseAdapter<
         })
         .then(
           () => {
-            // A lost established session is benign and self-healing (idle timeouts): warn.
-            if (this._canReplacePruneLock()) {
-              this.logger?.warn(
-                { err: error },
-                'Scheduled prune coordination session lost; a later tick re-establishes it',
-              )
-            } else {
+            if (!this._logReplaceableRetirement(error)) {
               this.logger?.error(error, 'Scheduled prune coordination retired')
             }
           },
@@ -502,6 +511,38 @@ export abstract class PostgresBaseAdapter<
     // PGLite has no isolated resource: its engine stays available until normal stop.
   }
 
+  /**
+   * Logs a retirement whose lock a later tick replaces, and returns true. Returns false for a
+   * retirement that is final. A lost established session and a replacement that could not
+   * connect are benign and self-healing (idle timeouts, failovers): warn. A replacement that
+   * failed with another fault (rejected credentials) is retried too, but each attempt is an
+   * error.
+   */
+  private _logReplaceableRetirement(err: unknown): boolean {
+    // During a stop no later tick runs. The fault can also be the stop's own close of the lock
+    // client (postgres.js CONNECTION_DESTROYED): the caller reports it as an error.
+    if (!lifecycleFor(this).accepting) return false
+    switch (this._pruneLockReplacement()) {
+      case 'lost':
+        this.logger?.warn(
+          { err },
+          'Scheduled prune coordination session lost; a later tick re-establishes it',
+        )
+        return true
+      case 'unreachable':
+        this.logger?.warn(
+          { err },
+          'Scheduled prune replacement lock could not connect; a later tick retries it',
+        )
+        return true
+      case 'failed':
+        this.logger?.error(err, 'Scheduled prune replacement lock failed; a later tick retries it')
+        return true
+      case 'none':
+        return false
+    }
+  }
+
   /** The retirement's isolated close; records its success for re-establishment. */
   private _observePruneLockClose(): Promise<void> {
     return this._closePruneLock().then(() => {
@@ -511,18 +552,15 @@ export abstract class PostgresBaseAdapter<
 
   /**
    * Whether coordination can start again with a new isolated lock after a retirement whose
-   * lock client closed successfully. Only the loss of an established isolated lock session
-   * qualifies: the server released that session's advisory lock when it ended. Bootstrap
-   * failures and uncertain or malformed coordination results keep the scheduler retired, and
-   * so does PGLite, which coordinates on its shared engine.
+   * lock client closed successfully (see `PruneLockReplacement`). The loss of an established
+   * isolated lock session qualifies: the server released that session's advisory lock when it
+   * ended. A replacement lock that failed its bootstrap never requested the lock: it is
+   * retried after a backoff, except when its backend identity was not proven. A bootstrap
+   * failure of the first lock and uncertain or malformed coordination results keep the
+   * scheduler retired, and so does PGLite, which coordinates on its shared engine.
    */
-  protected _canReplacePruneLock(): boolean {
-    return false
-  }
-
-  /** Whether the retired lock is a replacement that failed its bootstrap. */
-  protected _pruneLockBootstrapFailed(): boolean {
-    return false
+  protected _pruneLockReplacement(): PruneLockReplacement {
+    return 'none'
   }
 
   /** Drop the closed isolated lock so the next acquisition builds a new one. */
@@ -533,24 +571,28 @@ export abstract class PostgresBaseAdapter<
    * old lock client is confirmed closed; otherwise reports that the tick is skipped.
    */
   private _reestablishPruning(interval: number): boolean {
-    if (this.pruneFaultClosed && this._canReplacePruneLock()) {
-      if (this._pruneLockBootstrapFailed()) {
-        // A replacement could not start (server unreachable): retry with a bounded backoff
-        // of the interval doubled per consecutive failure, at most five minutes.
-        const now = performance.now()
+    const replacement = this.pruneFaultClosed ? this._pruneLockReplacement() : 'none'
+    if (replacement !== 'none') {
+      if (replacement !== 'lost') {
+        // A replacement could not start: retry with a bounded backoff of the interval doubled
+        // per consecutive failure, at most five minutes, counted from the failure.
+        const now = this.pruneClock()
         if (this.pruneReplaceAt === 0) {
           this.pruneReplaceFailures++
           const delay = Math.max(
             interval,
             Math.min(interval * 2 ** (this.pruneReplaceFailures - 1), 300_000),
           )
-          this.pruneReplaceAt = now + delay
-          this.logger?.warn(
-            { failures: this.pruneReplaceFailures, delay },
-            'Scheduled prune replacement lock failed to start; retrying after a backoff',
-          )
+          this.pruneReplaceAt = this.pruneRetiredAt + delay
+          const details = { failures: this.pruneReplaceFailures, delay }
+          const message =
+            'Scheduled prune replacement lock failed to start; retrying after a backoff'
+          if (replacement === 'failed') this.logger?.error(details, message)
+          else this.logger?.warn(details, message)
         }
-        if (now < this.pruneReplaceAt) return false
+        // Ticks are one interval apart and can fire slightly early. The tick nearest to the due
+        // time retries: waiting for the tick after it would add a whole interval.
+        if (now + interval / 2 < this.pruneReplaceAt) return false
       }
       this.pruneReplaceAt = 0
       this._resetPruneLock()
@@ -574,93 +616,94 @@ export abstract class PostgresBaseAdapter<
     const lifecycle = lifecycleFor(this)
     if (!config || !lifecycle.accepting) return
 
-    const run = () => {
-      if (!lifecycle.accepting || this.pruneRunning) return Promise.resolve()
-      if (this.pruneRetired && !this._reestablishPruning(config.intervalMs)) {
-        return Promise.resolve()
-      }
-      this.pruneRunning = true
-      const coordinationStart = this.pruneCoordinationErrors.length
-      return lifecycle
-        .run(async () => {
-          const pruneErrors: unknown[] = []
-          let acquired = false
-          try {
-            acquired = await this._acquirePruneLock()
-            // The lock session works again: a later failed replacement starts a new backoff.
-            this.pruneReplaceFailures = 0
-          } catch (error) {
-            this._retirePruning(error)
-          }
-          if (acquired) {
-            try {
-              // A late acquisition must not start a hook after stop or loss.
-              if (lifecycle.accepting && !this.pruneRetired) {
-                const deleted = await this.scheduledPrune.run(true, () =>
-                  this._pruneArchive({
-                    olderThan: config.olderThan,
-                    batchSize: config.batchSize,
-                    maxBatches: config.maxBatches,
-                  }),
-                )
-                this.lastPrunedAt = new Date()
-                this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
-              }
-            } catch (error) {
-              pruneErrors.push(error)
-            } finally {
-              try {
-                await this._releasePruneLock()
-              } catch (error) {
-                this._retirePruning(error)
-              }
-            }
-          }
-          const closeErrors: unknown[] = []
-          // Observe a started fault close even if stop has since quiesced the
-          // adapter. Positive resource release does not erase its earlier error.
-          if (this.pruneFaultClose || (this.pruneRetired && lifecycle.accepting)) {
-            try {
-              await (this.pruneFaultClose ??= this._observePruneLockClose())
-            } catch (error) {
-              closeErrors.push(error)
-            }
-          }
-          const coordinationErrors = this.pruneCoordinationErrors.slice(coordinationStart)
-          // Only a lost established lock session (benign and self-healing): warn.
-          if (
-            !pruneErrors.length &&
-            !closeErrors.length &&
-            coordinationErrors.length &&
-            this.pruneRetired &&
-            this._canReplacePruneLock()
-          ) {
-            const err =
-              coordinationErrors.length === 1
-                ? coordinationErrors[0]
-                : new AggregateError(coordinationErrors, 'Scheduled prune coordination lost')
-            this.logger?.warn(
-              { err },
-              'Scheduled prune coordination session lost; a later tick re-establishes it',
-            )
-            return
-          }
-          throwLifecycleErrors(
-            [...pruneErrors, ...coordinationErrors, ...closeErrors],
-            'Scheduled prune failed: prune first, then coordination/release/close failures',
-          )
-        })
-        .catch((error) => this.logger?.error(error, 'Error in prune scheduler'))
-        .finally(() => {
-          // This pass reported its coordination errors; do not retain them.
-          this.pruneCoordinationErrors.splice(coordinationStart)
-          this.pruneRunning = false
-        })
-    }
-
     // Run immediately on start, then on interval
-    run().catch((err) => this.logger?.error(err, 'Initial prune run failed'))
-    this.pruneTimer = setInterval(run, config.intervalMs)
+    this._pruneTick(config).catch((err) => this.logger?.error(err, 'Initial prune run failed'))
+    this.pruneTimer = setInterval(() => this._pruneTick(config), config.intervalMs)
+  }
+
+  /** One scheduler tick: re-establish a retired coordination if possible, then run a pass. */
+  private _pruneTick(config: PruneSchedulerConfig): Promise<void> {
+    const lifecycle = lifecycleFor(this)
+    if (!lifecycle.accepting || this.pruneRunning) return Promise.resolve()
+    if (this.pruneRetired && !this._reestablishPruning(config.intervalMs)) {
+      return Promise.resolve()
+    }
+    this.pruneRunning = true
+    const coordinationStart = this.pruneCoordinationErrors.length
+    return lifecycle
+      .run(async () => {
+        const pruneErrors: unknown[] = []
+        let acquired = false
+        try {
+          acquired = await this._acquirePruneLock()
+          // The lock session works again: a later failed replacement starts a new backoff. An
+          // acquisition that resolves false after its lock retired (its bootstrap session
+          // closed while reserve() was pending) is a failed replacement.
+          if (acquired || !this.pruneRetired) this.pruneReplaceFailures = 0
+        } catch (error) {
+          this._retirePruning(error)
+        }
+        if (acquired) {
+          try {
+            // A late acquisition must not start a hook after stop or loss.
+            if (lifecycle.accepting && !this.pruneRetired) {
+              const deleted = await this.scheduledPrune.run(true, () =>
+                this._pruneArchive({
+                  olderThan: config.olderThan,
+                  batchSize: config.batchSize,
+                  maxBatches: config.maxBatches,
+                }),
+              )
+              this.lastPrunedAt = new Date()
+              this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
+            }
+          } catch (error) {
+            pruneErrors.push(error)
+          } finally {
+            try {
+              await this._releasePruneLock()
+            } catch (error) {
+              this._retirePruning(error)
+            }
+          }
+        }
+        const closeErrors: unknown[] = []
+        // Observe a started fault close even if stop has since quiesced the
+        // adapter. Positive resource release does not erase its earlier error.
+        if (this.pruneFaultClose || (this.pruneRetired && lifecycle.accepting)) {
+          try {
+            await (this.pruneFaultClose ??= this._observePruneLockClose())
+          } catch (error) {
+            closeErrors.push(error)
+          }
+        }
+        const coordinationErrors = this.pruneCoordinationErrors.slice(coordinationStart)
+        // Only a retirement whose lock a later tick replaces is logged here; see
+        // `_logReplaceableRetirement` for its level.
+        if (
+          !pruneErrors.length &&
+          !closeErrors.length &&
+          coordinationErrors.length &&
+          this.pruneRetired &&
+          this._logReplaceableRetirement(
+            coordinationErrors.length === 1
+              ? coordinationErrors[0]
+              : new AggregateError(coordinationErrors, 'Scheduled prune coordination failed'),
+          )
+        ) {
+          return
+        }
+        throwLifecycleErrors(
+          [...pruneErrors, ...coordinationErrors, ...closeErrors],
+          'Scheduled prune failed: prune first, then coordination/release/close failures',
+        )
+      })
+      .catch((error) => this.logger?.error(error, 'Error in prune scheduler'))
+      .finally(() => {
+        // This pass reported its coordination errors; do not retain them.
+        this.pruneCoordinationErrors.splice(coordinationStart)
+        this.pruneRunning = false
+      })
   }
 
   /**

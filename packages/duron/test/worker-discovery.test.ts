@@ -566,9 +566,11 @@ for (const factory of factories) {
             fetch.releaseNext()
             await eventually(() => fetch.batches.length === 2, 'one follow-up')
             fetch.releaseAll()
-            await Bun.sleep(50)
-            // Both claims return empty (not full), so no further automatic claim follows.
-            expect(fetch.batches).toEqual([4, followUp])
+            await Bun.sleep(600)
+            // Both claims return empty (not full). The empty hinted claim is retried after
+            // 10–50 ms and once more after 50–250 ms (peers' claims could have held the rows);
+            // a third empty claim in a row ends it.
+            expect(fetch.batches).toEqual([4, followUp, followUp, followUp])
             expect(fetch.maxActive).toBe(1)
           } finally {
             fetch.releaseAll()
@@ -578,6 +580,106 @@ for (const factory of factories) {
         TEST_MS,
       )
     }
+
+    it(
+      'does not retry an empty claim for a lone hint, and stop cancels a pending retry (held)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const fetch = holdFetch(instance.adapter)
+        try {
+          const action = defineAction()({ name: 'hinted', handler: async () => ({}) })
+          client = new Client({
+            database: instance.adapter,
+            actions: { hinted: action },
+            syncPattern: 'push',
+            pullInterval: 60_000,
+            batchSize: 4,
+            recoverJobsOnStart: false,
+            logger: 'silent',
+          })
+          expect(await client.start()).toBe(true)
+          await eventually(() => fetch.held === 1, 'startup pass is held')
+          fetch.releaseNext()
+          await eventually(() => fetch.active === 0, 'startup pass settles')
+          // A lone hint whose job is gone (for example a peer claimed it): no retry.
+          instance.adapter.emit('job-available', { jobId: 'lone' })
+          await eventually(() => fetch.held === 1, 'the hinted claim is held')
+          fetch.releaseNext()
+          await eventually(() => fetch.active === 0, 'the hinted claim settles')
+          await Bun.sleep(150)
+          expect(fetch.batches).toEqual([4, 1])
+          // One hint, then two merged hints: the claim for the two returns nothing and
+          // schedules one retry; stop cancels it before it runs.
+          instance.adapter.emit('job-available', { jobId: 'a' })
+          await eventually(() => fetch.held === 1, 'the claim for one hint is held')
+          instance.adapter.emit('job-available', { jobId: 'b' })
+          instance.adapter.emit('job-available', { jobId: 'c' })
+          fetch.releaseNext()
+          await eventually(() => fetch.held === 1, 'the claim for two hints is held')
+          fetch.releaseNext()
+          await eventually(() => fetch.active === 0, 'the claim for two hints settles')
+          const stopping = client.stop()
+          await Bun.sleep(150)
+          expect(fetch.batches).toEqual([4, 1, 1, 2])
+          fetch.releaseAll()
+          expect(await stopping).toBe(true)
+        } finally {
+          fetch.releaseAll()
+          await closeInstance(client, instance)
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'a new hint allows the empty-claim retries again after a burst used them up (held)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const fetch = holdFetch(instance.adapter)
+        // One hint whose claim is held, then two more hints merged behind it; every claim is
+        // released in turn and returns nothing (the hinted jobs do not exist).
+        const burst = async (ids: [string, string, string], claims: number) => {
+          instance.adapter.emit('job-available', { jobId: ids[0] })
+          await eventually(() => fetch.held === 1, 'the claim for one hint is held')
+          instance.adapter.emit('job-available', { jobId: ids[1] })
+          instance.adapter.emit('job-available', { jobId: ids[2] })
+          for (let i = 0; i < claims; i++) {
+            await eventually(() => fetch.held === 1, `claim ${i + 1} is held`)
+            fetch.releaseNext()
+          }
+          await eventually(() => fetch.active === 0, 'the burst settles')
+          await Bun.sleep(400)
+        }
+        try {
+          const action = defineAction()({ name: 'hinted', handler: async () => ({}) })
+          client = new Client({
+            database: instance.adapter,
+            actions: { hinted: action },
+            syncPattern: 'push',
+            pullInterval: 60_000,
+            batchSize: 4,
+            recoverJobsOnStart: false,
+            logger: 'silent',
+          })
+          expect(await client.start()).toBe(true)
+          await eventually(() => fetch.held === 1, 'startup pass is held')
+          fetch.releaseNext()
+          await eventually(() => fetch.active === 0, 'startup pass settles')
+          // The claim for two hints is empty: two retries, the third empty claim ends it.
+          await burst(['a', 'b', 'c'], 4)
+          expect(fetch.batches).toEqual([4, 1, 2, 2, 2])
+          // A later burst gets its own retries.
+          await burst(['d', 'e', 'f'], 4)
+          expect(fetch.batches).toEqual([4, 1, 2, 2, 2, 1, 2, 2, 2])
+        } finally {
+          fetch.releaseAll()
+          await closeInstance(client, instance)
+        }
+      },
+      TEST_MS,
+    )
 
     it(
       'follows a full automatic claim with another one until a claim is not full (public-only)',
@@ -637,10 +739,16 @@ for (const factory of factories) {
           await Bun.sleep(100)
           expect(ran).toBe(5)
           // Each full claim is followed by another one within the room left under B; the
-          // first claim that returns less than its batch ends the drain.
+          // first claim that returns less than its batch ends the follow-ups. After it, the
+          // settlement of a job from an uncovered claim may look once more (it can free a
+          // SQL group slot); with the backlog drained, such a claim finds nothing.
           expect(batches.every((batch) => batch >= 1 && batch <= 2)).toBe(true)
-          expect(claimed.slice(0, -1)).toEqual(batches.slice(0, -1))
-          expect(claimed.at(-1)!).toBeLessThan(batches.at(-1)!)
+          const short = claimed.findIndex((n, i) => n < batches[i]!)
+          expect(short).toBeGreaterThan(0)
+          expect(claimed.slice(0, short)).toEqual(batches.slice(0, short))
+          const after = claimed.slice(short + 1)
+          expect(after.every((n) => n === 0)).toBe(true)
+          expect(after.length).toBeLessThanOrEqual(5)
           expect(claimed.reduce((sum, n) => sum + n, 0)).toBe(5)
         } finally {
           await closeInstance(client, instance)

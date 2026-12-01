@@ -1452,6 +1452,15 @@ export abstract class PostgresBaseAdapter<
     }
   }
 
+  /**
+   * The claim statement. Note: `candidate_jobs` locks every eligible created row (FOR UPDATE
+   * SKIP LOCKED without a LIMIT; `ranked_jobs` needs the whole set), and the LIMIT applies only
+   * in `next_job`. So one claim, even of one job, locks the whole eligible backlog until it
+   * commits: concurrent claims of other workers return few or no jobs meanwhile (worker
+   * discovery follows such claims up), and each claim writes a row lock on every eligible
+   * row. Locking only the rows a claim can take, without head-of-line blocking by full
+   * groups, is a possible follow-up.
+   */
   private _claimQuery(batch: number): SQL {
     return sql`
       WITH group_concurrency AS (

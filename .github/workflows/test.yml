@@ -31,7 +31,7 @@ jobs:
       - name: Build
         run: bun run build
       - name: Run tests
-        run: bun test
+        run: bun test --timeout 10000
 
   # The native PostgreSQL suite (POSTGRES_TEST=true) on every supported server major.
   # test/docker.ts provisions the server itself: it runs DURON_TEST_POSTGRES_IMAGE as the
@@ -61,7 +61,7 @@ jobs:
         run: docker pull "$DURON_TEST_POSTGRES_IMAGE"
       # Includes the PostgreSQL path of client.test.ts, which runs only with POSTGRES_TEST.
       - name: Run native tests
-        run: bun test
+        run: bun test --timeout 10000
       - name: PostgreSQL container logs
         if: failure()
         run: docker logs "duron-postgres-test-${DURON_TEST_POSTGRES_IMAGE//[^a-zA-Z0-9_.-]/-}" 2>&1 | tail -200

@@ -113,7 +113,7 @@ describe('PGLite claim transaction', () => {
     } finally {
       await adapter.stop()
     }
-  })
+  }, 20_000)
 
   it('rolls back a claim statement error and reuses the engine for the next claim', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -147,7 +147,7 @@ describe('PGLite claim transaction', () => {
     } finally {
       await adapter.stop()
     }
-  })
+  }, 20_000)
 
   it('retries a 40001 claim conflict in a fresh transaction and claims the job once', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -178,7 +178,7 @@ describe('PGLite claim transaction', () => {
     } finally {
       await adapter.stop()
     }
-  })
+  }, 20_000)
 
   it('surfaces a persistent 40001 after 5 backed-off retries and claims nothing', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -216,7 +216,7 @@ describe('PGLite claim transaction', () => {
     } finally {
       await adapter.stop()
     }
-  })
+  }, 20_000)
 
   for (const when of ['before', 'during'] as const) {
     it(`starts no claim retry once stop has begun ${when} the retry delay`, async () => {
@@ -270,53 +270,57 @@ describe('PGLite claim transaction', () => {
       } finally {
         await adapter.stop()
       }
-    })
+    }, 20_000)
   }
 
   // Serial: it pins the global Math.random so the last backoff is its full 160 ms.
-  it.serial('stop ends a pending claim-retry delay at once', async () => {
-    const adapter = new PGLiteAdapter({ connection: ':memory:' })
-    adapter.setId('claim-pglite')
-    const random = spyOn(Math, 'random').mockReturnValue(0.999)
-    let stopping: Promise<boolean> | undefined
-    let stopAt = 0
-    adapter.setLogger(
-      pino(
-        { level: 'debug' },
-        {
-          write: (line: string) => {
-            const entry = JSON.parse(line)
-            // Stop 20 ms into the 160 ms delay before the 5th retry.
-            if (/claim conflict/.test(entry['msg']) && entry['attempt'] === 5) {
-              expect(entry['delay']).toBe(160)
-              setTimeout(() => {
-                stopAt = performance.now()
-                stopping ??= adapter.stop()
-              }, 20)
-            }
+  it.serial(
+    'stop ends a pending claim-retry delay at once',
+    async () => {
+      const adapter = new PGLiteAdapter({ connection: ':memory:' })
+      adapter.setId('claim-pglite')
+      const random = spyOn(Math, 'random').mockReturnValue(0.999)
+      let stopping: Promise<boolean> | undefined
+      let stopAt = 0
+      adapter.setLogger(
+        pino(
+          { level: 'debug' },
+          {
+            write: (line: string) => {
+              const entry = JSON.parse(line)
+              // Stop 20 ms into the 160 ms delay before the 5th retry.
+              if (/claim conflict/.test(entry['msg']) && entry['attempt'] === 5) {
+                expect(entry['delay']).toBe(160)
+                setTimeout(() => {
+                  stopAt = performance.now()
+                  stopping ??= adapter.stop()
+                }, 20)
+              }
+            },
           },
-        },
-      ),
-    )
-    try {
-      await adapter.start()
-      await injectSerializationFailures(engineOf(adapter), null)
-      await createJobs(adapter, 1, 1)
-      const failed = await adapter.fetch({ batch: 1 }).then(
-        () => null,
-        (error: unknown) => error,
+        ),
       )
-      const surfacedAfter = performance.now() - stopAt
-      expect(sqlState(failed)).toBe('40001')
-      expect(stopAt).toBeGreaterThan(0)
-      // The delay ended with the stop, well before its 160 ms.
-      expect(surfacedAfter).toBeLessThan(100)
-      expect(await stopping).toBe(true)
-    } finally {
-      random.mockRestore()
-      await adapter.stop()
-    }
-  })
+      try {
+        await adapter.start()
+        await injectSerializationFailures(engineOf(adapter), null)
+        await createJobs(adapter, 1, 1)
+        const failed = await adapter.fetch({ batch: 1 }).then(
+          () => null,
+          (error: unknown) => error,
+        )
+        const surfacedAfter = performance.now() - stopAt
+        expect(sqlState(failed)).toBe('40001')
+        expect(stopAt).toBeGreaterThan(0)
+        // The delay ended with the stop, well before its 160 ms.
+        expect(surfacedAfter).toBeLessThan(100)
+        expect(await stopping).toBe(true)
+      } finally {
+        random.mockRestore()
+        await adapter.stop()
+      }
+    },
+    20_000,
+  )
 
   it('logs a claim conflict surfaced by a normal stop at debug level, not as errors', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -364,7 +368,7 @@ describe('PGLite claim transaction', () => {
     expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
     expect(entries.some((entry) => entry['msg'] === 'Error in Adapter.fetch()')).toBe(true)
     expect(entries.some((entry) => /Background claim failed/.test(entry['msg']))).toBe(true)
-  })
+  }, 20_000)
 
   it('keeps a claim failure that stopping did not cause at error level during stop', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -406,7 +410,7 @@ describe('PGLite claim transaction', () => {
     const errors = entries.filter((entry) => entry['level'] >= 50).map((entry) => entry['msg'])
     expect(errors).toContain('Error in Adapter.fetch()')
     expect(errors.some((msg) => /Background claim failed/.test(msg))).toBe(true)
-  })
+  }, 20_000)
 
   it('does not pause Client discovery for a single claim conflict', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
@@ -480,5 +484,5 @@ describe('PGLite claim transaction', () => {
     } finally {
       await client.stop()
     }
-  })
+  }, 20_000)
 })

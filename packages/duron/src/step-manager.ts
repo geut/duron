@@ -205,6 +205,8 @@ export interface TaskStep {
   abortSignal: AbortSignal
   parentStepId: string | null
   parallel: boolean
+  /** Called when the queue's worker starts this task (it may wait for a free slot first). */
+  onStart?: () => void
 }
 
 /**
@@ -355,6 +357,7 @@ export class StepManager {
     this.#stepStore = new StepStore(options.adapter)
     this.#lifecycle = lifecycleFor(options.adapter)
     this.#queue = fastq.promise(async (task: TaskStep) => {
+      task.onStart?.()
       // Create composite key: name + parentStepId (allows same name under different parents)
       const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
       if (this.#historySteps.has(stepKey)) {
@@ -468,7 +471,8 @@ export class StepManager {
    * Should be called when the job completes or is cancelled.
    */
   async drain(): Promise<void> {
-    await this.#queue.drain()
+    // fastq's `drain` is the hook called when the queue empties; `drained()` waits for it.
+    await this.#queue.drained()
   }
 
   /**
@@ -613,8 +617,15 @@ export class StepManager {
       interface TrackedChildStep {
         promise: Promise<any>
         settled: boolean
+        /** Its queue worker started. A child still queued is never waited for: it starts
+         * only after this parent frees a slot, sees the abort and creates no row. */
+        started: boolean
       }
       const childSteps: TrackedChildStep[] = []
+      // Children whose queue worker started. Waiting for a still-queued child could
+      // deadlock: this parent may hold the slot that child needs (low steps.concurrency).
+      const startedChildren = (children: TrackedChildStep[]) =>
+        children.filter((child) => child.started).map((child) => child.promise)
 
       // Create abort controller for child steps (used when parent returns with pending children)
       const childAbortController = new AbortController()
@@ -641,6 +652,11 @@ export class StepManager {
             ...childOptions,
           })
 
+          const trackedChild: TrackedChildStep = {
+            promise: Promise.resolve(),
+            settled: false,
+            started: false,
+          }
           // Push child step with this step as parent
           const childPromise = this.push({
             name: childName,
@@ -649,13 +665,13 @@ export class StepManager {
             abortSignal: childSignal, // Child uses composed signal
             parentStepId: step!.id, // This step is the parent
             parallel: parsedChildOptions.parallel, // Pass parallel option
+            onStart: () => {
+              trackedChild.started = true
+            },
           })
 
           // Track the child promise
-          const trackedChild: TrackedChildStep = {
-            promise: childPromise,
-            settled: false,
-          }
+          trackedChild.promise = childPromise
           childSteps.push(trackedChild)
 
           // Mark as settled when done (success or failure)
@@ -707,9 +723,16 @@ export class StepManager {
         let callbackError: Error | null = null
 
         await Promise.race([
-          abortPromise.promise.then(() => {
-            aborted = true
-          }),
+          // waitForAbort rejects with the abort reason: record the abort, then fall through
+          // to the abort branch below, which waits for the child steps before rethrowing.
+          abortPromise.promise.then(
+            () => {
+              aborted = true
+            },
+            () => {
+              aborted = true
+            },
+          ),
           callbackPromise
             .then((res) => {
               if (res !== undefined && res !== null) {
@@ -729,17 +752,17 @@ export class StepManager {
           if (childSteps.length > 0) {
             // Abort all children with the callback error as reason
             childAbortController.abort(callbackError)
-            // Wait for all children to settle
-            await Promise.allSettled(childSteps.map((c) => c.promise))
+            // Wait for the started children to settle
+            await Promise.allSettled(startedChildren(childSteps))
           }
           throw callbackError
         }
 
         // If aborted, wait for child steps to settle before propagating
         if (aborted) {
-          // Wait for all child steps to settle (they'll be aborted via signal propagation)
+          // Wait for the started child steps to settle (aborted via signal propagation)
           if (childSteps.length > 0) {
-            await Promise.allSettled(childSteps.map((c) => c.promise))
+            await Promise.allSettled(startedChildren(childSteps))
           }
           // Re-throw the abort reason
           throw stepSignal.reason
@@ -768,8 +791,8 @@ export class StepManager {
           })
           childAbortController.abort(unhandledError)
 
-          // Wait for all children to settle (they'll reject with cancellation)
-          await Promise.allSettled(unsettledChildren.map((c) => c.promise))
+          // Wait for the started children to settle (they'll reject with cancellation)
+          await Promise.allSettled(startedChildren(unsettledChildren))
 
           // Now throw the error
           throw unhandledError

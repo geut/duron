@@ -158,25 +158,29 @@ const branchAction = defineAction()({
     const executed: string[] = []
 
     // Two root-level parallel steps
-    await Promise.all([
-      ctx.step(
-        'branch-a',
-        async () => {
-          executed.push('branch-a')
-          return { result: 'a' }
-        },
-        { parallel: true },
-      ),
-      ctx.step(
-        'branch-b',
-        async () => {
-          if (ctx.input['failAtStep'] === 'branch-b') throw new Error('branch-b failed')
-          executed.push('branch-b')
-          return { result: 'b' }
-        },
-        { parallel: true },
-      ),
-    ])
+    const branchA = ctx.step(
+      'branch-a',
+      async () => {
+        executed.push('branch-a')
+        return { result: 'a' }
+      },
+      { parallel: true },
+    )
+    const branchB = ctx.step(
+      'branch-b',
+      async () => {
+        if (ctx.input['failAtStep'] === 'branch-b') {
+          // Fail only once branch-a has completed: the failure aborts every running sibling,
+          // so without this the completed sibling the tests rely on depends on timing.
+          await branchA
+          throw new Error('branch-b failed')
+        }
+        executed.push('branch-b')
+        return { result: 'b' }
+      },
+      { parallel: true },
+    )
+    await Promise.all([branchA, branchB])
 
     await ctx.step('final-step', async () => {
       if (ctx.input['failAtStep'] === 'final-step') throw new Error('final-step failed')

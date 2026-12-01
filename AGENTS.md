@@ -39,7 +39,7 @@ bun run lint        # oxlint check
 bun run lint:fix    # oxlint fix
 bun run fmt:check   # oxfmt check
 bun run fmt         # oxfmt fix
-bun test            # runs packages/duron tests (same as `bun run test`)
+bun test --timeout 10000  # runs packages/duron tests (same as `bun run test`)
 
 # Build
 bun run build       # all packages
@@ -60,8 +60,9 @@ bun run build:docs  # docs only
 
 - Framework: `bun:test`
 - Tests live in `packages/duron/test/*.test.ts`
-- Run single file: `bun test specific.test.ts`
-- Core tests run with plain `bun test` (no `--concurrent`: many suites share native resources and time-sensitive lifecycle budgets, and fail under cross-file concurrency)
+- Run single file: `bun test --timeout 10000 specific.test.ts`
+- Default per-test timeout: pass `--timeout 10000` (the `test` script and CI do). Bun ignores a `timeout` key in `bunfig.toml` (oven-sh/bun#7789), so a plain `bun test` uses 5000 ms.
+- Core tests run with `bun test --timeout 10000` (no `--concurrent`: many suites share native resources and time-sensitive lifecycle budgets, and fail under cross-file concurrency)
 - `test/docker.ts` auto-creates a Docker container on port 5440 for PostgreSQL tests. Docker must be running.
   - Image: `DURON_TEST_POSTGRES_IMAGE` (default `postgres:19-alpine`). The suite is also verified on `postgres:16-alpine`.
   - Container: `duron-postgres-test-<image>` (for example `duron-postgres-test-postgres-19-alpine`), so a changed image never reuses a container of another version. `DURON_TEST_POSTGRES_CONTAINER` overrides the name; an existing container must run the selected image.
@@ -109,8 +110,8 @@ bun run build:docs  # docs only
 
 Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 1.4.5) has two jobs:
 
-- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun test` (mostly PGlite; a few suites also run PostgreSQL through `test/docker.ts` without `POSTGRES_TEST`).
-- `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun test`. `test/docker.ts` starts the container on the runner's Docker.
+- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun test --timeout 10000` (mostly PGlite; a few suites also run PostgreSQL through `test/docker.ts` without `POSTGRES_TEST`).
+- `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun test --timeout 10000`. `test/docker.ts` starts the container on the runner's Docker.
 
 ## Branch Workflow
 
@@ -121,7 +122,7 @@ Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 
   ```bash
   bun run typecheck   # TypeScript check across all packages
   bun run lint        # Lint check
-  bun test            # Full test suite (not just packages/duron)
+  bun test --timeout 10000  # Full test suite (not just packages/duron)
   ```
 
 ## Telemetry

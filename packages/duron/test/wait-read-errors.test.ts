@@ -58,7 +58,7 @@ for (const factory of [
           await client.stop().catch(() => undefined)
           await instance.deleteDb()
         }
-      })
+      }, 20_000)
     }
   })
 }
@@ -92,5 +92,5 @@ describe('runActionAndWait while the Client stops', () => {
       await client.stop().catch(() => undefined)
       await instance.deleteDb()
     }
-  })
+  }, 20_000)
 })

@@ -909,29 +909,38 @@ suite('Native PostgreSQL claim admission', () => {
         return { adapter, logs: captureLogs(adapter) }
       })
       for (const { adapter } of claimers) await adapter.start()
-      const ids = await createJobs(claimers[0]!.adapter, 60, 1_000)
-      const claimed: string[] = []
+      const conflicts = () => claimers.flatMap(({ logs }) => logs.conflicts())
       const failures: unknown[] = []
-      // Every claimer claims in a tight loop until a claim comes back empty.
-      await Promise.all(
-        claimers.map(async ({ adapter }) => {
-          for (;;) {
-            const jobs = await adapter.fetch({ batch: 2 }).catch((error: unknown) => {
-              failures.push(error)
-              return null
-            })
-            if (jobs === null) continue
-            if (jobs.length === 0) return
-            claimed.push(...jobs.map((job) => job.id))
-          }
-        }),
-      )
-      expect(claimed.toSorted()).toEqual(ids.toSorted())
-      expect(await db.activeCount()).toBe(60)
-      // Conflicts are retried, so none surfaces (4 consecutive conflicts are not expected).
-      expect(failures.map(sqlState)).toEqual([])
-      const conflicts = claimers.flatMap(({ logs }) => logs.conflicts())
-      expect(conflicts.every((entry) => entry['err']['code'] === '40001')).toBe(true)
+      // A round has a natural conflict only sometimes, so rounds repeat (bounded) until
+      // at least one conflict was retried.
+      let active = 0
+      for (let round = 0; round < 40 && conflicts().length === 0; round++) {
+        const ids = await createJobs(claimers[0]!.adapter, 30, 10_000)
+        const claimed: string[] = []
+        // Every claimer claims in a tight loop until a claim comes back empty.
+        await Promise.all(
+          claimers.map(async ({ adapter }) => {
+            for (;;) {
+              const jobs = await adapter.fetch({ batch: 2 }).catch((error: unknown) => {
+                failures.push(error)
+                return null
+              })
+              if (jobs === null) continue
+              if (jobs.length === 0) return
+              claimed.push(...jobs.map((job) => job.id))
+            }
+          }),
+        )
+        // Each job of the round is claimed exactly once.
+        expect(claimed.toSorted()).toEqual(ids.toSorted())
+        active += ids.length
+        expect(await db.activeCount()).toBe(active)
+      }
+      expect(conflicts().length).toBeGreaterThan(0)
+      expect(conflicts().every((entry) => entry['err']['code'] === '40001')).toBe(true)
+      // A claimer can still meet 4 conflicts in a row under this tight-loop contention;
+      // only that exhausted retry surfaces, as the original 40001.
+      expect(failures.every((error) => sqlState(error) === '40001')).toBe(true)
     } catch (error) {
       db.recordFailure(error)
       throw error

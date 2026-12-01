@@ -622,45 +622,91 @@ for (const factory of factories) {
     )
 
     it(
-      'claims a burst of hinted jobs without waiting for a periodic tick (public-only)',
+      'does not follow a one-job claim for a lone hint with an empty claim (public-only)',
       async () => {
         const instance = await factory.create()
         let client: Client<any, any> | null = null
         try {
-          let ran = 0
-          const action = defineAction()({
-            name: 'burst',
-            handler: async () => {
-              ran++
-              return {}
-            },
-          })
+          const action = defineAction()({ name: 'lone', handler: async () => ({}) })
           client = new Client({
             database: instance.adapter,
-            actions: { burst: action },
-            syncPattern: 'hybrid',
+            actions: { lone: action },
+            syncPattern: 'push',
             pullInterval: 60_000,
-            batchSize: 10,
+            batchSize: 4,
             recoverJobsOnStart: false,
             recoverJobsInterval: 0,
             logger: 'silent',
           })
+          const batches: number[] = []
+          const claimed: number[] = []
+          const real = instance.adapter.fetch.bind(instance.adapter)
+          instance.adapter.fetch = async (options) => {
+            batches.push(options.batch)
+            const jobs = await real(options)
+            claimed.push(jobs.length)
+            return jobs
+          }
           expect(await client.start()).toBe(true)
-          await Bun.sleep(100) // the startup pass has settled
-          const ids = await Promise.all(
-            Array.from({ length: 40 }, () => client!.runAction('burst', {})),
-          )
+          await eventually(() => claimed.length === 1, 'the startup pass settles')
+          const jobId = await client.runAction('lone', {})
           await eventually(
-            async () => count(await statuses(instance.adapter, ids), 'completed') === 40,
-            'the whole burst completes',
+            async () => (await status(instance.adapter, jobId)) === 'completed',
+            'the hinted job completes',
           )
-          expect(ran).toBe(40)
+          await Bun.sleep(100)
+          // Startup (empty), then one claim of one job for the one hint, and nothing else.
+          expect(batches).toEqual([4, 1])
+          expect(claimed).toEqual([0, 1])
         } finally {
           await closeInstance(client, instance)
         }
       },
       TEST_MS,
     )
+
+    for (const batchSize of [10, 1]) {
+      it(
+        `claims a burst of hinted jobs without waiting for a periodic tick (B ${batchSize}, public-only)`,
+        async () => {
+          const instance = await factory.create()
+          let client: Client<any, any> | null = null
+          try {
+            let ran = 0
+            const action = defineAction()({
+              name: 'burst',
+              handler: async () => {
+                ran++
+                return {}
+              },
+            })
+            client = new Client({
+              database: instance.adapter,
+              actions: { burst: action },
+              syncPattern: 'hybrid',
+              pullInterval: 60_000,
+              batchSize,
+              recoverJobsOnStart: false,
+              recoverJobsInterval: 0,
+              logger: 'silent',
+            })
+            expect(await client.start()).toBe(true)
+            await Bun.sleep(100) // the startup pass has settled
+            const ids = await Promise.all(
+              Array.from({ length: 40 }, () => client!.runAction('burst', {})),
+            )
+            await eventually(
+              async () => count(await statuses(instance.adapter, ids), 'completed') === 40,
+              'the whole burst completes',
+            )
+            expect(ran).toBe(40)
+          } finally {
+            await closeInstance(client, instance)
+          }
+        },
+        TEST_MS,
+      )
+    }
 
     for (const [pullInterval, interval] of [
       [0, 5_000],

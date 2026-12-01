@@ -210,6 +210,61 @@ describe('PGLite claim transaction', () => {
     }
   })
 
+  for (const when of ['before', 'during'] as const) {
+    it(`starts no claim retry once stop has begun ${when} the retry delay`, async () => {
+      const adapter = new PGLiteAdapter({ connection: ':memory:' })
+      adapter.setId('claim-pglite')
+      const entries: Array<Record<string, any>> = []
+      let stopping: Promise<boolean> | undefined
+      adapter.setLogger(
+        pino(
+          { level: 'debug' },
+          {
+            write: (line: string) => {
+              const entry = JSON.parse(line)
+              entries.push(entry)
+              // 'during': stop begins right after the conflict is logged, inside the delay.
+              if (when === 'during' && /claim conflict/.test(entry['msg'])) {
+                stopping ??= adapter.stop()
+              }
+            },
+          },
+        ),
+      )
+      try {
+        await adapter.start()
+        const engine = engineOf(adapter)
+        await injectSerializationFailures(engine, 1)
+        await createJobs(adapter, 1, 1)
+        // Count claim attempts in-process: stop closes the engine once the claim settles.
+        const target = adapter as unknown as { _claim: (batch: number) => Promise<unknown> }
+        const attempt = target._claim.bind(adapter)
+        let attempts = 0
+        target._claim = (batch) => {
+          attempts++
+          return attempt(batch)
+        }
+        const claim = adapter.fetch({ batch: 1 })
+        // 'before': stop begins while the first attempt runs, before its conflict.
+        if (when === 'before') stopping = adapter.stop()
+        const failed = await claim.then(
+          () => null,
+          (error: unknown) => error,
+        )
+        // The original conflict surfaces; no second claim transaction began, so the
+        // rolled-back attempt left nothing claimed.
+        expect(sqlState(failed)).toBe('40001')
+        expect(attempts).toBe(1)
+        expect(entries.filter((entry) => /claim conflict/.test(entry['msg']))).toHaveLength(
+          when === 'during' ? 1 : 0,
+        )
+        expect(await stopping).toBe(true)
+      } finally {
+        await adapter.stop()
+      }
+    })
+  }
+
   it('does not pause Client discovery for a single claim conflict', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
     const logs = captureLogs()

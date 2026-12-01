@@ -211,10 +211,13 @@ export interface BaseOptionsInput {
   /**
    * Automatic claim ceiling B and the default `fetch()` batch.
    * Automatic discovery claims only while fewer than B claimed jobs are outstanding locally
-   * (queued, running or finalizing); hints claim one job. For the ceiling, positive finite
-   * values are floored/clamped to 1–Number.MAX_SAFE_INTEGER; otherwise 10. Manual `fetch()`
-   * batches are passed unchanged and may exceed B. Distinct from `actionConcurrencyLimit`
-   * and SQL group limits.
+   * (queued, running or finalizing), and claims at most B jobs at once. Each notification
+   * hint adds one job to the pending automatic demand; startup and periodic checks make it
+   * open-ended. A claim that comes back full while demand remains is followed by another
+   * claim, so a backlog keeps draining between periodic checks. For the ceiling, positive
+   * finite values are floored/clamped to 1–Number.MAX_SAFE_INTEGER; otherwise 10. Manual
+   * `fetch()` batches are passed unchanged and may exceed B. Distinct from
+   * `actionConcurrencyLimit` and SQL group limits.
    *
    * @default 10
    */
@@ -1309,7 +1312,7 @@ export class Client<
 
   /**
    * Setup the push listener for database notifications.
-   * Each 'job-available' hint merges one-job demand into worker discovery.
+   * Each 'job-available' hint adds one job of demand to worker discovery.
    */
   #setupPushListener() {
     if (this.#pushListenerSetup || !this.#lifecycle.accepting) {

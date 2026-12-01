@@ -1192,8 +1192,10 @@ export abstract class PostgresBaseAdapter<
    * rolls the whole transaction back, so the claim is retried up to
    * {@link CLAIM_CONFLICT_RETRIES} times in a new transaction after a 1-20 ms random
    * delay. Retried conflicts are logged at debug level. After the last retry, the
-   * original 40001 error propagates. Other statement and COMMIT errors propagate
-   * without retry.
+   * original 40001 error propagates. It also propagates without a retry once the stop
+   * gate has closed (the lifecycle no longer accepts work), checked before and after the
+   * delay, so stop never sees a new claim transaction begin. Other statement and COMMIT
+   * errors propagate without retry.
    *
    * @returns Promise resolving to an array of fetched jobs
    */
@@ -1203,7 +1205,8 @@ export abstract class PostgresBaseAdapter<
         return await this._claim(batch)
       } catch (error) {
         const conflict = serializationFailure(error)
-        if (attempt > CLAIM_CONFLICT_RETRIES || !conflict) throw error
+        const lifecycle = lifecycleFor(this)
+        if (attempt > CLAIM_CONFLICT_RETRIES || !conflict || !lifecycle.accepting) throw error
         // Log the driver's 40001 error, not a wrapper that repeats the claim SQL.
         this.logger?.debug(
           { err: conflict, attempt, retries: CLAIM_CONFLICT_RETRIES },
@@ -1211,6 +1214,8 @@ export abstract class PostgresBaseAdapter<
         )
         const delay = 1 + Math.floor(Math.random() * 20)
         await new Promise((resolve) => setTimeout(resolve, delay))
+        // Stop began during the delay: surface the conflict instead of claiming again.
+        if (!lifecycle.accepting) throw error
       }
     }
   }

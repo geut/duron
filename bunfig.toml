@@ -1,4 +1,5 @@
 [install]
 linker = "isolated"
-# Bun ignores a `[test] timeout` key here (oven-sh/bun#7789): the default per-test timeout
-# stays 5000 ms, so tests that can take longer (PGlite start-up on a slow CPU) set their own.
+# Bun ignores a `[test] timeout` key here (oven-sh/bun#7789), so the default per-test timeout
+# would stay 5000 ms. The `test` script and CI pass `--timeout 10000` instead; a plain
+# `bun test` keeps 5000 ms. Tests that can take longer still set their own timeout.

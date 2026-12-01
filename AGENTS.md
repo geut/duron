@@ -39,7 +39,7 @@ bun run lint        # oxlint check
 bun run lint:fix    # oxlint fix
 bun run fmt:check   # oxfmt check
 bun run fmt         # oxfmt fix
-bun test            # runs packages/duron tests with --concurrent
+bun test            # runs packages/duron tests (same as `bun run test`)
 
 # Build
 bun run build       # all packages
@@ -61,7 +61,7 @@ bun run build:docs  # docs only
 - Framework: `bun:test`
 - Tests live in `packages/duron/test/*.test.ts`
 - Run single file: `bun test specific.test.ts`
-- Core tests run with `--concurrent` via `bun test` in `packages/duron/package.json`
+- Core tests run with plain `bun test` (no `--concurrent`: many suites share native resources and time-sensitive lifecycle budgets, and fail under cross-file concurrency)
 - `test/docker.ts` auto-creates a Docker container on port 5440 for PostgreSQL tests. Docker must be running.
   - Image: `DURON_TEST_POSTGRES_IMAGE` (default `postgres:19-alpine`). The suite is also verified on `postgres:16-alpine`.
   - Container: `duron-postgres-test-<image>` (for example `duron-postgres-test-postgres-19-alpine`), so a changed image never reuses a container of another version. `DURON_TEST_POSTGRES_CONTAINER` overrides the name; an existing container must run the selected image.

@@ -115,6 +115,44 @@ export interface TelemetryOptions {
 
 const TRACER_NAME = 'duron'
 
+const REMOVED_TELEMETRY_OPTIONS = ['traceExporter', 'serviceName', 'batchDelayMs'] as const
+
+/**
+ * Reject a telemetry option that would otherwise disable tracing without a
+ * notice, for example an un-migrated `{ traceExporter }` config from an
+ * untyped caller.
+ */
+function assertTelemetryOptions(telemetry: unknown): TelemetryOptions | undefined {
+  if (telemetry === undefined || telemetry === null) {
+    return undefined
+  }
+  const removed =
+    typeof telemetry === 'object' ? REMOVED_TELEMETRY_OPTIONS.filter((key) => key in telemetry) : []
+  const tracerProvider =
+    typeof telemetry === 'object'
+      ? (telemetry as { tracerProvider?: unknown }).tracerProvider
+      : null
+  const valid =
+    removed.length === 0 &&
+    (typeof tracerProvider === 'object' || typeof tracerProvider === 'function') &&
+    tracerProvider !== null &&
+    typeof (tracerProvider as { getTracer?: unknown }).getTracer === 'function'
+  if (valid) {
+    return telemetry as TelemetryOptions
+  }
+  const removedText =
+    removed.length > 0
+      ? ` The removed option(s) ${removed.join(', ')} are no longer supported.`
+      : ''
+  throw new TypeError(
+    'Duron: the telemetry option requires telemetry.tracerProvider, an OpenTelemetry ' +
+      `TracerProvider created by your application.${removedText} Create a TracerProvider ` +
+      'with your exporter and Resource, then pass telemetry: { tracerProvider }, or remove ' +
+      'the telemetry option to disable tracing. See ' +
+      'https://duron-docs.pages.dev/docs/telemetry#migration-from-traceexporter',
+  )
+}
+
 /**
  * Base configuration options for a Duron client instance.
  * These options control job fetching, concurrency, and recovery behavior.
@@ -396,6 +434,7 @@ export class Client<
    * @param options - Configuration options for the client
    */
   constructor(options: ClientOptions<TActions, TVariables>) {
+    const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
     this.#database = options.database
@@ -442,7 +481,7 @@ export class Client<
     // Telemetry is scoped to this client: the tracer comes from the provider the
     // application passed in. Without one, a ProxyTracerProvider with no delegate
     // gives a no-op tracer. It never reads the global tracer provider.
-    const tracerProvider = options.telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
     this.#tracer = tracerProvider.getTracer(TRACER_NAME)
   }
 

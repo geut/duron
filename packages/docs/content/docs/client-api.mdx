@@ -248,7 +248,7 @@ const tracerProvider = new TracerProvider({
 
 - `tracerProvider` - **Required in `telemetry`.** An OpenTelemetry `TracerProvider` (interface from `@opentelemetry/api`) created by your application. Duron gets its tracer with `tracerProvider.getTracer('duron')`. The provider's Resource (for example `service.name`), span processors and exporters apply to Duron's spans. Duron does not register, flush or shut down the provider.
 
-Without `telemetry`, tracing is disabled: Duron uses a no-op tracer and does not read the global tracer provider.
+Without `telemetry`, tracing is disabled: Duron uses a no-op tracer and does not read the global tracer provider. If `telemetry` is set without a valid `tracerProvider`, or with a removed option, the constructor throws a `TypeError`.
 
 <Callout type="warn">
   Breaking change: `traceExporter`, `serviceName` and `batchDelayMs` are removed. See [Migration

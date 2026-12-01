@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'bun:test'
 
-import { trace } from '@opentelemetry/api'
+import {
+  type Attributes,
+  type AttributeValue,
+  type Context,
+  context,
+  type Span,
+  type SpanContext,
+  type SpanOptions,
+  type SpanStatus,
+  TraceFlags,
+  type Tracer,
+  type TracerProvider as ApiTracerProvider,
+  trace,
+} from '@opentelemetry/api'
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import {
   InMemorySpanExporter,
@@ -51,6 +64,124 @@ function parentSpanId(span: ReadableSpan): string | undefined {
   return span.parentSpanContext?.spanId
 }
 
+interface RecordedSpan {
+  name: string
+  spanId: string
+  traceId: string
+  parentSpanId: string | undefined
+  scope: string
+  recorded: Attributes
+  ended: boolean
+}
+
+let nextId = 0
+function randomHex(length: number): string {
+  nextId += 1
+  return nextId.toString(16).padStart(length, '0')
+}
+
+/**
+ * A minimal span written only against the `@opentelemetry/api` interfaces.
+ * It keeps its attributes in a private field, so Duron cannot read SDK-specific
+ * properties such as `span.attributes`.
+ */
+class MinimalSpan implements Span {
+  readonly #context: SpanContext
+  readonly #record: RecordedSpan
+  #attributes: Attributes = {}
+
+  constructor(record: RecordedSpan, attributes: Attributes | undefined) {
+    this.#record = record
+    this.#context = {
+      traceId: record.traceId,
+      spanId: record.spanId,
+      traceFlags: TraceFlags.SAMPLED,
+    }
+    this.setAttributes(attributes ?? {})
+  }
+
+  spanContext(): SpanContext {
+    return this.#context
+  }
+  setAttribute(key: string, value: AttributeValue): this {
+    this.#attributes = { ...this.#attributes, [key]: value }
+    this.#record.recorded = this.#attributes
+    return this
+  }
+  setAttributes(attributes: Attributes): this {
+    for (const [key, value] of Object.entries(attributes)) {
+      if (value !== undefined) this.setAttribute(key, value)
+    }
+    return this
+  }
+  addEvent(): this {
+    return this
+  }
+  addLink(): this {
+    return this
+  }
+  addLinks(): this {
+    return this
+  }
+  setStatus(_status: SpanStatus): this {
+    return this
+  }
+  updateName(name: string): this {
+    this.#record.name = name
+    return this
+  }
+  end(): void {
+    this.#record.ended = true
+  }
+  isRecording(): boolean {
+    return !this.#record.ended
+  }
+  recordException(): void {}
+}
+
+/** A minimal tracer provider written only against the `@opentelemetry/api` interfaces. */
+function createMinimalProvider() {
+  const spans: RecordedSpan[] = []
+  const startSpan = (scope: string, name: string, options?: SpanOptions, ctx?: Context) => {
+    const parent = trace.getSpanContext(ctx ?? context.active())
+    const record: RecordedSpan = {
+      name,
+      spanId: randomHex(16),
+      traceId: parent?.traceId ?? randomHex(32),
+      parentSpanId: parent?.spanId,
+      scope,
+      recorded: {},
+      ended: false,
+    }
+    spans.push(record)
+    return new MinimalSpan(record, options?.attributes)
+  }
+  const provider: ApiTracerProvider = {
+    getTracer(scope: string): Tracer {
+      return {
+        startSpan: (name, options, ctx) => startSpan(scope, name, options, ctx),
+        startActiveSpan(name: string, ...args: unknown[]) {
+          const fn = args.pop() as (span: Span) => unknown
+          const [options, ctx] = args as [SpanOptions | undefined, Context | undefined]
+          const span = startSpan(scope, name, options, ctx)
+          return context.with(trace.setSpan(ctx ?? context.active(), span), fn, undefined, span)
+        },
+      } as Tracer
+    },
+  }
+  return { provider, spans }
+}
+
+async function waitForRecorded(spans: RecordedSpan[], name: string): Promise<RecordedSpan> {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const span = spans.find((s) => s.name === name && s.ended)
+    if (span) return span
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(`span ${name} was not ended within 5000ms`)
+}
+
 const simpleAction = defineAction()({
   name: 'simple-action',
   version: '1.0.0',
@@ -67,6 +198,7 @@ const stepAction = defineAction()({
   input: z.object({ value: z.number() }),
   output: z.object({ result: z.number() }),
   handler: async (ctx) => {
+    ctx.telemetry.startSpan('action-operation').end()
     const outer = await ctx.step('outer', async ({ step, telemetry }) => {
       const custom = telemetry.startSpan('custom-operation', {
         attributes: { 'custom.input': ctx.input.value },
@@ -76,6 +208,7 @@ const stepAction = defineAction()({
 
       const handlerSpan = telemetry.getTracer('app-library').startSpan('library-operation')
       handlerSpan.end()
+      telemetry.getTracer('app-library').startActiveSpan('library-active', (span) => span.end())
 
       return step('inner', async () => ({ multiplied: ctx.input.value * 2 }))
     })
@@ -92,7 +225,7 @@ const actions = { simpleAction, stepAction }
 async function withClients(
   fn: (
     createClient: (telemetry?: {
-      tracerProvider: TracerProvider
+      tracerProvider: ApiTracerProvider
     }) => Promise<Client<typeof actions>>,
   ) => Promise<void>,
 ) {
@@ -164,17 +297,32 @@ describe('OpenTelemetry with an application tracer provider', () => {
         const inner = await waitForSpan(exporter, 'step:inner')
         const custom = await waitForSpan(exporter, 'custom-operation')
         const library = await waitForSpan(exporter, 'library-operation')
+        const libraryActive = await waitForSpan(exporter, 'library-active')
+        const actionOperation = await waitForSpan(exporter, 'action-operation')
 
         const traceId = jobSpan.spanContext().traceId
-        for (const span of [outer, inner, custom, library]) {
+        for (const span of [outer, inner, custom, library, libraryActive, actionOperation]) {
           expect(span.spanContext().traceId).toBe(traceId)
         }
         expect(parentSpanId(outer)).toBe(jobSpan.spanContext().spanId)
         expect(parentSpanId(inner)).toBe(outer.spanContext().spanId)
         expect(parentSpanId(custom)).toBe(outer.spanContext().spanId)
         expect(parentSpanId(library)).toBe(outer.spanContext().spanId)
+        expect(parentSpanId(libraryActive)).toBe(outer.spanContext().spanId)
+        expect(parentSpanId(actionOperation)).toBe(jobSpan.spanContext().spanId)
         expect(custom.attributes['custom.input']).toBe(7)
         expect(custom.attributes['custom.output']).toBe(28)
+
+        // Handler spans carry the job and step ids of their parent.
+        const jobId = jobSpan.attributes['duron.job.id']
+        const outerStepId = outer.attributes['duron.step.id']
+        expect(outerStepId).toBeString()
+        for (const span of [custom, library, libraryActive]) {
+          expect(span.attributes['duron.job.id']).toBe(jobId)
+          expect(span.attributes['duron.step.id']).toBe(outerStepId)
+        }
+        expect(actionOperation.attributes['duron.job.id']).toBe(jobId)
+        expect(actionOperation.attributes['duron.step.id']).toBeUndefined()
       }),
     { timeout: 60_000 },
   )
@@ -215,7 +363,8 @@ describe('OpenTelemetry without a telemetry option', () => {
     () =>
       withClients(async (createClient) => {
         const global = createAppTelemetry('global-service')
-        trace.setGlobalTracerProvider(global.provider)
+        // A false return means another global was already registered: the test would prove nothing.
+        expect(trace.setGlobalTracerProvider(global.provider)).toBe(true)
         try {
           const client = await createClient()
           expect(client.tracer.startSpan('probe').isRecording()).toBe(false)
@@ -231,4 +380,69 @@ describe('OpenTelemetry without a telemetry option', () => {
       }),
     { timeout: 60_000 },
   )
+})
+
+describe('OpenTelemetry with a provider that implements only the API', () => {
+  it(
+    'creates the span hierarchy and propagates job and step ids without SDK internals',
+    () =>
+      withClients(async (createClient) => {
+        const { provider, spans } = createMinimalProvider()
+        const client = await createClient({ tracerProvider: provider })
+
+        const { jobId } = await runJob(client, 'stepAction', 5)
+
+        const jobSpan = await waitForRecorded(spans, 'job:step-action')
+        const outer = await waitForRecorded(spans, 'step:outer')
+        const inner = await waitForRecorded(spans, 'step:inner')
+        const custom = await waitForRecorded(spans, 'custom-operation')
+        const library = await waitForRecorded(spans, 'library-operation')
+        const libraryActive = await waitForRecorded(spans, 'library-active')
+        const actionOperation = await waitForRecorded(spans, 'action-operation')
+
+        expect(jobSpan.scope).toBe('duron')
+        expect(jobSpan.recorded['duron.job.id']).toBe(jobId)
+        expect(jobSpan.parentSpanId).toBeUndefined()
+        expect(outer.parentSpanId).toBe(jobSpan.spanId)
+        expect(inner.parentSpanId).toBe(outer.spanId)
+        for (const span of [custom, library, libraryActive]) {
+          expect(span.parentSpanId).toBe(outer.spanId)
+          expect(span.traceId).toBe(jobSpan.traceId)
+          expect(span.recorded['duron.job.id']).toBe(jobId)
+          expect(span.recorded['duron.step.id']).toBe(outer.recorded['duron.step.id'])
+        }
+        expect(outer.recorded['duron.step.id']).toBeString()
+        expect(actionOperation.parentSpanId).toBe(jobSpan.spanId)
+        expect(actionOperation.recorded['duron.job.id']).toBe(jobId)
+        expect(actionOperation.recorded['duron.step.id']).toBeUndefined()
+      }),
+    { timeout: 60_000 },
+  )
+})
+
+describe('Telemetry option validation', () => {
+  it.each([
+    ['an old traceExporter config', { traceExporter: {} }],
+    ['an empty telemetry object', {}],
+    ['a tracerProvider without getTracer', { tracerProvider: {} }],
+    [
+      'a tracerProvider with removed options',
+      { tracerProvider: trace.getTracerProvider(), serviceName: 'x' },
+    ],
+  ])('throws a migration error for %s', async (_case, telemetry) => {
+    const { adapter, deleteDb } = await pgliteFactory.create({})
+    try {
+      expect(
+        () =>
+          new Client({
+            database: adapter,
+            actions,
+            telemetry: telemetry as any,
+            logger: 'error',
+          }),
+      ).toThrow(/telemetry\.tracerProvider.*migration-from-traceexporter/s)
+    } finally {
+      await deleteDb()
+    }
+  })
 })

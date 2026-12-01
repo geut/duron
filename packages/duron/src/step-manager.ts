@@ -78,15 +78,41 @@ function injectParentSpan(ctx: Context, parentSpan: Span | null): Context {
 }
 
 /**
+ * The Duron ids of the job or step that a telemetry context belongs to.
+ * Duron passes them from its own state. It does not read them back from the
+ * span, because `span.attributes` is not part of the OpenTelemetry API and
+ * an application can use any API-compliant tracer provider.
+ */
+interface TelemetryIds {
+  jobId: string
+  stepId?: string
+}
+
+/**
+ * The `duron.job.id` / `duron.step.id` attributes that handler spans inherit,
+ * merged under the caller's attributes (the caller's values win).
+ */
+function withDuronIds(ids: TelemetryIds, options: SpanOptions | undefined): SpanOptions {
+  return {
+    ...options,
+    attributes: {
+      'duron.job.id': ids.jobId,
+      ...(ids.stepId ? { 'duron.step.id': ids.stepId } : {}),
+      ...options?.attributes,
+    },
+  }
+}
+
+/**
  * Create a context-aware tracer wrapper that automatically injects the parent span.
  * This ensures spans created by external libraries (like AI SDK) are properly linked
  * to the current job/step trace hierarchy.
  */
-function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Tracer {
-  // Extract duron.job.id and duron.step.id from parent span attributes for propagation
-  const parentJobId = parentSpan ? (parentSpan as any).attributes?.['duron.job.id'] : undefined
-  const parentStepId = parentSpan ? (parentSpan as any).attributes?.['duron.step.id'] : undefined
-
+function createContextAwareTracer(
+  tracer: Tracer,
+  parentSpan: Span | null,
+  ids: TelemetryIds,
+): Tracer {
   return {
     startSpan(name: string, options?: SpanOptions, ctx?: Context): Span {
       // Always inject our parent span into the context, regardless of what context is passed.
@@ -96,12 +122,7 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
       const baseContext = ctx ?? context.active()
       const effectiveContext = injectParentSpan(baseContext, parentSpan)
       // Propagate duron.job.id and duron.step.id so spans can be queried by job
-      const attributes = {
-        ...(parentJobId ? { 'duron.job.id': parentJobId } : {}),
-        ...(parentStepId ? { 'duron.step.id': parentStepId } : {}),
-        ...options?.attributes,
-      }
-      return tracer.startSpan(name, { ...options, attributes }, effectiveContext)
+      return tracer.startSpan(name, withDuronIds(ids, options), effectiveContext)
     },
     // startActiveSpan has multiple overloads, we need to handle them all
     startActiveSpan<F extends (span: Span) => unknown>(
@@ -132,7 +153,7 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
       const baseContext = ctx ?? context.active()
       const effectiveContext = injectParentSpan(baseContext, parentSpan)
 
-      return tracer.startActiveSpan(name, options ?? {}, effectiveContext, callback)
+      return tracer.startActiveSpan(name, withDuronIds(ids, options), effectiveContext, callback)
     },
   } as Tracer
 }
@@ -140,29 +161,28 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
 /**
  * Create a TelemetryContext that wraps an OTel span.
  */
-function createTelemetryContext(span: Span | null, tracer: Tracer): TelemetryContext {
-  // Extract duron.job.id and duron.step.id from parent span attributes for propagation
-  const parentJobId = span ? (span as any).attributes?.['duron.job.id'] : undefined
-  const parentStepId = span ? (span as any).attributes?.['duron.step.id'] : undefined
-
+function createTelemetryContext(
+  span: Span | null,
+  tracer: Tracer,
+  ids: TelemetryIds,
+): TelemetryContext {
   return {
     getActiveSpan(): Span | undefined {
       return span ?? undefined
     },
     getTracer(_name: string): Tracer {
       // Return a context-aware tracer that automatically links spans to the current trace
-      return createContextAwareTracer(tracer, span)
+      return createContextAwareTracer(tracer, span, ids)
     },
     startSpan(name: string, options?: { attributes?: Record<string, any> }): Span {
       // Create a child span linked to the current span (job or step)
-      // Propagate duron.job.id and duron.step.id from parent so spans can be queried by job
-      const attributes = {
-        ...(parentJobId ? { 'duron.job.id': parentJobId } : {}),
-        ...(parentStepId ? { 'duron.step.id': parentStepId } : {}),
-        ...options?.attributes,
-      }
+      // Propagate duron.job.id and duron.step.id so spans can be queried by job
       const parentContext = span ? trace.setSpan(context.active(), span) : context.active()
-      return tracer.startSpan(name, { attributes }, parentContext)
+      return tracer.startSpan(
+        name,
+        withDuronIds(ids, { attributes: options?.attributes }),
+        parentContext,
+      )
     },
     recordMetric(name: string, value: number, attributes?: Record<string, any>): void {
       if (span) {
@@ -400,7 +420,9 @@ export class StepManager {
     abortSignal: AbortSignal,
     logger: Logger,
   ): Promise<ActionHandlerContext<TInput, TVariables>> {
-    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer)
+    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, {
+      jobId: job.id,
+    })
     return ActionContext.create(this, job, action, variables, abortSignal, logger, telemetryContext)
   }
 
@@ -410,10 +432,10 @@ export class StepManager {
   createStepTelemetryContext(stepId: string): TelemetryContext {
     const stepSpan = this.#stepSpans.get(stepId)
     if (stepSpan) {
-      return createTelemetryContext(stepSpan, this.#tracer)
+      return createTelemetryContext(stepSpan, this.#tracer, { jobId: this.#jobId, stepId })
     }
     // Fallback to job span if step span not found
-    return createTelemetryContext(this.#jobSpan, this.#tracer)
+    return createTelemetryContext(this.#jobSpan, this.#tracer, { jobId: this.#jobId })
   }
 
   /**

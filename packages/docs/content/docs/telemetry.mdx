@@ -81,6 +81,8 @@ Duron links its job, step and custom spans explicitly, so its trace hierarchy is
 
 The options `traceExporter`, `serviceName` and `batchDelayMs` are removed. Duron no longer creates a tracer provider. Create the provider in your application and pass it as `tracerProvider`.
 
+An un-migrated config does not silently disable tracing: if `telemetry` is set without a `tracerProvider` (an object with `getTracer()`), or contains one of the removed options, the `Client` constructor throws a `TypeError` that links to this section.
+
 Before:
 
 ```ts
@@ -349,4 +351,4 @@ Duron's telemetry implementation:
 - **Depends only on `@opentelemetry/api`**: the application owns the SDK, the Resource and the exporters
 - **Does not globally register** a tracer provider and does not read the global one: each client uses only the provider passed to it
 - Uses a **context-aware tracer wrapper** that automatically links spans to the correct trace hierarchy
-- Exports spans with `duron.job.id` attribute for job association
+- Exports spans with `duron.job.id` attribute for job association. Spans created with `ctx.telemetry.startSpan()` or the tracer from `getTracer()` (`startSpan` and `startActiveSpan`) also get `duron.job.id`, and `duron.step.id` inside a step. Duron sets these from its own state and does not read SDK-specific span properties, so they work with any provider that implements the `@opentelemetry/api` interfaces

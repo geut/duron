@@ -248,6 +248,7 @@ interface HarnessOptions {
   pullInterval?: number
   batchSize?: number
   actionConcurrencyLimit?: number
+  recoverJobsOnStart?: boolean
   recoverJobsInterval?: number
   logger?: pino.Logger
 }
@@ -332,7 +333,7 @@ async function harness(factory: AdapterFactory, options: HarnessOptions = {}): P
     pullInterval: options.pullInterval ?? 60_000,
     batchSize: options.batchSize ?? 10,
     actionConcurrencyLimit: options.actionConcurrencyLimit ?? 100,
-    recoverJobsOnStart: false,
+    recoverJobsOnStart: options.recoverJobsOnStart ?? false,
     recoverJobsInterval: options.recoverJobsInterval ?? 0,
     logger: options.logger ?? 'silent',
   })
@@ -591,9 +592,11 @@ for (const factory of factories) {
     // ------------------------------------------------------------------------
 
     it(
-      'E5: a rejected write suppresses without replay; recovery later requeues the unexpired job (fault-injected, direct recovery)',
+      'E5: a rejected write suppresses without replay; periodic recovery later requeues the unexpired job (fault-injected, default recoverJobsOnStart)',
       async () => {
-        const h = await harness(factory)
+        // Startup recovery on (the default): the own id stays in every later recovery.
+        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 1_500 })
+        const startedAt = performance.now()
         try {
           let target: string | null = null
           const reply = holdReplyFor(h.adapter, () => target)
@@ -617,13 +620,16 @@ for (const factory of factories) {
           expect(cancels.for(target)).toHaveLength(1)
           expect(fails).not.toContain(target)
 
-          // Direct: this Client's own recovery requeues its remaining unexpired active job.
+          // A direct call cannot see this Client's held jobs, so it skips the own id.
           await h.adapter.recoverJobs({
             checksums: [h.client.getConfig().actions!['work'].checksum],
             staleTimeoutMs: 15_000,
           })
-          expect(await status(h.adapter, target)).toBe('created')
-          // A later claim is not suppressed: the job may run again.
+          expect(await status(h.adapter, target)).toBe('active')
+
+          // The next due periodic recovery requeues this Client's own unheld active job, and
+          // the same discovery turn claims it again: the claim is not suppressed.
+          await Bun.sleep(Math.max(0, startedAt + 1_600 - performance.now()))
           expect((await h.client.fetch()).map((job) => job.id)).toEqual([target])
           await eventually(
             async () => (await status(h.adapter, target!)) === 'completed',
@@ -668,9 +674,10 @@ for (const factory of factories) {
     )
 
     it(
-      'E5: after a rejected write an expired job is archived failed by recovery (fault-injected, direct recovery)',
+      'E5: after a rejected write an expired job is archived failed by periodic recovery (fault-injected, default recoverJobsOnStart)',
       async () => {
-        const h = await harness(factory)
+        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 1_500 })
+        const startedAt = performance.now()
         try {
           let target: string | null = null
           const reply = holdReplyFor(h.adapter, () => target)
@@ -684,11 +691,10 @@ for (const factory of factories) {
           await fetching
           await h.sentinel()
           expect(h.starts).not.toContain(target)
-          await Bun.sleep(400)
-          await h.adapter.recoverJobs({
-            checksums: [h.client.getConfig().actions!['short'].checksum],
-            staleTimeoutMs: 15_000,
-          })
+          // Past the job's 300 ms expiry and the 1500 ms recovery interval: the discovery turn
+          // of this fetch archives the expired own job before it claims.
+          await Bun.sleep(Math.max(400, startedAt + 1_600 - performance.now()))
+          expect(await h.client.fetch()).toEqual([])
           expect(await status(h.adapter, target)).toBe('failed')
           expect(cancels.for(target)).toHaveLength(1)
         } finally {

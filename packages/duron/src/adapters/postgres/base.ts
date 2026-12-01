@@ -141,8 +141,6 @@ export abstract class PostgresBaseAdapter<
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
   private initialized = false
-  // Set by the first successful recovery after start; later recoveries skip own jobs.
-  private ownJobsRecovered = false
   protected ownedClosed = false
   private listenerObligations: Array<{ done: boolean }> = []
   private readonly waitReadContext = new AsyncLocalStorage<{
@@ -258,7 +256,6 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected async _start() {
-    this.ownJobsRecovered = false
     if (!lifecycleFor(this).accepting) return
     // Prune ancient client liveness rows (garbage collection for instances
     // that died long ago without a graceful release). The threshold is
@@ -1350,19 +1347,25 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    * Uses the clients liveness table to detect dead owners: a client whose heartbeat is older than staleTimeoutMs (or missing) is considered dead.
-   * This adapter's own id is included only until one call succeeds after start, to rescue jobs left
-   * by a previous process with the same id. Later calls never touch this adapter's own jobs.
-   * Expired archival and then requeue each run in their own transaction (see `_recoverLockedJobs`).
+   * This adapter's own id is included too, except for the jobs listed in `heldJobIds` (the jobs
+   * its Client holds locally), so own jobs a previous process left, or that a rejected write
+   * left active, are rescued while held jobs are never touched. `heldJobIds: null` skips the own
+   * id. Expired archival and then requeue each run in their own transaction (see
+   * `_recoverLockedJobs`).
    *
    * @returns Promise resolving to the number of jobs recovered
    */
   protected async _recoverJobs(options: RecoverJobsOptions): Promise<number> {
-    const { checksums, staleTimeoutMs = 15_000 } = options
+    const { checksums, staleTimeoutMs = 15_000, heldJobIds = [] } = options
 
     // Find owners of active jobs that are dead: no liveness row or stale heartbeat.
-    // This instance's own id is included until the first successful recovery after start,
-    // to recover jobs left behind by a previous run of the same client.
-    const includeOwn = !this.ownJobsRecovered
+    // This instance's own id is added below, apart from its held jobs (null: skipped).
+    const includeOwn = heldJobIds !== null
+    // Applied to the lock statements; the re-checks keep only locked ids.
+    const notHeld =
+      heldJobIds && heldJobIds.length > 0
+        ? sql`AND NOT (j.client_id = ${this.id} AND j.id::text = ANY(${sql.param(heldJobIds)}::text[]))`
+        : sql``
     const deadOwners: { client_id: string }[] = this._map(
       await this.db.execute<{ client_id: string }>(sql`
         SELECT DISTINCT j.client_id
@@ -1395,6 +1398,7 @@ export abstract class PostgresBaseAdapter<
           AND j.expires_at IS NOT NULL
           AND j.expires_at <= now()
           AND j.client_id IN ${unresponsiveClientIds}
+          ${notHeld}
         FOR UPDATE OF j SKIP LOCKED
       `,
       (lockedIds) => sql`
@@ -1455,6 +1459,7 @@ export abstract class PostgresBaseAdapter<
           WHERE j.status = ${JOB_STATUS_ACTIVE}
             AND j.client_id IN ${unresponsiveClientIds}
             AND (j.expires_at IS NULL OR j.expires_at > now())
+            ${notHeld}
           FOR UPDATE OF j SKIP LOCKED
         `,
         (lockedIds) => sql`
@@ -1492,7 +1497,6 @@ export abstract class PostgresBaseAdapter<
       )
     }
 
-    if (includeOwn) this.ownJobsRecovered = true
     return recoveredCount
   }
 

@@ -26,6 +26,7 @@ import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
+import { markClientAdapter, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
 import { WaitManager } from './wait-manager.js'
 import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
@@ -261,12 +262,10 @@ export interface BaseOptionsInput {
    * Stuck jobs are jobs that were marked as active but the process that owned them
    * is no longer running (e.g., after a crash or restart).
    * These jobs will be reset to 'created' status so they can be picked up again.
-   * The first successful recovery after start (this one, or the first periodic recovery when
-   * disabled) also rescues jobs a previous process with this Client's id left active.
-   * With this option false and `recoverJobsInterval` 0, Duron runs no recovery: such jobs are
-   * never rescued automatically, and the first successful direct `database.recoverJobs()`
-   * call after start includes this Client's id and can requeue its running jobs. Call it
-   * before claiming, or keep startup recovery on.
+   * Every recovery Duron runs for this Client (this one and periodic ones) also rescues jobs
+   * with this Client's id that it does not hold locally, such as jobs a previous process with
+   * this id left active. With this option false and `recoverJobsInterval` 0, Duron runs no
+   * recovery, and a direct `database.recoverJobs()` call skips this Client's own id.
    *
    * @default true
    */
@@ -295,13 +294,13 @@ export interface BaseOptionsInput {
    * Recovery checks for expired or stuck jobs and handles them appropriately.
    * Set to `0` to disable periodic recovery (only runs on startup).
    * Runs inside worker discovery once strictly more than this many monotonic milliseconds
-   * have elapsed since startup recovery success or the last attempt's settlement. Until one
-   * recovery has succeeded, every discovery turn recovers first and claims only after success.
-   * It runs while this Client's jobs are running and does not pause claiming: it rescues
-   * other workers' abandoned jobs and never touches this Client's own running jobs. That
-   * guarantee covers Duron's own startup and periodic recovery, not a first direct
-   * `database.recoverJobs()` call (see `recoverJobsOnStart`) or a direct call that overlaps
-   * the first recovery.
+   * have elapsed since startup recovery success or the last attempt's settlement (without one,
+   * the first discovery turn recovers). A failed attempt skips that turn's claim only.
+   * It runs while this Client's jobs are running and does not pause claiming. It rescues other
+   * workers' abandoned jobs and this Client's own active jobs that it no longer holds (for
+   * example after a rejected cancel or final write), and never touches a job this Client holds
+   * locally (claimed, queued, running or finalizing). A direct `database.recoverJobs()` call
+   * cannot see the held jobs, so it skips this Client's own id.
    *
    * @default 60000
    */
@@ -418,6 +417,8 @@ export class Client<
   #discovery: WorkerDiscovery | null = null
   #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
+  /** Job ids held locally from dispatch until actual local settlement (see `#hold`). */
+  #held = new Map<string, number>()
   #mockInputSchemas = new Map<string, any>()
   #waits: WaitManager
   #jobStatusListenerSetup = false
@@ -434,19 +435,41 @@ export class Client<
   /**
    * Create a new Duron Client instance.
    *
+   * Use one adapter instance per Client: Clients on one adapter would share its client id,
+   * its liveness row and its lifecycle, and each one's recovery would requeue the other's
+   * running jobs.
+   *
    * @param options - Configuration options for the client
+   * @throws {TypeError} When another Client already uses `options.database`.
    */
   constructor(options: ClientOptions<TActions, TVariables>) {
+    if (usedByClient(options.database)) {
+      throw new TypeError(
+        'This adapter is already used by another Client. Create one adapter instance per ' +
+          'Client: Clients on one adapter share its client id and lifecycle.',
+      )
+    }
+    // Every fallible step (option checks, logger and tracer creation, which can run
+    // application code) comes before the first side effect on the adapter, so a constructor
+    // that throws leaves the adapter unbound, with its id, logger and lifecycle unchanged.
     const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
-    this.#database = options.database
-    this.#lifecycle = lifecycleFor(this.#database)
-    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#actions = options.actions ?? null
     this.#variables = options?.variables ?? {}
     this.#logger = this.#normalizeLogger(options?.logger)
+    // Telemetry is scoped to this client: the tracer comes from the provider the
+    // application passed in. Without one, a ProxyTracerProvider with no delegate
+    // gives a no-op tracer. It never reads the global tracer provider.
+    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
+
+    // Side effects from here on.
+    this.#database = options.database
+    this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#database.setId(this.#id)
+    markClientAdapter(this.#database)
     this.#database.setLogger(this.#logger)
     this.#cancellation = new LocalCancellation(this)
     if (this.#actions) {
@@ -463,6 +486,7 @@ export class Client<
           this.#database.recoverJobs({
             checksums: Object.values(actions).map((action) => action.checksum),
             staleTimeoutMs: this.#options.heartbeatTimeout,
+            heldJobIds: this.#heldJobIds(),
           }),
         claim: (batch) => this.#claim(batch),
       })
@@ -480,12 +504,6 @@ export class Client<
         this.getJobById === Client.prototype.getJobById &&
         this.start === Client.prototype.start,
     )
-
-    // Telemetry is scoped to this client: the tracer comes from the provider the
-    // application passed in. Without one, a ProxyTracerProvider with no delegate
-    // gives a no-op tracer. It never reads the global tracer provider.
-    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
-    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
   }
 
   #normalizeLogger(
@@ -777,7 +795,9 @@ export class Client<
    *
    * A job this Client has claimed but not started (claim reply pending, or queued behind
    * `actionConcurrencyLimit`) never starts its handler once such a call is admitted, even if the
-   * write is rejected; nothing retries or replays it, and the job can later be recovered. Jobs
+   * write is rejected; nothing retries or replays it. A job a rejected write left active is
+   * rescued by this Client's next startup or periodic recovery once it is no longer held
+   * locally: requeued, or archived as failed if expired (see `recoverJobsInterval`). Jobs
    * running on another Client keep running until their next write finds the job inactive.
    *
    * @param jobId - The ID of the job to cancel
@@ -1121,6 +1141,7 @@ export class Client<
           await this.#database.recoverJobs({
             checksums: Object.values(this.#actions).map((action) => action.checksum),
             staleTimeoutMs: this.#options.heartbeatTimeout,
+            heldJobIds: this.#heldJobIds(),
           })
           if (!this.#lifecycle.accepting) return false
           this.#discovery?.anchorRecovery()
@@ -1279,9 +1300,38 @@ export class Client<
     }
     return {
       jobs,
-      dispatch: (job) => this.#executeJob(job, token),
+      dispatch: (job) => this.#hold(job.id, () => this.#executeJob(job, token)),
       release: () => this.#cancellation.releaseFetch(token),
     }
+  }
+
+  /** Count `jobId` as held locally from dispatch until its actual local settlement. */
+  #hold(jobId: string, dispatch: () => Promise<void>): Promise<void> {
+    this.#held.set(jobId, (this.#held.get(jobId) ?? 0) + 1)
+    const release = () => {
+      const count = (this.#held.get(jobId) ?? 1) - 1
+      if (count > 0) this.#held.set(jobId, count)
+      else this.#held.delete(jobId)
+    }
+    let settlement: Promise<void>
+    try {
+      settlement = dispatch()
+    } catch (error) {
+      release()
+      throw error
+    }
+    return settlement.finally(release)
+  }
+
+  /**
+   * The job ids recovery must leave alone: every job this Client holds locally (claimed,
+   * queued, running or finalizing, including a timed-out handler that still runs). Recovery
+   * rescues this Client's other own active jobs. `null` (skip the own id entirely) while a
+   * Client claim's reply is pending, because its jobs are not dispatched yet. Worker discovery
+   * runs recovery and claims one after the other, so its recoveries always get the list.
+   */
+  #heldJobIds(): string[] | null {
+    return this.#cancellation.claimPending ? null : [...this.#held.keys()]
   }
 
   /**

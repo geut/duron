@@ -140,6 +140,20 @@ function runClientTests(adapterFactory: AdapterFactory) {
       },
     )
 
+    // One Client per adapter: a test that needs another Client gets its own adapter (and
+    // database), deleted after the test.
+    const extraDbs: Array<() => Promise<void>> = []
+    async function freshDatabase(): Promise<Adapter> {
+      const instance = await adapterFactory.create({})
+      // Stop the adapter first: a test that failed before stopping its Client leaves it open,
+      // and dropping a database with open connections fails.
+      extraDbs.push(async () => {
+        await instance.adapter.stop().catch(() => undefined)
+        await instance.deleteDb()
+      })
+      return instance.adapter
+    }
+
     afterEach(async () => {
       if (client) {
         await client.stop()
@@ -147,6 +161,10 @@ function runClientTests(adapterFactory: AdapterFactory) {
       if (deleteDb) {
         await deleteDb()
       }
+      // Drop every extra database even if one drop fails; report the first failure.
+      const drops = await Promise.allSettled(extraDbs.splice(0).map((drop) => drop()))
+      const failed = drops.find((drop) => drop.status === 'rejected')
+      if (failed) throw failed.reason
     })
 
     describe('Lifecycle', () => {
@@ -261,7 +279,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const testClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             noInputAction: actionWithoutInput,
           },
@@ -347,7 +365,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
     describe('Sync Patterns', () => {
       it('should use pull pattern to fetch jobs periodically', async () => {
         const pullClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
           },
@@ -374,7 +392,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
 
       it('should use push pattern to fetch jobs on notification', async () => {
         const pushClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
           },
@@ -400,7 +418,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
 
       it('should use hybrid pattern to fetch jobs', async () => {
         const hybridClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
           },
@@ -806,7 +824,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
       it('should run an action and wait for completion', async () => {
         // Use a client with auto-fetch enabled
         const autoClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
             failingAction,
@@ -838,7 +856,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
       it('should return typed input and output', async () => {
         // Use a client with auto-fetch enabled
         const autoClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
             failingAction,
@@ -872,7 +890,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
       it('should throw when action fails', async () => {
         // Use a client with auto-fetch enabled
         const autoClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
             failingAction,
@@ -960,7 +978,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
       it('should cancel the job when aborted', async () => {
         // Use a client with auto-fetch enabled so the job starts processing
         const autoClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             testAction,
             failingAction,
@@ -1167,7 +1185,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const varsClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             varsAction: actionWithVars,
           },
@@ -1208,7 +1226,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const descClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             describedAction: actionWithDescription,
           },
@@ -1237,7 +1255,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const noDescClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             noDescAction: actionWithoutDescription,
           },
@@ -1267,7 +1285,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const waitClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             waitDescAction: actionWithDesc,
           },
@@ -1299,7 +1317,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         })
 
         const filterClient = new Client({
-          database,
+          database: await freshDatabase(),
           actions: {
             filterDescAction: actionWithDesc,
           },
@@ -1327,8 +1345,9 @@ function runClientTests(adapterFactory: AdapterFactory) {
   })
 }
 
-runClientTests(postgresFactory)
+// PGlite always; native PostgreSQL only with POSTGRES_TEST, like the other suites.
+runClientTests(pgliteFactory)
 // oxlint-disable-next-line useLiteralKeys
 if (process.env['POSTGRES_TEST'] === 'true') {
-  runClientTests(pgliteFactory)
+  runClientTests(postgresFactory)
 }

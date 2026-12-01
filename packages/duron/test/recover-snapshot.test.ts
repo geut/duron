@@ -1196,8 +1196,8 @@ for (const factory of engines) {
             expect(statement.sql).not.toContain('ANY(')
           }
 
-          // The first successful recovery above was this adapter's only own-id pass, so the
-          // jobs below are claimed by a dead owner (no liveness row).
+          // The jobs below are claimed by a dead owner (no liveness row); the adapter then
+          // recovers as 'r', which owns no job.
           // One requeued job.
           const one = await claimAs(adapter, 'dead', 60_000, OLD_CHECKSUM)
           adapter.setId('r')

@@ -84,6 +84,11 @@ export class LocalCancellation {
     return token
   }
 
+  /** True while an issued Client fetch has not been released (its reply is pending). */
+  get claimPending(): boolean {
+    return this.#issued.size > 0
+  }
+
   /** Call once the fetch rejected, or after every returned job was dispatched or dropped. */
   releaseFetch(token: FetchToken): void {
     this.#issued.delete(token)

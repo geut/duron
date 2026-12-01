@@ -173,6 +173,14 @@ export const RecoverJobsOptionsSchema = z.object({
   staleTimeoutMs: z.optional(z.number()),
   /** AbortSignal to cancel recovery (e.g., during shutdown) */
   signal: z.optional(z.instanceof(AbortSignal)),
+  /**
+   * Internal: set by Duron's Client, not a public option. The job ids the adapter's Client
+   * holds locally. An array: the adapter's own id counts as an unresponsive owner too, except
+   * for these jobs. `null`: skip the adapter's own id. When omitted, `Adapter.recoverJobs()`
+   * uses `null` for an adapter used by a Client and `[]` otherwise. Adapters that do not
+   * support it ignore it.
+   */
+  heldJobIds: z.optional(z.nullable(z.array(z.string()))),
 })
 
 export const FetchOptionsSchema = z.object({

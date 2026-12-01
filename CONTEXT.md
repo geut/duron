@@ -24,9 +24,9 @@
 
 ## Telemetry
 
-**Telemetry (OpenTelemetry)** — Duron instruments all job and step execution with OTel spans via `@opentelemetry/api`. Users connect external collectors via `telemetry: { traceExporter }`.
+**Telemetry (OpenTelemetry)** — Duron instruments all job and step execution with OTel spans via `@opentelemetry/api`, its only OpenTelemetry dependency (a peer dependency). Users enable it with `telemetry: { tracerProvider }`. Without it, telemetry is disabled; the global tracer provider is not used.
 
-**TraceExporter** — An OpenTelemetry `SpanExporter` (or array of exporters) that receives completed spans. Users provide their own (e.g., `OTLPTraceExporter`).
+**TracerProvider** — The OpenTelemetry `TracerProvider` (API interface) that the application creates with its own SDK, Resource and exporters, and passes to a Duron client. Duron gets its `duron` tracer from it and never registers, flushes or shuts it down. See ADR 0002.
 
 ## Data Model
 

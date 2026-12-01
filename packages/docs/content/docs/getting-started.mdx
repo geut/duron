@@ -12,19 +12,21 @@ Install Duron using your preferred package manager:
 
 ```bash
 # Using npm
-npm install duron drizzle-orm@rc
+npm install duron drizzle-orm@rc @opentelemetry/api
 
 # Using pnpm
-pnpm add duron drizzle-orm@rc
+pnpm add duron drizzle-orm@rc @opentelemetry/api
 
 # Using yarn
-yarn add duron drizzle-orm@rc
+yarn add duron drizzle-orm@rc @opentelemetry/api
 
 # Using bun
-bun add duron drizzle-orm@rc
+bun add duron drizzle-orm@rc @opentelemetry/api
 ```
 
 Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
+
+`@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](/docs/telemetry).
 
 Duron is tested with PostgreSQL 16 and 19.
 

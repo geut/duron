@@ -232,23 +232,28 @@ Recovery checks for:
 **Optional.** Telemetry configuration for OpenTelemetry tracing. See [Telemetry](/docs/telemetry) for details.
 
 ```ts
+import { BatchSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace'
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 
+const tracerProvider = new TracerProvider({
+  spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
+})
+
 {
-  telemetry: {
-    traceExporter: new OTLPTraceExporter({
-      url: 'http://localhost:4318/v1/traces',
-    }),
-    serviceName: 'my-service', // OpenTelemetry service name (default: 'duron')
-  },
+  telemetry: { tracerProvider },
 }
 ```
 
 **Options:**
 
-- `traceExporter` - Export spans to external systems (`SpanExporter | SpanExporter[]`)
-- `serviceName` - Service name for OpenTelemetry resource (default: `'duron'`)
-- `batchDelayMs` - Delay in milliseconds between batch exports (default: `5000`)
+- `tracerProvider` - **Required in `telemetry`.** An OpenTelemetry `TracerProvider` (interface from `@opentelemetry/api`) created by your application. Duron gets its tracer with `tracerProvider.getTracer('duron')`. The provider's Resource (for example `service.name`), span processors and exporters apply to Duron's spans. Duron does not register, flush or shut down the provider.
+
+Without `telemetry`, tracing is disabled: Duron uses a no-op tracer and does not read the global tracer provider.
+
+<Callout type="warn">
+  Breaking change: `traceExporter`, `serviceName` and `batchDelayMs` are removed. See [Migration
+  from `traceExporter`](/docs/telemetry#migration-from-traceexporter).
+</Callout>
 
 ## Lifecycle Methods
 
@@ -709,7 +714,7 @@ client.logger.info('Client started')
 
 ### `tracer`
 
-Access the OpenTelemetry tracer for creating custom spans. Always returns a tracer — it's a no-op tracer when no telemetry SDK is configured.
+Access the OpenTelemetry tracer for creating custom spans. Always returns a tracer — it's a no-op tracer when no `telemetry.tracerProvider` is configured.
 
 ```ts
 const span = client.tracer.startSpan('custom-operation')

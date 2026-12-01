@@ -1,347 +1,234 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'bun:test'
 
-import { type SpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace-base'
+import { trace } from '@opentelemetry/api'
+import { resourceFromAttributes } from '@opentelemetry/resources'
+import {
+  InMemorySpanExporter,
+  type ReadableSpan,
+  SimpleSpanProcessor,
+  TracerProvider,
+} from '@opentelemetry/sdk-trace'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
 import { JOB_STATUS_COMPLETED } from '../src/constants.js'
 
-import { type Adapter, pgliteFactory } from './adapters.js'
+import { pgliteFactory } from './adapters.js'
 
 /**
- * In-memory span exporter for testing.
- * Collects all exported spans in memory for assertion.
+ * The application owns the OpenTelemetry SDK. It builds a provider with its own
+ * Resource and exporter, and passes that provider to Duron.
  */
-class InMemorySpanExporter implements SpanExporter {
-  private spans: ReadableSpan[] = []
-
-  export(spans: ReadableSpan[], resultCallback: (result: { code: number }) => void): void {
-    this.spans.push(...spans)
-    resultCallback({ code: 0 }) // SUCCESS
-  }
-
-  shutdown(): Promise<void> {
-    this.spans = []
-    return Promise.resolve()
-  }
-
-  getSpans(): ReadableSpan[] {
-    return [...this.spans]
-  }
-
-  reset(): void {
-    this.spans = []
-  }
+function createAppTelemetry(serviceName: string) {
+  const exporter = new InMemorySpanExporter()
+  const provider = new TracerProvider({
+    resource: resourceFromAttributes({ 'service.name': serviceName }),
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
+  })
+  return { exporter, provider }
 }
 
-// Simple action for testing
+/**
+ * The job span ends after the job is completed in the database, so it can end
+ * after waitForJob() resolves. Poll the exporter until the span is available.
+ */
+async function waitForSpan(
+  exporter: InMemorySpanExporter,
+  name: string,
+  timeoutMs = 5_000,
+): Promise<ReadableSpan> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const span = exporter.getFinishedSpans().find((s) => s.name === name)
+    if (span) return span
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(`span ${name} was not exported within ${timeoutMs}ms`)
+}
+
+function parentSpanId(span: ReadableSpan): string | undefined {
+  return span.parentSpanContext?.spanId
+}
+
 const simpleAction = defineAction()({
   name: 'simple-action',
   version: '1.0.0',
-  input: z.object({
-    value: z.number(),
-  }),
-  output: z.object({
-    result: z.number(),
-  }),
+  input: z.object({ value: z.number() }),
+  output: z.object({ result: z.number() }),
   handler: async (ctx) => {
     return { result: ctx.input.value * 2 }
   },
 })
 
-// Action with a step
 const stepAction = defineAction()({
   name: 'step-action',
   version: '1.0.0',
-  input: z.object({
-    value: z.number(),
-  }),
-  output: z.object({
-    result: z.number(),
-  }),
+  input: z.object({ value: z.number() }),
+  output: z.object({ result: z.number() }),
   handler: async (ctx) => {
-    const stepResult = await ctx.step('multiply', async () => {
-      return { multiplied: ctx.input.value * 2 }
-    })
-    return { result: stepResult.multiplied }
-  },
-})
-
-// Action with custom span
-const customSpanAction = defineAction()({
-  name: 'custom-span-action',
-  version: '1.0.0',
-  input: z.object({
-    value: z.number(),
-  }),
-  output: z.object({
-    result: z.number(),
-  }),
-  handler: async (ctx) => {
-    const result = await ctx.step('with-custom-span', async ({ telemetry }) => {
-      const customSpan = telemetry.startSpan('custom-operation', {
+    const outer = await ctx.step('outer', async ({ step, telemetry }) => {
+      const custom = telemetry.startSpan('custom-operation', {
         attributes: { 'custom.input': ctx.input.value },
       })
-      const processed = ctx.input.value * 4
-      customSpan.setAttribute('custom.output', processed)
-      customSpan.end()
-      return { processed }
+      custom.setAttribute('custom.output', ctx.input.value * 4)
+      custom.end()
+
+      const handlerSpan = telemetry.getTracer('app-library').startSpan('library-operation')
+      handlerSpan.end()
+
+      return step('inner', async () => ({ multiplied: ctx.input.value * 2 }))
     })
-    return { result: result.processed }
+    return { result: outer.multiplied }
   },
 })
 
-describe('OpenTelemetry Integration with External Exporter', () => {
-  let exporter: InMemorySpanExporter
-  let client: Client<
-    {
-      simpleAction: typeof simpleAction
-      stepAction: typeof stepAction
-      customSpanAction: typeof customSpanAction
-    },
-    Record<string, unknown>
-  >
-  let database: Adapter
-  let deleteDb: () => Promise<void>
+const actions = { simpleAction, stepAction }
 
-  beforeEach(
-    async () => {
-      exporter = new InMemorySpanExporter()
-
-      const adapterInstance = await pgliteFactory.create({})
-      database = adapterInstance.adapter
-      deleteDb = adapterInstance.deleteDb
-
-      client = new Client({
-        database,
-        actions: {
-          simpleAction,
-          stepAction,
-          customSpanAction,
-        },
-        telemetry: {
-          traceExporter: exporter,
-          serviceName: 'duron-test',
-          batchDelayMs: 100, // Fast flush for tests
-        },
+/**
+ * Tests in this file run concurrently (`bun test --concurrent`), so each test
+ * owns its clients and databases and cleans up only those.
+ */
+async function withClients(
+  fn: (
+    createClient: (telemetry?: {
+      tracerProvider: TracerProvider
+    }) => Promise<Client<typeof actions>>,
+  ) => Promise<void>,
+) {
+  const clients: Client<typeof actions>[] = []
+  const cleanups: (() => Promise<void>)[] = []
+  try {
+    await fn(async (telemetry) => {
+      const { adapter, deleteDb } = await pgliteFactory.create({})
+      cleanups.push(deleteDb)
+      const client = new Client({
+        database: adapter,
+        actions,
+        telemetry,
         syncPattern: false,
         recoverJobsOnStart: false,
         logger: 'error',
       })
-
+      clients.push(client)
       await client.start()
-    },
-    {
-      timeout: 60_000,
-    },
+      return client
+    })
+  } finally {
+    await Promise.all(clients.map((client) => client.stop()))
+    await Promise.all(cleanups.map((cleanup) => cleanup()))
+  }
+}
+
+async function runJob(client: Client<typeof actions>, name: keyof typeof actions, value: number) {
+  const jobId = await client.runAction(name, { value })
+  await client.fetch()
+  const job = await client.waitForJob(jobId)
+  expect(job?.status).toBe(JOB_STATUS_COMPLETED)
+  return { jobId, job }
+}
+
+describe('OpenTelemetry with an application tracer provider', () => {
+  it(
+    'exports job spans through the application exporter with the application resource',
+    () =>
+      withClients(async (createClient) => {
+        const { exporter, provider } = createAppTelemetry('app-service')
+        const client = await createClient({ tracerProvider: provider })
+
+        const { jobId } = await runJob(client, 'simpleAction', 5)
+
+        const jobSpan = await waitForSpan(exporter, 'job:simple-action')
+        expect(jobSpan.attributes['duron.job.id']).toBe(jobId)
+        expect(jobSpan.attributes['duron.action.name']).toBe('simple-action')
+        expect(jobSpan.instrumentationScope.name).toBe('duron')
+        // Duron does not create a Resource: the span carries the application's Resource.
+        expect(jobSpan.resource.attributes['service.name']).toBe('app-service')
+        expect(parentSpanId(jobSpan)).toBeUndefined()
+      }),
+    { timeout: 60_000 },
   )
 
-  afterEach(async () => {
-    if (client) {
-      await client.stop()
-    }
-    if (deleteDb) {
-      await deleteDb()
-    }
-  })
+  it(
+    'keeps the parent/child hierarchy of job, steps, nested steps and handler spans',
+    () =>
+      withClients(async (createClient) => {
+        const { exporter, provider } = createAppTelemetry('app-service')
+        const client = await createClient({ tracerProvider: provider })
 
-  it('should export spans to external exporter', async () => {
-    const jobId = await client.runAction('simpleAction', { value: 5 })
-    await client.fetch()
+        const { job } = await runJob(client, 'stepAction', 7)
+        expect(job?.output).toEqual({ result: 14 })
 
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
+        const jobSpan = await waitForSpan(exporter, 'job:step-action')
+        const outer = await waitForSpan(exporter, 'step:outer')
+        const inner = await waitForSpan(exporter, 'step:inner')
+        const custom = await waitForSpan(exporter, 'custom-operation')
+        const library = await waitForSpan(exporter, 'library-operation')
 
-    // Wait a bit for async export
-    // Wait for spans to be exported (BatchSpanProcessor has a default 5s delay)
-    await new Promise((resolve) => setTimeout(resolve, 500))
+        const traceId = jobSpan.spanContext().traceId
+        for (const span of [outer, inner, custom, library]) {
+          expect(span.spanContext().traceId).toBe(traceId)
+        }
+        expect(parentSpanId(outer)).toBe(jobSpan.spanContext().spanId)
+        expect(parentSpanId(inner)).toBe(outer.spanContext().spanId)
+        expect(parentSpanId(custom)).toBe(outer.spanContext().spanId)
+        expect(parentSpanId(library)).toBe(outer.spanContext().spanId)
+        expect(custom.attributes['custom.input']).toBe(7)
+        expect(custom.attributes['custom.output']).toBe(28)
+      }),
+    { timeout: 60_000 },
+  )
 
-    const spans = exporter.getSpans()
-    expect(spans.length).toBeGreaterThanOrEqual(1)
+  it(
+    'keeps two clients with different providers isolated',
+    () =>
+      withClients(async (createClient) => {
+        const a = createAppTelemetry('service-a')
+        const b = createAppTelemetry('service-b')
+        const clientA = await createClient({ tracerProvider: a.provider })
+        const clientB = await createClient({ tracerProvider: b.provider })
 
-    // Find the job span
-    const jobSpan = spans.find((s) => s.name === 'job:simple-action')
-    expect(jobSpan).toBeDefined()
-    expect(jobSpan!.attributes['duron.job.id']).toBe(jobId)
-  })
+        const [jobA, jobB] = await Promise.all([
+          runJob(clientA, 'simpleAction', 1),
+          runJob(clientB, 'simpleAction', 2),
+        ])
 
-  it('should export step spans with proper hierarchy', async () => {
-    const jobId = await client.runAction('stepAction', { value: 7 })
-    await client.fetch()
+        const spanA = await waitForSpan(a.exporter, 'job:simple-action')
+        const spanB = await waitForSpan(b.exporter, 'job:simple-action')
+        expect(spanA.attributes['duron.job.id']).toBe(jobA.jobId)
+        expect(spanB.attributes['duron.job.id']).toBe(jobB.jobId)
+        expect(spanA.resource.attributes['service.name']).toBe('service-a')
+        expect(spanB.resource.attributes['service.name']).toBe('service-b')
 
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-
-    await new Promise((resolve) => setTimeout(resolve, 500))
-
-    const spans = exporter.getSpans()
-
-    const jobSpan = spans.find((s) => s.name === 'job:step-action')
-    const stepSpan = spans.find((s) => s.name === 'step:multiply')
-
-    expect(jobSpan).toBeDefined()
-    expect(stepSpan).toBeDefined()
-
-    // Step span should be a child of job span (same trace ID)
-    expect(stepSpan!.spanContext().traceId).toBe(jobSpan!.spanContext().traceId)
-    // The step span should have a different span ID than the job span
-    expect(stepSpan!.spanContext().spanId).not.toBe(jobSpan!.spanContext().spanId)
-  })
-
-  it('should export custom spans created via telemetry.startSpan()', async () => {
-    const jobId = await client.runAction('customSpanAction', { value: 5 })
-    await client.fetch()
-
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-
-    await new Promise((resolve) => setTimeout(resolve, 500))
-
-    const spans = exporter.getSpans()
-
-    const customSpan = spans.find((s) => s.name === 'custom-operation')
-    expect(customSpan).toBeDefined()
-    expect(customSpan!.attributes['custom.input']).toBe(5)
-    expect(customSpan!.attributes['custom.output']).toBe(20)
-  })
-
-  it('should still execute jobs successfully with external exporter', async () => {
-    const jobId = await client.runAction('simpleAction', { value: 10 })
-    await client.fetch()
-
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-    expect(job?.output).toEqual({ result: 20 })
-  })
+        const idsA = a.exporter.getFinishedSpans().map((s) => s.attributes['duron.job.id'])
+        const idsB = b.exporter.getFinishedSpans().map((s) => s.attributes['duron.job.id'])
+        expect(idsA).not.toContain(jobB.jobId)
+        expect(idsB).not.toContain(jobA.jobId)
+      }),
+    { timeout: 60_000 },
+  )
 })
 
-describe('OpenTelemetry - Multiple Exporters', () => {
-  let exporter1: InMemorySpanExporter
-  let exporter2: InMemorySpanExporter
-  let client: Client<
-    {
-      simpleAction: typeof simpleAction
-    },
-    Record<string, unknown>
-  >
-  let database: Adapter
-  let deleteDb: () => Promise<void>
+describe('OpenTelemetry without a telemetry option', () => {
+  it(
+    'produces no spans, even when the application registered a global provider',
+    () =>
+      withClients(async (createClient) => {
+        const global = createAppTelemetry('global-service')
+        trace.setGlobalTracerProvider(global.provider)
+        try {
+          const client = await createClient()
+          expect(client.tracer.startSpan('probe').isRecording()).toBe(false)
 
-  beforeEach(
-    async () => {
-      exporter1 = new InMemorySpanExporter()
-      exporter2 = new InMemorySpanExporter()
+          const { job } = await runJob(client, 'stepAction', 3)
+          expect(job?.output).toEqual({ result: 6 })
 
-      const adapterInstance = await pgliteFactory.create({})
-      database = adapterInstance.adapter
-      deleteDb = adapterInstance.deleteDb
-
-      client = new Client({
-        database,
-        actions: {
-          simpleAction,
-        },
-        telemetry: {
-          traceExporter: [exporter1, exporter2],
-          serviceName: 'duron-test-multi',
-          batchDelayMs: 100, // Fast flush for tests
-        },
-        syncPattern: false,
-        recoverJobsOnStart: false,
-        logger: 'error',
-      })
-
-      await client.start()
-    },
-    {
-      timeout: 60_000,
-    },
+          await global.provider.forceFlush()
+          expect(global.exporter.getFinishedSpans()).toEqual([])
+        } finally {
+          trace.disable()
+        }
+      }),
+    { timeout: 60_000 },
   )
-
-  afterEach(async () => {
-    if (client) {
-      await client.stop()
-    }
-    if (deleteDb) {
-      await deleteDb()
-    }
-  })
-
-  it('should export spans to all exporters', async () => {
-    const jobId = await client.runAction('simpleAction', { value: 5 })
-    await client.fetch()
-
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-
-    await new Promise((resolve) => setTimeout(resolve, 500))
-
-    // Both exporters should have received the spans
-    expect(exporter1.getSpans().length).toBeGreaterThanOrEqual(1)
-    expect(exporter2.getSpans().length).toBeGreaterThanOrEqual(1)
-
-    // Both should have the same job span
-    const span1 = exporter1.getSpans().find((s) => s.name === 'job:simple-action')
-    const span2 = exporter2.getSpans().find((s) => s.name === 'job:simple-action')
-    expect(span1).toBeDefined()
-    expect(span2).toBeDefined()
-  })
-})
-
-describe('OpenTelemetry - No Config', () => {
-  let client: Client<
-    {
-      simpleAction: typeof simpleAction
-    },
-    Record<string, unknown>
-  >
-  let database: Adapter
-  let deleteDb: () => Promise<void>
-
-  beforeEach(
-    async () => {
-      const adapterInstance = await pgliteFactory.create({})
-      database = adapterInstance.adapter
-      deleteDb = adapterInstance.deleteDb
-
-      // No telemetry config
-      client = new Client({
-        database,
-        actions: {
-          simpleAction,
-        },
-        syncPattern: false,
-        recoverJobsOnStart: false,
-        logger: 'error',
-      })
-
-      await client.start()
-    },
-    {
-      timeout: 60_000,
-    },
-  )
-
-  afterEach(async () => {
-    if (client) {
-      await client.stop()
-    }
-    if (deleteDb) {
-      await deleteDb()
-    }
-  })
-
-  it('should still have a tracer available (no-op)', () => {
-    expect(client.tracer).toBeDefined()
-  })
-
-  it('should execute jobs successfully without telemetry', async () => {
-    const jobId = await client.runAction('simpleAction', { value: 5 })
-    await client.fetch()
-
-    const job = await client.waitForJob(jobId)
-    expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-    expect(job?.output).toEqual({ result: 10 })
-  })
 })

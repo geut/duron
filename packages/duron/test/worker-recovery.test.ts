@@ -261,7 +261,7 @@ for (const factory of factories) {
     )
 
     it(
-      'without startup recovery no job is claimed until a recovery succeeds; a live job is never requeued (fault-injected)',
+      'a failing recovery does not block claiming; a live job is never requeued (fault-injected)',
       async () => {
         const instance = await factory.create()
         let client: Client<any, any> | null = null
@@ -290,28 +290,17 @@ for (const factory of factories) {
           const trace = traceCalls(instance.adapter, events)
           const injected = new Error('injected recovery failure')
           trace.failRecovery(injected)
-          const claims = () => events.filter((event) => event === 'fetch:start').length
           expect(await client.start()).toBe(true)
           const jobId = await client.runAction('gated', {})
 
-          // Every chain retries recovery after the cooldown and claims nothing.
-          await eventually(() => trace.recoveries() >= 3, 'failed recovery is retried', SHORT_MS)
-          await expect(client.fetch()).rejects.toBe(injected)
-          expect(claims()).toBe(0)
-          expect(runs).toBe(0)
-          expect(await status(instance.adapter, jobId)).toBe('created')
-
-          // Once one recovery succeeds, claiming proceeds.
-          trace.failRecovery(null)
-          await eventually(
-            () => runs === 1,
-            'the job is claimed after a successful recovery',
-            SHORT_MS,
-          )
+          // The failed recovery costs one cooldown; later turns claim before the next is due.
+          await eventually(() => runs === 1, 'the job is claimed despite failed recovery', SHORT_MS)
+          expect(trace.recoveries()).toBeGreaterThanOrEqual(1)
           const claimed = await instance.adapter.getJobById(jobId)
           expect(claimed).toMatchObject({ status: 'active', clientId: 'gated-worker' })
 
-          // Normal cadence: periodic recovery runs while the job is live and leaves it alone.
+          // Periodic recovery succeeds while the job is live and leaves it alone.
+          trace.failRecovery(null)
           const recoveriesWhileLive = trace.recoveries()
           await eventually(
             () => trace.recoveries() > recoveriesWhileLive + 1,
@@ -331,6 +320,173 @@ for (const factory of factories) {
           expect(trace.overlap).toBe(0)
         } finally {
           release.resolve()
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'periodic recovery requeues an own job whose final writes were rejected; it runs again (fault-injected)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        try {
+          let runs = 0
+          const action = defineAction()({
+            name: 'lost-completion',
+            handler: async () => {
+              runs++
+              return {}
+            },
+          })
+          client = new Client({
+            id: 'lost-completion-worker',
+            database: instance.adapter,
+            actions: { 'lost-completion': action },
+            syncPattern: 'pull',
+            pullInterval: 20,
+            // Defaults: startup recovery on. A short interval for the periodic rescue.
+            recoverJobsInterval: 150,
+            logger: 'silent',
+          })
+          // The first completion write rejects, and so does the failure write that follows it.
+          const complete = instance.adapter.completeJob.bind(instance.adapter)
+          const fail = instance.adapter.failJob.bind(instance.adapter)
+          let rejected = 0
+          instance.adapter.completeJob = async (options) => {
+            if (rejected++ === 0) throw new Error('injected completion write failure')
+            return complete(options)
+          }
+          let failRejected = 0
+          instance.adapter.failJob = async (options) => {
+            if (failRejected++ === 0) throw new Error('injected failure write failure')
+            return fail(options)
+          }
+          expect(await client.start()).toBe(true)
+          const jobId = await client.runAction('lost-completion', {})
+          await eventually(() => runs === 1 && failRejected === 1, 'both final writes rejected')
+          expect(await status(instance.adapter, jobId)).toBe('active')
+          await eventually(
+            async () => (await status(instance.adapter, jobId)) === 'completed',
+            'periodic recovery requeues the job and it runs again',
+          )
+          expect(runs).toBe(2)
+        } finally {
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'keeps a timed-out handler that still runs locally out of recovery until it settles (fault-injected)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const lingering = Promise.withResolvers<void>()
+        const events: Event[] = []
+        try {
+          let runs = 0
+          const action = defineAction()({
+            name: 'lingering',
+            expire: 100,
+            // Ignores abort: its raw promise outlives the timeout and the failure write.
+            handler: async () => {
+              runs++
+              await lingering.promise
+              return {}
+            },
+          })
+          client = new Client({
+            id: 'lingering-worker',
+            database: instance.adapter,
+            actions: { lingering: action },
+            syncPattern: 'pull',
+            pullInterval: 20,
+            recoverJobsInterval: 50,
+            logger: 'silent',
+          })
+          const trace = traceCalls(instance.adapter, events)
+          const fail = instance.adapter.failJob.bind(instance.adapter)
+          let rejected = 0
+          instance.adapter.failJob = async (options) => {
+            rejected++
+            if (rejected === 1) throw new Error('injected failure write failure')
+            return fail(options)
+          }
+          expect(await client.start()).toBe(true)
+          const jobId = await client.runAction('lingering', {})
+          await eventually(() => rejected === 1, 'the timeout failure write rejected')
+          // Expired and left active by the rejected write, but its handler still runs here.
+          const recoveries = trace.recoveries()
+          await eventually(
+            () => trace.recoveries() > recoveries + 2,
+            'several recoveries while the handler lingers',
+          )
+          expect(await status(instance.adapter, jobId)).toBe('active')
+          expect(runs).toBe(1)
+          lingering.resolve()
+          await eventually(
+            async () => (await status(instance.adapter, jobId)) === 'failed',
+            'once settled, recovery archives the expired job as failed',
+          )
+          expect(runs).toBe(1)
+        } finally {
+          lingering.resolve()
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'frequent recovery during a burst never requeues a job this Client holds (public-only)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const events: Event[] = []
+        try {
+          const runs = new Map<string, number>()
+          const action = defineAction()({
+            name: 'burst-recovery',
+            handler: async (ctx) => {
+              runs.set(ctx.jobId, (runs.get(ctx.jobId) ?? 0) + 1)
+              await Bun.sleep(15)
+              return {}
+            },
+          })
+          client = new Client({
+            id: 'burst-recovery-worker',
+            database: instance.adapter,
+            actions: { 'burst-recovery': action },
+            syncPattern: 'hybrid',
+            pullInterval: 60_000,
+            batchSize: 5,
+            recoverJobsInterval: 1,
+            logger: 'silent',
+          })
+          const trace = traceCalls(instance.adapter, events)
+          expect(await client.start()).toBe(true)
+          const before = trace.recoveries()
+          const ids = await Promise.all(
+            Array.from({ length: 40 }, () => client!.runAction('burst-recovery', {})),
+          )
+          await eventually(
+            async () =>
+              (await Promise.all(ids.map((id) => status(instance.adapter, id)))).every(
+                (value) => value === 'completed',
+              ),
+            'the whole burst completes',
+          )
+          // A recovery ran before nearly every claim, while held jobs were queued or running.
+          expect(trace.recoveries() - before).toBeGreaterThan(5)
+          expect(ids.every((id) => runs.get(id) === 1)).toBe(true)
+          expect(trace.overlap).toBe(0)
+        } finally {
           await client?.stop().catch(() => undefined)
           await instance.deleteDb()
         }

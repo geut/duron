@@ -1115,7 +1115,7 @@ for (const factory of factories) {
     )
 
     it(
-      'skips the claim after a background recovery failure and recovers again before the first claim (fault-injected)',
+      'skips the claim after a background recovery failure, then claims without waiting for a recovery success (fault-injected)',
       async () => {
         const instance = await factory.create()
         let client: Client<any, any> | null = null
@@ -1149,13 +1149,13 @@ for (const factory of factories) {
           await eventually(() => recoveries === 1, 'unanchored first turn recovers')
           await Bun.sleep(50)
           expect(calls).toHaveLength(0)
-          // Until a recovery succeeds, every turn recovers first; only then does it claim.
+          // After the cooldown a later turn claims; the failed attempt anchors the interval,
+          // so no recovery runs before it (recovery no longer gates claiming).
           await eventually(() => calls.length >= 1, 'a later turn claims')
-          expect(firstClaim.recoveries).toBe(2)
-          // After that success the normal cadence applies: later turns do not recover.
+          expect(firstClaim.recoveries).toBe(1)
           await Bun.sleep(250)
           expect(calls.length).toBeGreaterThan(1)
-          expect(recoveries).toBe(2)
+          expect(recoveries).toBe(1)
           const failures = logs.discovery()
           expect(failures).toHaveLength(1)
           expect(failures[0]!['stage']).toBe('recovery')

@@ -83,11 +83,13 @@ const notAccepting = () => new Error('Lifecycle is not accepting work')
  * - Automatic claims use only the room left under a Client-wide ceiling of B outstanding
  *   local claims (claimed, queued, running and finalizing work, plus reservations). Manual
  *   calls keep their own batch and returned jobs and may exceed B.
- * - Due recovery runs in the next chain even while local jobs are running (the adapter never
- *   requeues this worker's own jobs after its first successful recovery), then that chain
- *   claims as usual. Its interval is measured monotonically from startup recovery success or
- *   any attempt's settlement. Until one recovery has succeeded (startup or periodic), every
- *   chain recovers first, so nothing is claimed while the adapter still includes its own id.
+ * - Due recovery runs in the next chain even while local jobs are running, then that chain
+ *   claims as usual. Recovery skips every job the Client holds locally (the `recover`
+ *   callback passes them) and rescues the Client's other own active jobs; no claim of this
+ *   coordinator is in flight during it. Its interval is measured monotonically from startup
+ *   recovery success or any attempt's settlement; without one, the first chain recovers. A
+ *   failed recovery costs that chain's claim and one cooldown, but does not block later
+ *   claims until the next recovery is due.
  * - Any chain failure applies one effective pullInterval cooldown to all triggers.
  * - Direct Adapter calls (including via client.database) are outside this coordinator.
  */
@@ -102,7 +104,6 @@ export class WorkerDiscovery {
   #stopped = false
   #cooldownUntil = -Infinity
   #recoveredAt = -Infinity
-  #recoverySucceeded = false
   #reserved = 0
   #local = new Set<Promise<void>>()
   #tick: ReturnType<typeof setTimeout> | null = null
@@ -117,7 +118,6 @@ export class WorkerDiscovery {
   /** Successful startup recovery anchors the next periodic recovery interval. */
   anchorRecovery(): void {
     this.#recoveredAt = monotonicMs()
-    this.#recoverySucceeded = true
   }
 
   /** Admit discovery after the Client is running: one immediate pass, then periodic safety. */
@@ -194,7 +194,7 @@ export class WorkerDiscovery {
 
   #recoveryDue(now: number): boolean {
     const interval = this.#options.recoverJobsInterval
-    return interval > 0 && (!this.#recoverySucceeded || now - this.#recoveredAt > interval)
+    return interval > 0 && now - this.#recoveredAt > interval
   }
 
   #pump(): void {
@@ -243,7 +243,6 @@ export class WorkerDiscovery {
       if (recover) {
         try {
           await this.#options.recover()
-          this.#recoverySucceeded = true
         } finally {
           this.#recoveredAt = monotonicMs()
         }

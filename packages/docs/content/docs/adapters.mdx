@@ -96,7 +96,7 @@ Observed session loss, uncertain/malformed coordination results, or false/reject
 - Another fault, such as rejected credentials (`28P01`) or a configuration error, is logged as an error on every attempt. The attempts continue, because the credentials can be restored.
 - A bootstrap result that does not prove the backend identity (malformed, or a reservation on another backend) retires scheduling, as on the first client.
 
-A replacement that fails during a stop is reported as an error: no later tick retries it, and the fault can be the stop's own close of the client.
+A retirement during a stop is reported as an error, also the loss of an established session or a failed replacement: no later tick replaces the client, and the fault can be the stop's own close of the client.
 
 A bootstrap failure of the first client, an uncertain or malformed coordination result, a false or rejected unlock, or a failed close keeps scheduling retired until the adapter restarts. Each replaced client is closed and released, so repeated losses do not accumulate clients. PGLite instead coordinates locally on its existing engine: a coordination fault retires scheduling without closing that shared engine until normal adapter shutdown. This is not an independent-engine or multiprocess isolation guarantee.
 

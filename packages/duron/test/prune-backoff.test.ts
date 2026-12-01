@@ -15,6 +15,8 @@ const config = { olderThan: new Date('2099-01-01'), intervalMs: interval }
 interface Internals {
   pruneClock: () => number
   pruneRunning: boolean
+  /** The due time of the next replacement attempt, once a tick recorded it (0 before). */
+  pruneReplaceAt: number
   _pruneTick: (config: { olderThan: Date; intervalMs: number }) => Promise<void>
 }
 
@@ -53,11 +55,14 @@ for (const failure of ['throws', 'resolves false after its retirement'] as const
       while (internals.pruneRunning || attempts.length === 0) await Bun.sleep(1)
       const ticks: number[] = []
       for (let tick = 1; tick <= 8; tick++) {
-        // A tick more than half an interval before the due time does not retry.
-        now = tick * interval - interval / 2 - 10
         const before = attempts.length
-        await internals._pruneTick(config)
-        expect(attempts.length).toBe(before)
+        // A tick more than half an interval before the due time does not retry. Only once a
+        // tick recorded the due time: a probe that recorded it would move it with the tick.
+        if (internals.pruneReplaceAt !== 0) {
+          now = tick * interval - interval / 2 - 10
+          await internals._pruneTick(config)
+          expect(attempts.length).toBe(before)
+        }
         // Each tick fires one millisecond early.
         now = tick * interval - 1
         await internals._pruneTick(config)

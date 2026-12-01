@@ -99,8 +99,9 @@ for (const factory of factories) {
           expect(elapsed).toBeLessThan(15_000)
           // Claim traffic stays about one claim per freed slot, not a busy loop...
           expect(fetches.calls).toBeLessThan(jobs * 2)
-          // ...and stops once the queue is empty.
-          await Bun.sleep(200)
+          // ...and stops once the queue is empty. The bounded tail of empty-claim retries ends
+          // within about 300 ms (10-50 ms, then 50-250 ms), so settle past it first.
+          await Bun.sleep(500)
           const settled = fetches.calls
           await Bun.sleep(300)
           expect(fetches.calls).toBe(settled)

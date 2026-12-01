@@ -123,10 +123,12 @@ Workflow `.github/workflows/test.yml` runs: `bun install` → `typecheck` → `l
 
 ## Telemetry
 
-Configured on the Duron client:
+Duron depends only on `@opentelemetry/api` (peer dependency `^1.9.0`). The application owns the SDK.
 
-- `telemetry: { traceExporter }` → export to OTel backends
-- No config → disabled
+- `telemetry: { tracerProvider }` → Duron gets its tracer with `tracerProvider.getTracer('duron')`. The application creates the provider (Resource, span processors, exporters) and shuts it down.
+- No config → disabled (no-op tracer; the global tracer provider is not used)
+- Duron does not create a Resource and does not register, flush or shut down the provider.
+- Tests use `@opentelemetry/sdk-trace` 3 (`TracerProvider` + `InMemorySpanExporter`) as dev dependencies only.
 
 ## Key Files
 
@@ -137,5 +139,5 @@ Configured on the Duron client:
 | `packages/duron/src/server.ts`                    | REST API server               |
 | `packages/duron/src/step-manager.ts`              | Step execution & nested steps |
 | `packages/duron/src/adapters/adapter.ts`          | Base adapter                  |
-| `packages/duron/src/telemetry/`                   | Telemetry adapters            |
+| `packages/duron/src/action-job.ts`                | Job spans (OTel)              |
 | `packages/duron-dashboard/src/DuronDashboard.tsx` | Dashboard root                |

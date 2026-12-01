@@ -6,19 +6,21 @@ A powerful, type-safe job queue system for Node.js and Bun.js. Duron provides a 
 
 ```bash
 # Using bun
-bun add duron postgres drizzle-orm@rc
+bun add duron postgres drizzle-orm@rc @opentelemetry/api
 
 # Using npm
-npm install duron postgres drizzle-orm@rc
+npm install duron postgres drizzle-orm@rc @opentelemetry/api
 
 # Using pnpm
-pnpm add duron postgres drizzle-orm@rc
+pnpm add duron postgres drizzle-orm@rc @opentelemetry/api
 
 # Using yarn
-yarn add duron postgres drizzle-orm@rc
+yarn add duron postgres drizzle-orm@rc @opentelemetry/api
 ```
 
 Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0, on PostgreSQL 16 and 19, and with PGlite 0.6.1. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
+
+`@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](https://duron.dev/docs/telemetry).
 
 ## Quick Start
 

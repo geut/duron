@@ -81,11 +81,6 @@
     "typecheck": "bun check --no-script"
   },
   "dependencies": {
-    "@opentelemetry/api": ">=1.9.0 <1.10.0",
-    "@opentelemetry/resources": "^2.12.1",
-    "@opentelemetry/sdk-trace-base": "^2.12.1",
-    "@opentelemetry/sdk-trace-node": "^2.12.1",
-    "@opentelemetry/semantic-conventions": "^1.45.0",
     "@standard-schema/spec": "^1.1.0",
     "@standard-schema/utils": "^0.3.0",
     "elysia": "^1.4.32",
@@ -96,6 +91,9 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.1",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/resources": "^3.1.1",
+    "@opentelemetry/sdk-trace": "^3.1.1",
     "@types/bun": "latest",
     "@types/node": "^26.6.11",
     "drizzle-kit": "1.0.0-rc.6",
@@ -106,6 +104,7 @@
   },
   "peerDependencies": {
     "@electric-sql/pglite": "^0.5.17 || ^0.6.0",
+    "@opentelemetry/api": "^1.9.0",
     "drizzle-orm": "1.0.0-rc.6 || ^1.0.0",
     "postgres": "^4.1.1"
   },

@@ -1,12 +1,9 @@
-import { type Span, type Tracer, trace } from '@opentelemetry/api'
-import { resourceFromAttributes } from '@opentelemetry/resources'
 import {
-  BatchSpanProcessor,
-  type SpanExporter,
-  type SpanProcessor,
-} from '@opentelemetry/sdk-trace-base'
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
-import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions'
+  ProxyTracerProvider,
+  type Span,
+  type Tracer,
+  type TracerProvider,
+} from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import pino, { type Logger } from 'pino'
 import * as z from 'zod/mini'
@@ -101,27 +98,59 @@ export interface TelemetryContext {
 
 /**
  * Telemetry configuration options.
- * Uses OpenTelemetry SDK for tracing.
+ *
+ * Duron depends only on `@opentelemetry/api`. The application owns the
+ * OpenTelemetry SDK: it creates the tracer provider (with its own Resource,
+ * span processors and exporters) and passes it here.
  */
 export interface TelemetryOptions {
   /**
-   * Span exporter(s) to send completed spans to an external OTel collector.
-   * Accepts a single exporter or an array of exporters.
-   * Each exporter is wrapped in a BatchSpanProcessor.
+   * The OpenTelemetry tracer provider that Duron uses to create its spans.
+   * Duron gets its tracer with `tracerProvider.getTracer('duron')`.
+   * Duron does not register this provider globally, and it does not
+   * flush or shut it down: the application controls its lifecycle.
    */
-  traceExporter?: SpanExporter | SpanExporter[]
+  tracerProvider: TracerProvider
+}
 
-  /**
-   * Service name for OpenTelemetry resource.
-   * @default 'duron'
-   */
-  serviceName?: string
+const TRACER_NAME = 'duron'
 
-  /**
-   * Delay in milliseconds between batch exports.
-   * @default 5000
-   */
-  batchDelayMs?: number
+const REMOVED_TELEMETRY_OPTIONS = ['traceExporter', 'serviceName', 'batchDelayMs'] as const
+
+/**
+ * Reject a telemetry option that would otherwise disable tracing without a
+ * notice, for example an un-migrated `{ traceExporter }` config from an
+ * untyped caller.
+ */
+function assertTelemetryOptions(telemetry: unknown): TelemetryOptions | undefined {
+  if (telemetry === undefined || telemetry === null) {
+    return undefined
+  }
+  const removed =
+    typeof telemetry === 'object' ? REMOVED_TELEMETRY_OPTIONS.filter((key) => key in telemetry) : []
+  const tracerProvider =
+    typeof telemetry === 'object'
+      ? (telemetry as { tracerProvider?: unknown }).tracerProvider
+      : null
+  const valid =
+    removed.length === 0 &&
+    (typeof tracerProvider === 'object' || typeof tracerProvider === 'function') &&
+    tracerProvider !== null &&
+    typeof (tracerProvider as { getTracer?: unknown }).getTracer === 'function'
+  if (valid) {
+    return telemetry as TelemetryOptions
+  }
+  const removedText =
+    removed.length > 0
+      ? ` The removed option(s) ${removed.join(', ')} are no longer supported.`
+      : ''
+  throw new TypeError(
+    'Duron: the telemetry option requires telemetry.tracerProvider, an OpenTelemetry ' +
+      `TracerProvider created by your application.${removedText} Create a TracerProvider ` +
+      'with your exporter and Resource, then pass telemetry: { tracerProvider }, or remove ' +
+      'the telemetry option to disable tracing. See ' +
+      'https://duron-docs.pages.dev/docs/telemetry#migration-from-traceexporter',
+  )
 }
 
 /**
@@ -343,15 +372,16 @@ export interface ClientOptions<
 
   /**
    * Optional telemetry configuration for observability.
-   * Uses OpenTelemetry SDK for tracing.
+   * Without this option, telemetry is disabled: Duron uses a no-op tracer and
+   * does not fall back to the global OpenTelemetry tracer provider.
    *
    * @example
    * ```typescript
-   * // Export to external systems (e.g., OTLP)
-   * telemetry: { traceExporter: new OTLPTraceExporter() }
-   *
-   * // Multiple exporters
-   * telemetry: { traceExporter: [new OTLPTraceExporter(), myCustomExporter] }
+   * const provider = new TracerProvider({
+   *   resource: resourceFromAttributes({ 'service.name': 'my-service' }),
+   *   spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
+   * })
+   * telemetry: { tracerProvider: provider }
    * ```
    */
   telemetry?: TelemetryOptions
@@ -404,6 +434,7 @@ export class Client<
    * @param options - Configuration options for the client
    */
   constructor(options: ClientOptions<TActions, TVariables>) {
+    const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
     this.#database = options.database
@@ -447,49 +478,11 @@ export class Client<
         this.start === Client.prototype.start,
     )
 
-    // Initialize OpenTelemetry TracerProvider if telemetry options are provided
-    // Get tracer from our provider if configured, otherwise use global no-op tracer
-    // This keeps telemetry scoped to this client instance rather than globally registered
-    this.#tracer = trace.getTracer('duron')
-
-    // Initialize telemetry if traceExporter is provided
-    if (options.telemetry) {
-      this.#initTelemetry(options.telemetry)
-    }
-  }
-
-  /**
-   * Initialize OpenTelemetry TracerProvider with configured processors.
-   */
-  #initTelemetry(options: TelemetryOptions): void {
-    const serviceName = options.serviceName ?? 'duron'
-    const processors: SpanProcessor[] = []
-
-    // Add trace exporter(s) wrapped in BatchSpanProcessor
-    if (options.traceExporter) {
-      const exporters = Array.isArray(options.traceExporter)
-        ? options.traceExporter
-        : [options.traceExporter]
-      for (const exporter of exporters) {
-        processors.push(
-          new BatchSpanProcessor(exporter, {
-            scheduledDelayMillis: options.batchDelayMs ?? 5000,
-          }),
-        )
-      }
-    }
-
-    // Only create TracerProvider if we have processors
-    if (processors.length > 0) {
-      const provider = new NodeTracerProvider({
-        resource: resourceFromAttributes({
-          [ATTR_SERVICE_NAME]: serviceName,
-        }),
-        spanProcessors: processors,
-      })
-      // Rebind the tracer to use the configured provider
-      this.#tracer = provider.getTracer('duron')
-    }
+    // Telemetry is scoped to this client: the tracer comes from the provider the
+    // application passed in. Without one, a ProxyTracerProvider with no delegate
+    // gives a no-op tracer. It never reads the global tracer provider.
+    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
   }
 
   #normalizeLogger(
@@ -516,7 +509,7 @@ export class Client<
 
   /**
    * Get the OpenTelemetry tracer for creating custom spans.
-   * Always returns a tracer - it's a no-op tracer when no SDK is configured.
+   * Always returns a tracer - it's a no-op tracer when no `telemetry.tracerProvider` is configured.
    */
   get tracer(): Tracer {
     return this.#tracer

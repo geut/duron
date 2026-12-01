@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. The `traceExporter` configuration and the OpenTelemetry SDK dependencies described here are superseded by [ADR 0002](0002-opentelemetry-api-only.md).
 
 ## Date
 

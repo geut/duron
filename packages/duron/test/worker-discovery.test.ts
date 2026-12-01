@@ -566,10 +566,11 @@ for (const factory of factories) {
             fetch.releaseNext()
             await eventually(() => fetch.batches.length === 2, 'one follow-up')
             fetch.releaseAll()
-            await Bun.sleep(200)
-            // Both claims return empty (not full). The empty hinted claim is retried once after
-            // 10–50 ms (peers' claims could have held the rows); its empty retry ends it.
-            expect(fetch.batches).toEqual([4, followUp, followUp])
+            await Bun.sleep(600)
+            // Both claims return empty (not full). The empty hinted claim is retried after
+            // 10–50 ms and once more after 50–250 ms (peers' claims could have held the rows);
+            // a third empty claim in a row ends it.
+            expect(fetch.batches).toEqual([4, followUp, followUp, followUp])
             expect(fetch.maxActive).toBe(1)
           } finally {
             fetch.releaseAll()
@@ -623,6 +624,55 @@ for (const factory of factories) {
           expect(fetch.batches).toEqual([4, 1, 1, 2])
           fetch.releaseAll()
           expect(await stopping).toBe(true)
+        } finally {
+          fetch.releaseAll()
+          await closeInstance(client, instance)
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'a new hint allows the empty-claim retries again after a burst used them up (held)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const fetch = holdFetch(instance.adapter)
+        // One hint whose claim is held, then two more hints merged behind it; every claim is
+        // released in turn and returns nothing (the hinted jobs do not exist).
+        const burst = async (ids: [string, string, string], claims: number) => {
+          instance.adapter.emit('job-available', { jobId: ids[0] })
+          await eventually(() => fetch.held === 1, 'the claim for one hint is held')
+          instance.adapter.emit('job-available', { jobId: ids[1] })
+          instance.adapter.emit('job-available', { jobId: ids[2] })
+          for (let i = 0; i < claims; i++) {
+            await eventually(() => fetch.held === 1, `claim ${i + 1} is held`)
+            fetch.releaseNext()
+          }
+          await eventually(() => fetch.active === 0, 'the burst settles')
+          await Bun.sleep(400)
+        }
+        try {
+          const action = defineAction()({ name: 'hinted', handler: async () => ({}) })
+          client = new Client({
+            database: instance.adapter,
+            actions: { hinted: action },
+            syncPattern: 'push',
+            pullInterval: 60_000,
+            batchSize: 4,
+            recoverJobsOnStart: false,
+            logger: 'silent',
+          })
+          expect(await client.start()).toBe(true)
+          await eventually(() => fetch.held === 1, 'startup pass is held')
+          fetch.releaseNext()
+          await eventually(() => fetch.active === 0, 'startup pass settles')
+          // The claim for two hints is empty: two retries, the third empty claim ends it.
+          await burst(['a', 'b', 'c'], 4)
+          expect(fetch.batches).toEqual([4, 1, 2, 2, 2])
+          // A later burst gets its own retries.
+          await burst(['d', 'e', 'f'], 4)
+          expect(fetch.batches).toEqual([4, 1, 2, 2, 2, 1, 2, 2, 2])
         } finally {
           fetch.releaseAll()
           await closeInstance(client, instance)

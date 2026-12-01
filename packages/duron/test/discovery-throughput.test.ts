@@ -110,6 +110,60 @@ for (const factory of factories) {
         }
       }, 40_000)
     }
+
+    // The claims that got jobs covered their own hints, and the claims for the other hints
+    // came back empty because the group was full: the settling jobs must still look again.
+    for (const [limit, creation, handlerMs] of [
+      [1, 'burst', 200],
+      [3, 'sequential', 300],
+    ] as const) {
+      it(`drains a small group-limited ${creation} (limit ${limit}, ${handlerMs} ms jobs) without the periodic tick`, async () => {
+        const instance = await factory.create()
+        const jobs = 12
+        let client: Client<any, any> | null = null
+        let done = 0
+        const action = defineAction()({
+          name: 'small-group',
+          groups: { groupKey: async () => 'small', concurrency: async () => limit },
+          handler: async () => {
+            await Bun.sleep(handlerMs)
+            done++
+            return {}
+          },
+        })
+        try {
+          client = new Client({
+            database: instance.adapter,
+            actions: { 'small-group': action },
+            syncPattern: 'hybrid',
+            pullInterval: PULL_INTERVAL,
+            recoverJobsOnStart: false,
+            recoverJobsInterval: 0,
+            logger: 'silent',
+          })
+          expect(await client.start()).toBe(true)
+          await Bun.sleep(100)
+          const begun = performance.now()
+          if (creation === 'burst') {
+            await Promise.all(
+              Array.from({ length: jobs }, () => client!.runAction('small-group', {})),
+            )
+          } else {
+            for (let i = 0; i < jobs; i++) await client.runAction('small-group', {})
+          }
+          await until(() => done === jobs, 30_000)
+          const elapsed = performance.now() - begun
+          expect(done).toBe(jobs)
+          // Handler speed is jobs / limit * handlerMs (2.4 s and 1.2 s); a wait for the
+          // periodic tick adds about PULL_INTERVAL.
+          const ideal = (jobs / limit) * handlerMs
+          expect(elapsed).toBeLessThan(ideal + PULL_INTERVAL / 2)
+        } finally {
+          await client?.stop().catch(() => undefined)
+          await instance.deleteDb()
+        }
+      }, 40_000)
+    }
   })
 }
 

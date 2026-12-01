@@ -68,9 +68,15 @@ function monotonicMs(): number {
 
 const notAccepting = () => new Error('Lifecycle is not accepting work')
 
-/** Delay of a follow-up after a short claim: 10–50 ms, random so peers do not align. */
-function shortClaimDelay(): number {
-  return 10 + Math.floor(Math.random() * 41)
+/** Empty claims in a row that are followed up (see `WorkerDiscovery`). */
+const EMPTY_CLAIM_RETRIES = 2
+
+/**
+ * Delay of a follow-up after a short claim, random so peers do not align: 10–50 ms, and
+ * five times as long for each empty claim already followed up in a row (50–250 ms).
+ */
+function shortClaimDelay(emptyRetries: number): number {
+  return (10 + Math.floor(Math.random() * 41)) * 5 ** emptyRetries
 }
 
 /**
@@ -90,14 +96,19 @@ function shortClaimDelay(): number {
  *   eligible row it sees (SKIP LOCKED) until it commits, so a concurrent claim can even
  *   return nothing. One follow-up for the rest of the demand is queued after a random
  *   10–50 ms delay, once those claims have committed. After a claim that returned nothing,
- *   this happens only once in a row and only for more than one uncovered hint (a lone hint
- *   that a peer won is not retried); a second empty claim in a row ends it, so an empty
- *   queue is never polled.
- * - A job from a claim that did not cover its demand requests discovery again when it
- *   settles locally (unbounded demand, coalesced; trigger `settled`): its settlement can free
- *   a slot of its SQL group (or local room), so a group-limited backlog drains at handler
- *   speed instead of at L jobs per pullInterval. Jobs of a claim that covered its demand
- *   (one job for one hint) do not, so sparse traffic costs no extra claims.
+ *   this happens only for more than one uncovered hint (a lone hint that a peer won is not
+ *   retried) and at most twice in a row, the second time after 50–250 ms (a peer's next
+ *   small claim can lock the rest again); a third empty claim in a row ends it, so an empty
+ *   queue is never polled. A claim that returns jobs, or a new hint, resets the count.
+ * - Demand becomes unbounded once a settlement or a periodic check merges into it; from then
+ *   on only settlement wakes, not short-claim follow-ups, look for the rest.
+ * - A local job requests discovery again when it settles (unbounded demand, coalesced;
+ *   trigger `settled`) if its own claim did not cover its demand, or while the last
+ *   automatic claim left demand uncovered (`#uncovered`): its settlement can free a slot of
+ *   its SQL group (or local room), so a backlog behind a group that this Client's jobs fill
+ *   drains at handler speed instead of at L jobs per pullInterval. A covered claim, or an
+ *   unbounded claim that found nothing, clears `#uncovered`, so sparse traffic costs at most
+ *   one extra claim (after a hint that a peer won).
  * - Automatic claims use only the room left under a Client-wide ceiling of B outstanding
  *   local claims (claimed, queued, running and finalizing work, plus reservations). Manual
  *   calls keep their own batch and returned jobs and may exceed B.
@@ -126,8 +137,18 @@ export class WorkerDiscovery {
   #local = new Set<Promise<void>>()
   #tick: ReturnType<typeof setTimeout> | null = null
   #wake: ReturnType<typeof setTimeout> | null = null
-  /** An empty claim was already followed up; the next empty claim ends the follow-ups. */
-  #emptyFollowedUp = false
+  /**
+   * Empty claims in a row already followed up; at EMPTY_CLAIM_RETRIES the next empty claim
+   * ends the follow-ups. A claim that returns jobs, or a new hint (a new created job), resets
+   * it.
+   */
+  #emptyRetries = 0
+  /**
+   * The last automatic claim that decided it left demand uncovered (fewer jobs than its
+   * demand). Cleared by a claim that covered its demand or an unbounded claim that returned
+   * nothing. While set, every local settlement wakes discovery (see `#track`).
+   */
+  #uncovered = false
   /** The pending follow-up of short claims (see `#followShortClaim`). */
   #shortFollowUp: {
     timer: ReturnType<typeof setTimeout>
@@ -160,6 +181,8 @@ export class WorkerDiscovery {
   /** Merge automatic demand. Each hint adds one job; startup/periodic make it unbounded. */
   request(trigger: DiscoveryTrigger): void {
     if (!this.#options.automatic || this.#stopped || !this.#options.lifecycle.accepting) return
+    // A hint is a new created job: its empty claim may be followed up again.
+    if (trigger === 'hint') this.#emptyRetries = 0
     this.#mergeAutomatic(trigger === 'hint' ? 1 : Infinity, [trigger])
     this.#pump()
   }
@@ -304,6 +327,13 @@ export class WorkerDiscovery {
       // claimable work behind SQL group limits or local room: its jobs wake discovery when
       // they settle.
       const wake = got < (request.kind === 'manual' ? request.batch : request.demand)
+      if (request.kind === 'automatic') {
+        // Hinted jobs this claim did not get may wait behind a full SQL group, even when the
+        // claim that got the local jobs covered its own hints: then every local settlement
+        // must look again. A covered claim, or an unbounded claim that found nothing, clears
+        // it (a backlog of unknown size is gone).
+        this.#uncovered = got < request.demand && (got > 0 || Number.isFinite(request.demand))
+      }
       try {
         if (!this.#stopped && this.#options.lifecycle.accepting) {
           for (const job of claimed.jobs) this.#track(claimed.dispatch(job), wake)
@@ -322,14 +352,14 @@ export class WorkerDiscovery {
         this.#mergeAutomatic(request.demand - batch, request.triggers)
       } else if (Number.isFinite(request.demand) && request.demand > got) {
         if (got > 0) {
-          this.#emptyFollowedUp = false
+          this.#emptyRetries = 0
           this.#followShortClaim(request.demand - got, request.triggers)
-        } else if (!this.#emptyFollowedUp && request.demand > 1) {
-          this.#emptyFollowedUp = true
+        } else if (this.#emptyRetries < EMPTY_CLAIM_RETRIES && request.demand > 1) {
           this.#followShortClaim(request.demand, request.triggers)
+          this.#emptyRetries++
         }
       } else if (got > 0) {
-        this.#emptyFollowedUp = false
+        this.#emptyRetries = 0
       }
     } catch (error) {
       this.#cooldownUntil = monotonicMs() + this.#interval
@@ -374,7 +404,7 @@ export class WorkerDiscovery {
         if (!this.#open) return
         this.#mergeAutomatic(followUp.demand, followUp.triggers)
         this.#pump()
-      }, shortClaimDelay()),
+      }, shortClaimDelay(this.#emptyRetries)),
     }
     this.#shortFollowUp = followUp
   }
@@ -384,7 +414,7 @@ export class WorkerDiscovery {
     void settlement.finally(() => {
       this.#local.delete(settlement)
       // The settlement can free a slot of the job's SQL group: look for more work.
-      if (wake && this.#options.automatic && this.#open) {
+      if ((wake || this.#uncovered) && this.#options.automatic && this.#open) {
         this.#mergeAutomatic(Infinity, ['settled'])
       }
       this.#pump()

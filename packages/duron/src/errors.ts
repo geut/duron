@@ -7,6 +7,8 @@ export const ERROR_CODES = {
   STEP_TIMEOUT: 'STEP_TIMEOUT',
   ACTION_CANCEL: 'ACTION_CANCEL',
   UNHANDLED_CHILD_STEPS: 'UNHANDLED_CHILD_STEPS',
+  WAIT_READ_TIMEOUT: 'WAIT_READ_TIMEOUT',
+  WAIT_READ_FAILED: 'WAIT_READ_FAILED',
 } as const
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]
@@ -260,6 +262,32 @@ export class UnhandledChildStepsError extends NonRetriableError {
       },
     )
     this.pendingCount = pendingCount
+  }
+}
+
+/**
+ * Thrown by `runActionAndWait` when its first wait read did not finish within
+ * `waitReadTimeout`. The job may exist and keep running; only the caller's read gave up.
+ */
+export class WaitReadTimeoutError extends DuronError {
+  public override readonly code = ERROR_CODES.WAIT_READ_TIMEOUT
+
+  constructor(jobId: string, timeoutMs: number) {
+    super(`Wait read for job "${jobId}" did not finish within ${timeoutMs}ms (waitReadTimeout)`, {
+      metadata: { jobId },
+    })
+  }
+}
+
+/**
+ * Thrown by `runActionAndWait` when its first wait read failed (its `cause` is the read
+ * error). The job may exist and keep running; only the caller's read failed.
+ */
+export class WaitReadFailedError extends DuronError {
+  public override readonly code = ERROR_CODES.WAIT_READ_FAILED
+
+  constructor(jobId: string, options: { cause: unknown }) {
+    super(`Wait read for job "${jobId}" failed`, { cause: options.cause, metadata: { jobId } })
   }
 }
 

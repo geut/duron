@@ -118,7 +118,7 @@ function runCancelStorageTests(factory: AdapterFactory) {
       })
     })
 
-    it('TT-false: a false time travel restoring a cancelled job keeps cancelJobStep for a legacy active step', async () => {
+    it('TT-false: a false time travel rolls back and leaves the cancelled job and its legacy active step archived', async () => {
       await withAdapter(async (adapter) => {
         const jobId = await createClaimedJob(adapter)
         const s1 = (await createStep(adapter, jobId, 's1'))!
@@ -132,11 +132,15 @@ function runCancelStorageTests(factory: AdapterFactory) {
 
         expect(await adapter.timeTravelJob({ jobId, stepId: crypto.randomUUID() })).toBe(false)
 
+        // Nothing was restored: the job and its step stay archived and read-only.
         expect((await adapter.getJobById(jobId))?.status).toBe('cancelled')
         expect(await stepStatuses(adapter, jobId)).toEqual({ [s1.id]: 'active' })
         expect(await createStep(adapter, jobId, 's2')).toBeNull()
         expect(await adapter.completeJobStep({ stepId: s1.id, output: 1 })).toBe(false)
-        expect(await adapter.cancelJobStep({ stepId: s1.id })).toBe(true)
+        expect(await adapter.cancelJobStep({ stepId: s1.id })).toBe(false)
+        // A time travel to an existing step still restores it.
+        expect(await adapter.timeTravelJob({ jobId, stepId: s1.id })).toBe(true)
+        expect((await adapter.getJobById(jobId))?.status).toBe('created')
       })
     })
   })

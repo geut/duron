@@ -19,6 +19,12 @@ import { serializeError } from '../src/errors.js'
 import { type Adapter, type AdapterFactory, pgliteFactory, postgresFactory } from './adapters.js'
 import { expectToBeDefined } from './asserts.js'
 
+// Rows of a db.execute result (postgres.js returns the array, PGlite a { rows } object).
+function rowsOf(result: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(result)
+    ? [...result]
+    : (result as { rows: Array<Record<string, unknown>> }).rows
+}
 function runAdapterTests(adapterFactory: AdapterFactory) {
   describe(`Adapter Tests with ${adapterFactory.name}`, () => {
     let adapter: Adapter
@@ -1216,7 +1222,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
       })
 
       for (const status of [JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED]) {
-        it(`should list ${status} jobs after false restoration (public operations)`, async () => {
+        it(`should keep listing a ${status} job unchanged after a false time travel (public operations)`, async () => {
           const jobId = await adapter.createJob({
             queue: 'listing-restoration',
             groupKey: 'test-group',
@@ -1274,6 +1280,108 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           ).rejects.toThrow()
         })
       }
+
+      for (const status of [JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED]) {
+        it(`should list a legacy ${status} job left in active storage (seeded legacy state)`, async () => {
+          const jobId = await adapter.createJob({
+            queue: 'listing-legacy',
+            groupKey: 'test-group',
+            input: { retained: 'input' },
+            timeoutMs: 60_000,
+            checksum: 'abc123',
+            concurrencyLimit: 1,
+            concurrencyStepLimit: 1,
+          })
+          expectToBeDefined(jobId)
+          expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
+          if (status === JOB_STATUS_COMPLETED) {
+            expect(await adapter.completeJob({ jobId, output: { retained: 'output' } })).toBe(true)
+          } else if (status === JOB_STATUS_FAILED) {
+            expect(await adapter.failJob({ jobId, error: { message: 'retained failure' } })).toBe(
+              true,
+            )
+          } else {
+            expect(await adapter.cancelJob({ jobId })).toBe(true)
+          }
+          const before = await adapter.getJobs({ filters: { status } })
+          // Seeded SQL (labelled): an older version's false time travel left the terminal job
+          // in active storage. Listing still finds it under its status, exactly once.
+          const { db } = adapter as unknown as {
+            db: { execute: (query: SQL) => Promise<unknown> }
+          }
+          const columns = sql.raw(`id, action_name, group_key, description, status, checksum,
+            input, output, error, timeout_ms, expires_at, started_at, finished_at, client_id,
+            concurrency_limit, concurrency_step_limit, created_at, updated_at`)
+          await db.execute(sql`INSERT INTO duron.jobs_active (${columns})
+            SELECT ${columns} FROM duron.jobs_archive WHERE id = ${jobId}`)
+          await db.execute(sql`DELETE FROM duron.jobs_archive WHERE id = ${jobId}`)
+          expect(
+            rowsOf(await db.execute(sql`SELECT status FROM duron.jobs_active WHERE id = ${jobId}`)),
+          ).toEqual([{ status }])
+
+          const legacy = await adapter.getJobs({ filters: { status } })
+          expect(legacy).toEqual(before)
+          for (const filters of [{ status: [JOB_STATUS_CREATED, status] }, {}]) {
+            const result = await adapter.getJobs({ filters })
+            expect(result.jobs.map((job) => job.id)).toEqual([jobId])
+            expect(result.total).toBe(1)
+          }
+          for (const filters of [
+            { status: [JOB_STATUS_CREATED, JOB_STATUS_ACTIVE] },
+            { status: [] },
+            { status, description: 'not-present' },
+          ]) {
+            const result = await adapter.getJobs({ filters })
+            expect(result.jobs).toEqual([])
+            expect(result.total).toBe(0)
+          }
+        })
+      }
+
+      it('should leave a terminal job archived, retryable and prunable after a false time travel', async () => {
+        const jobId = await adapter.createJob({
+          queue: 'false-time-travel',
+          groupKey: 'test-group',
+          input: {},
+          timeoutMs: 60_000,
+          checksum: 'abc123',
+          concurrencyLimit: 1,
+          concurrencyStepLimit: 1,
+        })
+        expectToBeDefined(jobId)
+        expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
+        const step = await adapter.createOrRecoverJobStep({
+          jobId,
+          name: 'kept',
+          timeoutMs: 60_000,
+          retriesLimit: 0,
+        })
+        expectToBeDefined(step)
+        expect(await adapter.completeJobStep({ stepId: step.id, output: 1 })).toBe(true)
+        expect(await adapter.completeJob({ jobId, output: { ok: 1 } })).toBe(true)
+
+        // An unknown step makes the time travel return false and roll back its restore.
+        expect(await adapter.timeTravelJob({ jobId, stepId: crypto.randomUUID() })).toBe(false)
+        const { db } = adapter as unknown as {
+          db: { execute: (query: SQL) => Promise<unknown> }
+        }
+        const rows = async (table: string, column: string) =>
+          rowsOf(
+            await db.execute(
+              sql`SELECT status FROM duron.${sql.identifier(table)} WHERE ${sql.identifier(column)} = ${jobId}`,
+            ),
+          )
+        expect(await rows('jobs_active', 'id')).toEqual([])
+        expect(await rows('jobs_archive', 'id')).toEqual([{ status: 'completed' }])
+        expect(await rows('job_steps_archive', 'job_id')).toEqual([{ status: 'completed' }])
+        expect(await adapter.getArchiveStats()).toMatchObject({ jobsCount: 1 })
+
+        // Still archived: it can be time-traveled to a real step, retried and pruned.
+        const retried = await adapter.retryJob({ jobId })
+        expectToBeDefined(retried)
+        expect(await adapter.pruneArchive({ olderThan: new Date(Date.now() + 86_400_000) })).toBe(1)
+        expect(await rows('jobs_archive', 'id')).toEqual([])
+      })
 
       it('should get jobs with pagination', async () => {
         // Create multiple jobs

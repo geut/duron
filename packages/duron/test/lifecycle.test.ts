@@ -108,7 +108,7 @@ for (const factory of [
         expect(unlistens).toBe(2)
         if (observer) {
           const sessions =
-            await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
+            await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`
           expect(sessions[0]!['count']).toBe(0)
         } else {
           expect(adapter.db.$client.closed).toBe(true)
@@ -633,7 +633,7 @@ for (const factory of [
         if (observer) {
           const sessions = await observer`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `
           expect(sessions[0]!['count']).toBe(0)
         } else {
@@ -669,7 +669,7 @@ for (const factory of [
         if (observer) {
           const sessions = await observer`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `
           expect(sessions[0]!['count']).toBe(0)
         } else {
@@ -793,7 +793,7 @@ for (const factory of [
         if (observer) {
           const sessions = await observer`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `
           expect(sessions[0]!['count']).toBe(0)
           const clients = await observer`SELECT client_id FROM duron.clients`
@@ -912,7 +912,7 @@ for (const factory of [
         if (observer) {
           const rows = await observer`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `
           expect(rows[0]!['count']).toBe(0)
         } else {
@@ -953,7 +953,7 @@ for (const factory of [
         if (observer) {
           const rows = await observer`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `
           expect(rows[0]!['count']).toBe(0)
         } else {

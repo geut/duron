@@ -446,7 +446,7 @@ for (const factory of [
           // Force a query connection as well as the real dedicated LISTEN pool.
           await adapter.db.$client.unsafe!('SELECT 1')
           const sessions =
-            await observer`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
+            await observer`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`
           expect(sessions.length).toBeGreaterThanOrEqual(2)
         } else {
           const rows = (
@@ -496,7 +496,7 @@ for (const factory of [
         await adapter.stop()
         if (observer) {
           expect(
-            await observer`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`,
+            await observer`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`,
           ).toHaveLength(0)
         }
         released = true

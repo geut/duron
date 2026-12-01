@@ -44,7 +44,9 @@ function sessionSnapshot(admin: postgres.Sql): Promise<unknown> {
         'keyword', upper(substring(query FROM '^[[:space:]]*([A-Za-z]+)'))
       ) ORDER BY pid), '[]'::json) AS sessions
     FROM pg_stat_activity
-    WHERE datname = current_database() AND pid <> pg_backend_pid()`.then((rows) => rows[0])
+    WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`.then(
+    (rows) => rows[0],
+  )
 }
 
 // Separate observer on the main database: fresh whole-target zero (no pid exclusion) and catalog

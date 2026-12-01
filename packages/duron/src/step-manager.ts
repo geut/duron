@@ -688,15 +688,18 @@ export class StepManager {
           throw new ActionCancelError(this.#actionName, this.#jobId)
         }
         stepSignal.throwIfAborted()
-        const callbackPromise = this.#lifecycle.run(() =>
-          context.with(spanContext, () => {
-            // Recheck at actual invocation, after the ledger's queued continuation.
-            if (!this.#lifecycle.accepting) {
-              throw new ActionCancelError(this.#actionName, this.#jobId)
-            }
-            stepSignal.throwIfAborted()
-            return cb(stepContext)
-          }),
+        const callbackPromise = this.#lifecycle.run(
+          () =>
+            context.with(spanContext, () => {
+              // Recheck at actual invocation, after the ledger's queued continuation.
+              if (!this.#lifecycle.accepting) {
+                throw new ActionCancelError(this.#actionName, this.#jobId)
+              }
+              stepSignal.throwIfAborted()
+              return cb(stepContext)
+            }),
+          // User code: a stop() it awaits is excluded from the drain (see Lifecycle.stop).
+          { userCode: true },
         )
 
         let result: any = null

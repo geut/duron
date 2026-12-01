@@ -273,6 +273,8 @@ Stop the Duron instance. Stops worker discovery, aborts all running jobs, waits 
 await client.stop()
 ```
 
+`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it.
+
 ## Job Methods
 
 ### `runAction(actionName, input?)`
@@ -373,6 +375,8 @@ console.log(result.output) // Typed based on action's output schema
 
 On abort or timeout the promise rejects immediately and `cancelJob(jobId)` runs in the background (its errors are logged), with the behavior described under [`cancelJob`](#canceljobjobid). `waitForJob` is different: its timeout or abort settles only that waiter and never cancels the job.
 
+If the first read of the job's status does not finish within [`waitReadTimeout`](#waitreadtimeout), the promise rejects with `WaitReadTimeoutError`; if that read fails, it rejects with `WaitReadFailedError` (the read error is its `cause`). Both are exported from `duron`. The job may exist and keep running: only the read gave up, and the job is not cancelled. If the Client stops while the call waits, it rejects with `Lifecycle is not accepting work`. A job that has no readable detail rejects with `Job not found`.
+
 **Returns:** Promise resolving to the job result with typed input and output
 
 **Example:**
@@ -415,6 +419,8 @@ const success = await client.timeTravelJob(jobId, stepId)
 - `stepId` - The ID of the step to restart from
 
 **Returns:** Promise resolving to `true` if time travel succeeded, `false` otherwise
+
+A `false` result (the job is not terminal, or the step does not belong to it) changes nothing: the job and its steps stay where they were, so an archived job can still be retried, time-traveled to an existing step or pruned.
 
 Which steps are kept:
 
@@ -484,8 +490,9 @@ const job = await client.getJobById(jobId)
 ### `getJobs(options?)`
 
 Get matching jobs from active and archive storage with global sorting and pagination.
-Job records include input, output, and error, but not steps. A terminal job restored to
-active storage remains visible under its status filter.
+Job records include input, output, and error, but not steps. A terminal job that an older
+version left in active storage after a failed time travel remains visible under its status
+filter.
 
 SQL adapters apply every requested sort key in order, then break ties by job ID in the
 direction of the last sort key (ID descending when that key is descending). The order

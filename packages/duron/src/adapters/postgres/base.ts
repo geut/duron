@@ -138,6 +138,11 @@ export abstract class PostgresBaseAdapter<
   private pruneRetired = false
   private pruneCoordinationErrors: unknown[] = []
   private pruneFaultClose: Promise<void> | undefined
+  /** Set once the isolated lock client of a retirement closed successfully. */
+  private pruneFaultClosed = false
+  /** Consecutive replacement locks that failed to start, and the next attempt time. */
+  private pruneReplaceFailures = 0
+  private pruneReplaceAt = 0
   private readonly scheduledPrune = new AsyncLocalStorage<boolean>()
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
@@ -396,10 +401,10 @@ export abstract class PostgresBaseAdapter<
     if (this.initialized) return false
     let cause = error
     const seen = new Set<unknown>()
-    let undefinedTable = false
+    let undefinedTable: Error | undefined
     while (cause instanceof Error && !seen.has(cause)) {
       seen.add(cause)
-      if ('code' in cause && cause.code === '42P01') undefinedTable = true
+      if ('code' in cause && cause.code === '42P01') undefinedTable ??= cause
       cause = cause.cause
     }
     if (!undefinedTable) return false
@@ -412,8 +417,9 @@ export abstract class PostgresBaseAdapter<
       return row?.missing === true
     } catch (probeError) {
       // The caller rethrows the original 42P01; the probe's own failure is only logged.
+      // Plain fields: pino serializes only `err` as an Error.
       this.logger?.error(
-        { err: probeError, original: error },
+        { err: probeError, originalCode: '42P01', originalMessage: undefinedTable.message },
         'Liveness table probe failed; rethrowing the original error',
       )
       return false
@@ -458,12 +464,13 @@ export abstract class PostgresBaseAdapter<
   protected _retirePruning(error: unknown): void {
     this.pruneCoordinationErrors.push(error)
     this.pruneRetired = true
-    this._stopScheduler()
+    // The timer keeps ticking: a later tick re-establishes coordination once the isolated
+    // lock client is confirmed closed (see `_reestablishPruning`), or reports the retired state.
     if (!lifecycleFor(this).accepting) return
     // The hook uses the other query pool and may remain pending indefinitely.
     // Start isolated cleanup now; retain this observer's outcome for the pass's
     // ordered error report instead of replacing it with a later cached success.
-    const closing = (this.pruneFaultClose ??= this._closePruneLock())
+    const closing = (this.pruneFaultClose ??= this._observePruneLockClose())
     if (this.pruneRunning) {
       void closing.catch(() => undefined)
     } else {
@@ -475,7 +482,17 @@ export abstract class PostgresBaseAdapter<
           )
         })
         .then(
-          () => this.logger?.error(error, 'Scheduled prune coordination retired'),
+          () => {
+            // A lost established session is benign and self-healing (idle timeouts): warn.
+            if (this._canReplacePruneLock()) {
+              this.logger?.warn(
+                { err: error },
+                'Scheduled prune coordination session lost; a later tick re-establishes it',
+              )
+            } else {
+              this.logger?.error(error, 'Scheduled prune coordination retired')
+            }
+          },
           (failure) => this.logger?.error(failure, 'Scheduled prune coordination retired'),
         )
     }
@@ -483,6 +500,70 @@ export abstract class PostgresBaseAdapter<
 
   protected async _closePruneLock(): Promise<void> {
     // PGLite has no isolated resource: its engine stays available until normal stop.
+  }
+
+  /** The retirement's isolated close; records its success for re-establishment. */
+  private _observePruneLockClose(): Promise<void> {
+    return this._closePruneLock().then(() => {
+      this.pruneFaultClosed = true
+    })
+  }
+
+  /**
+   * Whether coordination can start again with a new isolated lock after a retirement whose
+   * lock client closed successfully. Only the loss of an established isolated lock session
+   * qualifies: the server released that session's advisory lock when it ended. Bootstrap
+   * failures and uncertain or malformed coordination results keep the scheduler retired, and
+   * so does PGLite, which coordinates on its shared engine.
+   */
+  protected _canReplacePruneLock(): boolean {
+    return false
+  }
+
+  /** Whether the retired lock is a replacement that failed its bootstrap. */
+  protected _pruneLockBootstrapFailed(): boolean {
+    return false
+  }
+
+  /** Drop the closed isolated lock so the next acquisition builds a new one. */
+  protected _resetPruneLock(): void {}
+
+  /**
+   * Called by a tick while retired and no pass runs. Re-establishes coordination when the
+   * old lock client is confirmed closed; otherwise reports that the tick is skipped.
+   */
+  private _reestablishPruning(interval: number): boolean {
+    if (this.pruneFaultClosed && this._canReplacePruneLock()) {
+      if (this._pruneLockBootstrapFailed()) {
+        // A replacement could not start (server unreachable): retry with a bounded backoff
+        // of the interval doubled per consecutive failure, at most five minutes.
+        const now = performance.now()
+        if (this.pruneReplaceAt === 0) {
+          this.pruneReplaceFailures++
+          const delay = Math.max(
+            interval,
+            Math.min(interval * 2 ** (this.pruneReplaceFailures - 1), 300_000),
+          )
+          this.pruneReplaceAt = now + delay
+          this.logger?.warn(
+            { failures: this.pruneReplaceFailures, delay },
+            'Scheduled prune replacement lock failed to start; retrying after a backoff',
+          )
+        }
+        if (now < this.pruneReplaceAt) return false
+      }
+      this.pruneReplaceAt = 0
+      this._resetPruneLock()
+      this.pruneRetired = false
+      this.pruneFaultClose = undefined
+      this.pruneFaultClosed = false
+      // The old retirement's errors were already reported (logged); keep the list bounded.
+      this.pruneCoordinationErrors = []
+      this.logger?.info('Scheduled prune coordination re-established on a new lock session')
+      return true
+    }
+    this.logger?.warn('Scheduled prune skipped: coordination is retired')
+    return false
   }
 
   /**
@@ -494,15 +575,20 @@ export abstract class PostgresBaseAdapter<
     if (!config || !lifecycle.accepting) return
 
     const run = () => {
-      if (!lifecycle.accepting || this.pruneRetired || this.pruneRunning) return Promise.resolve()
+      if (!lifecycle.accepting || this.pruneRunning) return Promise.resolve()
+      if (this.pruneRetired && !this._reestablishPruning(config.intervalMs)) {
+        return Promise.resolve()
+      }
       this.pruneRunning = true
+      const coordinationStart = this.pruneCoordinationErrors.length
       return lifecycle
         .run(async () => {
-          const coordinationStart = this.pruneCoordinationErrors.length
           const pruneErrors: unknown[] = []
           let acquired = false
           try {
             acquired = await this._acquirePruneLock()
+            // The lock session works again: a later failed replacement starts a new backoff.
+            this.pruneReplaceFailures = 0
           } catch (error) {
             this._retirePruning(error)
           }
@@ -535,22 +621,39 @@ export abstract class PostgresBaseAdapter<
           // adapter. Positive resource release does not erase its earlier error.
           if (this.pruneFaultClose || (this.pruneRetired && lifecycle.accepting)) {
             try {
-              await (this.pruneFaultClose ??= this._closePruneLock())
+              await (this.pruneFaultClose ??= this._observePruneLockClose())
             } catch (error) {
               closeErrors.push(error)
             }
           }
+          const coordinationErrors = this.pruneCoordinationErrors.slice(coordinationStart)
+          // Only a lost established lock session (benign and self-healing): warn.
+          if (
+            !pruneErrors.length &&
+            !closeErrors.length &&
+            coordinationErrors.length &&
+            this.pruneRetired &&
+            this._canReplacePruneLock()
+          ) {
+            const err =
+              coordinationErrors.length === 1
+                ? coordinationErrors[0]
+                : new AggregateError(coordinationErrors, 'Scheduled prune coordination lost')
+            this.logger?.warn(
+              { err },
+              'Scheduled prune coordination session lost; a later tick re-establishes it',
+            )
+            return
+          }
           throwLifecycleErrors(
-            [
-              ...pruneErrors,
-              ...this.pruneCoordinationErrors.slice(coordinationStart),
-              ...closeErrors,
-            ],
+            [...pruneErrors, ...coordinationErrors, ...closeErrors],
             'Scheduled prune failed: prune first, then coordination/release/close failures',
           )
         })
         .catch((error) => this.logger?.error(error, 'Error in prune scheduler'))
         .finally(() => {
+          // This pass reported its coordination errors; do not retain them.
+          this.pruneCoordinationErrors.splice(coordinationStart)
           this.pruneRunning = false
         })
     }
@@ -940,7 +1043,28 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   protected async _timeTravelJob({ jobId, stepId }: TimeTravelJobOptions): Promise<boolean> {
+    // A failed validation rolls the whole transaction back, including the restore from the
+    // archive, so a `false` result never leaves a terminal job stranded in active storage.
+    const rejected = Symbol('time travel rejected')
+    try {
+      return await this._timeTravelJobInTransaction(jobId, stepId, rejected)
+    } catch (error) {
+      if (error === rejected) return false
+      throw error
+    }
+  }
+
+  private _timeTravelJobInTransaction(
+    jobId: string,
+    stepId: string,
+    rejected: symbol,
+  ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
+      // Lock the archived job first (a no-op when it is not archived): a concurrent prune
+      // cannot delete it between the job copy and the step copy below.
+      await tx.execute(sql`
+        SELECT 1 FROM ${this.tables.jobsArchiveTable} WHERE id = ${jobId} FOR UPDATE
+      `)
       // If the job is archived, restore it and its steps to the active tables. The copy is
       // SQL-native so timestamps keep their microseconds: the "created before the target" rule
       // below compares created_at, and a millisecond round trip through Date would tie steps
@@ -1150,7 +1274,9 @@ export abstract class PostgresBaseAdapter<
     `),
       )
 
-      return result.length > 0 && result[0]!.success === true
+      if (result.length > 0 && result[0]!.success === true) return true
+      // Roll back: the restore above must not outlive a rejected time travel.
+      throw rejected
     })
   }
 
@@ -2177,7 +2303,8 @@ export abstract class PostgresBaseAdapter<
     const queryArchive =
       statuses.length === 0 || statuses.some((s) => (archiveStatuses as string[]).includes(s))
 
-    // Active storage can contain every status after a false time-travel restoration.
+    // Active storage can still hold terminal jobs that an older version stranded after a
+    // false time-travel restoration (a false result now rolls back), so query it for every status.
     const activeTable = this.tables.jobsActiveTable
     const archiveTable = this.tables.jobsArchiveTable
     const activeWhere = this._buildJobsWhereClause(filters)

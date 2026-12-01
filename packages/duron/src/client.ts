@@ -24,11 +24,12 @@ import type {
 } from './adapters/adapter.js'
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
+import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
 import { markClientAdapter, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
-import { WaitManager } from './wait-manager.js'
+import { WaitManager, type WaitOutcome } from './wait-manager.js'
 import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
 
 /**
@@ -643,6 +644,8 @@ export class Client<
    * @param options - Options including abort signal and timeout
    * @returns Promise resolving to the job result with typed input and output
    * @throws Error if action is not found, job creation fails, job is cancelled, or operation is aborted
+   * @throws WaitReadTimeoutError if the first wait read exceeds `waitReadTimeout`, or
+   * WaitReadFailedError if it fails; the job may exist and is not cancelled
    */
   async runActionAndWait<TActionName extends keyof TActions>(
     actionName: TActionName,
@@ -706,7 +709,8 @@ export class Client<
         }
 
         // Wait for the job to complete
-        const job = await this.waitForJob(jobId, { signal: waitSignal })
+        const outcome = await this.#waitOutcome(jobId, { signal: waitSignal })
+        const job = outcome.result
 
         // Clean up
         if (timeoutId) {
@@ -724,6 +728,15 @@ export class Client<
           if (timeoutAbortController?.signal.aborted) {
             throw new Error('Operation timed out')
           }
+          // The first read gave up or failed: the job may exist, so do not report it missing.
+          if (outcome.reason === 'read-expired') {
+            throw new WaitReadTimeoutError(jobId, this.#options.waitReadTimeout)
+          }
+          if (outcome.reason === 'read-failed') {
+            throw new WaitReadFailedError(jobId, { cause: outcome.error })
+          }
+          // The Client stopped while waiting: the usual stop-gate refusal.
+          if (outcome.reason === 'stop') throw new Error('Lifecycle is not accepting work')
           throw new Error('Job not found')
         }
 
@@ -1013,16 +1026,24 @@ export class Client<
       signal?: AbortSignal
     },
   ): Promise<JobResult | null> {
+    return (await this.#waitOutcome(jobId, options)).result
+  }
+
+  /** `waitForJob` with the reason the wait settled (internal; used by runActionAndWait). */
+  #waitOutcome(
+    jobId: string,
+    options?: { timeout?: number; signal?: AbortSignal },
+  ): Promise<WaitOutcome> {
     return this.#lifecycle.run(async () => {
       await this.start()
       this.#lifecycle.assertContinuation()
-      if (!this.#lifecycle.accepting) return null
+      if (!this.#lifecycle.accepting) return { reason: 'stop', result: null }
 
       // Set up the shared event listener if not already set up
       this.#setupJobStatusListener()
 
       // Listener and waiter registration precede the first admitted read.
-      return this.#waits.wait(jobId, options)
+      return this.#waits.waitOutcome(jobId, options)
     })
   }
 
@@ -1171,7 +1192,11 @@ export class Client<
 
   /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */
   async stop(): Promise<boolean> {
-    if (this.#stopping) return this.#stopping
+    if (this.#stopping) {
+      // Awaited inside a handler or step: the drain must not wait for that caller.
+      this.#lifecycle.excludeCallerFromDrain()
+      return this.#stopping
+    }
     this.#stopping = Promise.resolve()
       .then(() => this.#database.stop())
       .finally(() => {

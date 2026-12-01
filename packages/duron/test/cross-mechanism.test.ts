@@ -388,7 +388,7 @@ for (const factory of factories) {
               let sessions = -1
               while (sessions !== 0 && performance.now() < deadline) {
                 const rows =
-                  await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
+                  await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`
                 sessions = rows[0]!['count'] as number
                 if (sessions !== 0) await Bun.sleep(20)
               }

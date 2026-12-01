@@ -68,7 +68,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -113,7 +113,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(adapter.calls).toBe(1)
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         // Query + dedicated listener still live; isolated lock backend is gone.
         expect(sessions).toHaveLength(2)
@@ -129,7 +129,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -166,6 +166,13 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         super._retirePruning(error)
       }
       protected override async _pruneArchive(options: PruneArchiveOptions): Promise<number> {
+        // Passes of the re-established coordination (after the loss) do not prune, so the
+        // direct pruneArchive below finds the job.
+        const scheduled = (
+          this as unknown as { scheduledPrune: { getStore(): boolean | undefined } }
+        ).scheduledPrune.getStore()
+        if (entered && scheduled) return 0
+        if (entered) return super._pruneArchive(options)
         entered = true
         await release.promise
         try {

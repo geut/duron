@@ -109,6 +109,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           await observer`
           SELECT pid FROM pg_stat_activity
           WHERE datname IN (${new URL(first.CONNECTION_URL).pathname.slice(1)}, ${new URL(other.CONNECTION_URL).pathname.slice(1)})
+            AND backend_type = 'client backend'
             AND pid <> pg_backend_pid()
         `,
         ).toHaveLength(0)
@@ -134,7 +135,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect((adapter as unknown as { pruneLock?: unknown }).pruneLock).toBeUndefined()
       expect(
         await observer`
-        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `,
       ).toHaveLength(2)
       expect(

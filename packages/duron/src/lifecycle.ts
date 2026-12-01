@@ -1,7 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
 type Phase = 'startup settlement' | 'admitted-work drain' | 'database cleanup' | 'owned close'
-type Context = { lifecycle: Lifecycle; kind: 'startup' | 'operation' | 'cleanup'; active: boolean }
+type Context = {
+  lifecycle: Lifecycle
+  kind: 'startup' | 'operation' | 'cleanup'
+  active: boolean
+  /** The enclosing context of this lifecycle when this run was admitted. */
+  parent?: Context
+  /** A raw handler or step callback run: user code that can await `stop()`. */
+  userCode?: boolean
+  promise?: Promise<unknown>
+}
 const context = new AsyncLocalStorage<Context>()
 const lifecycles = new WeakMap<object, Lifecycle>()
 
@@ -39,6 +48,15 @@ export function isStopFailure(error: unknown): boolean {
     cause = cause.cause
   }
   return false
+}
+
+// Local deferred instead of Promise.withResolvers, which needs Node.js 22.
+function signal(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 // A deadline bounds observation, not execution. The losing promise remains observed.
@@ -178,6 +196,9 @@ export class Lifecycle {
   #work = new Set<Promise<unknown>>()
   #quiesce = new Set<() => void | Promise<void>>()
   #quiesceFailures: unknown[] = []
+  /** Runs the admitted-work drain no longer waits for (see excludeCallerFromDrain). */
+  #drainExcluded = new Set<Promise<unknown>>()
+  #drainExclusionChanged = signal()
   #obligations = new Set<CleanupObligation>()
   #stopping: StopAttempt | null = null
   #lastStop: StopAttempt | null = null
@@ -205,6 +226,20 @@ export class Lifecycle {
 
   onQuiesce(callback: () => void | Promise<void>): void {
     this.#quiesce.add(callback)
+  }
+
+  /**
+   * Forget a discharged obligation (its resource is confirmed released), so a replaced
+   * resource is not retained. An obligation that is not done stays registered.
+   */
+  dispose(obligation: CleanupObligation): boolean {
+    if (!obligation.done) return false
+    return this.#obligations.delete(obligation)
+  }
+
+  /** Diagnostic: the number of registered cleanup obligations (internal; tests). */
+  get obligationCount(): number {
+    return this.#obligations.size
   }
 
   obligation(
@@ -278,7 +313,32 @@ export class Lifecycle {
     return caller?.lifecycle === this && caller.active ? start.raw : start.outcome
   }
 
-  run<T>(work: () => Promise<T>): Promise<T> {
+  /**
+   * Called by stop(): a caller inside this lifecycle's user code (a handler or step that
+   * awaits stop) cannot settle before stop does, so the admitted-work drain stops waiting
+   * for those runs. Framework work around them (the job's abort and cancellation write)
+   * is still drained.
+   */
+  excludeCallerFromDrain(): void {
+    let token = context.getStore()
+    let added = false
+    while (token) {
+      if (token.lifecycle === this && token.active && token.userCode && token.promise) {
+        if (!this.#drainExcluded.has(token.promise)) {
+          this.#drainExcluded.add(token.promise)
+          added = true
+        }
+      }
+      token = token.parent
+    }
+    if (added) {
+      const changed = this.#drainExclusionChanged
+      this.#drainExclusionChanged = signal()
+      changed.resolve()
+    }
+  }
+
+  run<T>(work: () => Promise<T>, options?: { userCode?: boolean }): Promise<T> {
     const caller = context.getStore()
     if (
       !this.#ordinaryOpen ||
@@ -287,7 +347,7 @@ export class Lifecycle {
     ) {
       return Promise.reject(new Error('Lifecycle is not accepting work'))
     }
-    const promise = this.#inContext('operation', work)
+    const promise = this.#inContext('operation', work, options?.userCode)
     this.#observe(promise, this.#work)
     return promise
   }
@@ -328,6 +388,8 @@ export class Lifecycle {
   }
 
   stop(): Promise<boolean> {
+    // A stop() awaited inside a handler or step must not wait for that handler or step.
+    this.excludeCallerFromDrain()
     if (this.#stopping) return this.#stopping.promise
     // Install before invoking quiesce hooks, which may reenter public lifecycle calls.
     const attempt: StopAttempt = { promise: Promise.resolve(false), failures: [] }
@@ -352,7 +414,12 @@ export class Lifecycle {
   async #cleanup(attempt: StopAttempt): Promise<boolean> {
     const failures: LifecycleFailure[] = []
     await this.#settlePhase('startup settlement', this.#startupWork, failures)
-    this.#drained = await this.#settlePhase('admitted-work drain', this.#work, failures)
+    this.#drained = await this.#settlePhase(
+      'admitted-work drain',
+      this.#work,
+      failures,
+      this.#drainExcluded,
+    )
     this.#ordinaryOpen = false
     // Report quiesce failures once, in the attempt that observed them; a repeated stop
     // then returns true when nothing else failed.
@@ -392,11 +459,17 @@ export class Lifecycle {
     phase: Phase,
     pending: Set<Promise<unknown>>,
     failures: LifecycleFailure[],
+    excluded?: Set<Promise<unknown>>,
   ): Promise<boolean> {
-    if (!pending.size) return true
+    const waited = () => [...pending].filter((work) => !excluded?.has(work))
+    if (!waited().length) return true
     this.#phase = phase
     const settle = async () => {
-      while (pending.size) await Promise.allSettled(pending)
+      // A caller can be excluded while this phase waits (stop() awaited inside a handler
+      // after another caller began stopping), so also wake on exclusion changes.
+      for (let remaining = waited(); remaining.length; remaining = waited()) {
+        await Promise.race([Promise.allSettled(remaining), this.#drainExclusionChanged.promise])
+      }
     }
     try {
       await new ShutdownBudget(phase).observe(settle())
@@ -415,12 +488,21 @@ export class Lifecycle {
     )
   }
 
-  #inContext<T>(kind: Context['kind'], work: () => Promise<T>): Promise<T> {
-    const token: Context = { lifecycle: this, kind, active: true }
-    return Promise.resolve()
+  #inContext<T>(kind: Context['kind'], work: () => Promise<T>, userCode = false): Promise<T> {
+    const enclosing = context.getStore()
+    const token: Context = {
+      lifecycle: this,
+      kind,
+      active: true,
+      userCode,
+      parent: enclosing?.lifecycle === this ? enclosing : undefined,
+    }
+    const promise = Promise.resolve()
       .then(() => context.run(token, work))
       .finally(() => {
         token.active = false
       })
+    token.promise = promise
+    return promise
   }
 }

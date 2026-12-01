@@ -106,6 +106,10 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       logger.error = (error: unknown) => {
         reports.push(error)
       }
+      // The loss of an established session without a prune error is a benign warning.
+      logger.warn = ((fields: { err?: unknown }) => {
+        reports.push(fields?.err ?? fields)
+      }) as never
       adapter.setLogger(logger)
       const observer = postgres(CONNECTION_URL, { max: 1 })
       try {
@@ -159,15 +163,22 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         // Same single observation; identity columns make an unexpected count self-attributing.
         const sessions = await observer`
           SELECT pid, backend_type, application_name, backend_start, state
-          FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+          FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions, JSON.stringify({ phase, cutPid: pid, sessions })).toHaveLength(2)
+        const stopBegan = new Date()
         expect(await adapter.stop()).toBe(true)
         expect(returns).toBe(0)
+        // Client backends only: background workers of this database (autovacuum) also appear
+        // in pg_stat_activity with its datname. Identity columns make a failure self-attributing.
+        const remaining = await observer`
+          SELECT pid, backend_type, application_name, backend_start, state
+          FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
+        `
         expect(
-          await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
-        `,
+          remaining,
+          JSON.stringify({ phase, cutPid: pid, stopBegan, before: sessions, remaining }),
         ).toHaveLength(0)
         expect(relay.connections).toHaveLength(1)
         expect(relay.errors).toEqual([])

@@ -144,3 +144,21 @@ describe('Client.fetch without a started Client', () => {
     }
   })
 })
+
+describe('Client.fetch racing stop', () => {
+  it('rejects with the stop-gate refusal when stop begins before the Client started', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    const action = defineAction()({ name: 'raced', handler: async () => ({}) })
+    const client = new Client({
+      database: adapter,
+      actions: { action },
+      syncPattern: false,
+      logger: 'silent',
+    })
+    // fetch() is admitted synchronously; stop() begins before its start() runs.
+    const fetching = client.fetch()
+    const stopping = client.stop()
+    await expect(fetching).rejects.toThrow('Lifecycle is not accepting work')
+    expect(await stopping).toBe(true)
+  })
+})

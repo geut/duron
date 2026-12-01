@@ -783,6 +783,8 @@ export class Client<
         return []
       }
       if (!started) {
+        // Stop began (start() declines then): the usual stop-gate refusal.
+        if (!this.#lifecycle.accepting) throw new Error('Lifecycle is not accepting work')
         throw new Error('Client is not started: start() resolved false')
       }
 

@@ -403,12 +403,21 @@ export abstract class PostgresBaseAdapter<
       cause = cause.cause
     }
     if (!undefinedTable) return false
-    const [row] = this._map(
-      await this.db.execute<{ missing: boolean }>(
-        sql`SELECT to_regclass(format('%I.%I', ${this.schema}::text, 'clients')) IS NULL AS missing`,
-      ),
-    )
-    return row?.missing === true
+    try {
+      const [row] = this._map(
+        await this.db.execute<{ missing: boolean }>(
+          sql`SELECT to_regclass(format('%I.%I', ${this.schema}::text, 'clients')) IS NULL AS missing`,
+        ),
+      )
+      return row?.missing === true
+    } catch (probeError) {
+      // The caller rethrows the original 42P01; the probe's own failure is only logged.
+      this.logger?.error(
+        { err: probeError, original: error },
+        'Liveness table probe failed; rethrowing the original error',
+      )
+      return false
+    }
   }
 
   /**

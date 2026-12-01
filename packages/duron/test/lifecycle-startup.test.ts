@@ -136,7 +136,7 @@ for (const factory of [
           if (observer) {
             const sessions = await observer`
               SELECT count(*)::int AS count FROM pg_stat_activity
-              WHERE datname = current_database() AND pid <> pg_backend_pid()
+              WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
             `
             expect(sessions[0]!['count']).toBe(0)
           } else expect(driver.closed).toBe(true)

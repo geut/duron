@@ -400,7 +400,7 @@ async function recoveryDatabase() {
         await eventually(async () => {
           const rows = await admin`
             SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()`
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`
           return rows[0]!['count'] === 0
         })
       } catch (error) {

@@ -119,7 +119,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         else expect(stats.lastPrunedAt).toBeInstanceOf(Date)
         expect(
           await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
         ).toHaveLength(2)
         await Bun.sleep(100)
@@ -129,7 +129,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(returns).toBe(0)
         expect(
           await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
         ).toHaveLength(0)
       } finally {

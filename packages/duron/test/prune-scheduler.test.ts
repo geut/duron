@@ -68,7 +68,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -113,7 +113,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(adapter.calls).toBe(1)
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         // Query + dedicated listener still live; isolated lock backend is gone.
         expect(sessions).toHaveLength(2)
@@ -129,7 +129,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })

@@ -103,7 +103,7 @@ for (const factory of [
           expect(calls).toBe(0)
           if (observer) {
             const sessions =
-              await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
+              await observer`SELECT count(*)::int AS count FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`
             expect(sessions[0]!['count']).toBe(0)
             const rows =
               await observer`SELECT count(*)::int AS count FROM duron.clients WHERE client_id = ${clientId}`

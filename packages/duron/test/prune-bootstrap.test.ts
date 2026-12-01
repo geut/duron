@@ -127,7 +127,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           expect(
             await observer`
             SELECT pid FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid()
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
           `,
           ).toHaveLength(0)
         })
@@ -220,7 +220,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(
           await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
         ).toHaveLength(0)
       })
@@ -389,7 +389,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(
           await observer`
         SELECT pid FROM pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid()
+        WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `,
         ).toHaveLength(failure === 'close acknowledgment' ? 0 : 2)
         if (failure !== 'close acknowledgment')
@@ -400,7 +400,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           expect(
             await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
           ).toHaveLength(0)
         })

@@ -108,7 +108,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(ends).toBe(1)
       expect(
         await observer`
-        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `,
       ).toHaveLength(0)
     } finally {
@@ -158,7 +158,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         expect(
           await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
         ).toHaveLength(0)
       })
@@ -343,7 +343,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(
         await observer`
         SELECT pid FROM pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid()
+        WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `,
       ).toHaveLength(0)
       expect(await adapter.stop()).toBe(true)
@@ -421,7 +421,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -489,7 +489,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(returnCalls).toBe(0)
       const sessions = await observer`
         SELECT pid FROM pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid()
+        WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `
       expect(sessions).toHaveLength(1)
       expect(await observer`SELECT client_id FROM duron.clients`).toHaveLength(0)
@@ -498,7 +498,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const remaining = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(remaining).toHaveLength(0)
       })
@@ -513,7 +513,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -564,7 +564,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -607,7 +607,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -668,7 +668,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(ends).toBe(0)
       expect(
         await observer`
-        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
       `,
       ).toHaveLength(1)
       const second = await adapter.stop().catch((error: unknown) => error)
@@ -679,7 +679,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         expect(
           await observer`
-          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+          SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `,
         ).toHaveLength(0)
       })
@@ -735,7 +735,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })
@@ -750,7 +750,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         const sessions = await observer`
           SELECT pid FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid()
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
         `
         expect(sessions).toHaveLength(0)
       })

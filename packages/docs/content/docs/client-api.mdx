@@ -273,7 +273,7 @@ Stop the Duron instance. Stops worker discovery, aborts all running jobs, waits 
 await client.stop()
 ```
 
-`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls.
+`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it.
 
 ## Job Methods
 
@@ -375,7 +375,7 @@ console.log(result.output) // Typed based on action's output schema
 
 On abort or timeout the promise rejects immediately and `cancelJob(jobId)` runs in the background (its errors are logged), with the behavior described under [`cancelJob`](#canceljobjobid). `waitForJob` is different: its timeout or abort settles only that waiter and never cancels the job.
 
-If the first read of the job's status does not finish within [`waitReadTimeout`](#waitreadtimeout), the promise rejects with `WaitReadTimeoutError`; if that read fails, it rejects with `WaitReadFailedError` (the read error is its `cause`). Both are exported from `duron`. The job may exist and keep running: only the read gave up, and the job is not cancelled. A job that has no readable detail rejects with `Job not found`.
+If the first read of the job's status does not finish within [`waitReadTimeout`](#waitreadtimeout), the promise rejects with `WaitReadTimeoutError`; if that read fails, it rejects with `WaitReadFailedError` (the read error is its `cause`). Both are exported from `duron`. The job may exist and keep running: only the read gave up, and the job is not cancelled. If the Client stops while the call waits, it rejects with `Lifecycle is not accepting work`. A job that has no readable detail rejects with `Job not found`.
 
 **Returns:** Promise resolving to the job result with typed input and output
 

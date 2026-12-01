@@ -106,6 +106,10 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       logger.error = (error: unknown) => {
         reports.push(error)
       }
+      // The loss of an established session without a prune error is a benign warning.
+      logger.warn = ((fields: { err?: unknown }) => {
+        reports.push(fields?.err ?? fields)
+      }) as never
       adapter.setLogger(logger)
       const observer = postgres(CONNECTION_URL, { max: 1 })
       try {

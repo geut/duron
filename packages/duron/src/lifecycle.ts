@@ -228,6 +228,20 @@ export class Lifecycle {
     this.#quiesce.add(callback)
   }
 
+  /**
+   * Forget a discharged obligation (its resource is confirmed released), so a replaced
+   * resource is not retained. An obligation that is not done stays registered.
+   */
+  dispose(obligation: CleanupObligation): boolean {
+    if (!obligation.done) return false
+    return this.#obligations.delete(obligation)
+  }
+
+  /** Diagnostic: the number of registered cleanup obligations (internal; tests). */
+  get obligationCount(): number {
+    return this.#obligations.size
+  }
+
   obligation(
     name: string,
     phase: 'database cleanup' | 'owned close',

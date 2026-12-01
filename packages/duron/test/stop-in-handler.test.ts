@@ -26,14 +26,13 @@ for (const factory of [
   ...(process.env['POSTGRES_TEST'] === 'true' ? [postgresFactory] : []),
 ]) {
   describe(`stop() awaited inside admitted work with ${factory.name}`, () => {
-    for (const where of ['handler', 'step', 'handler after an external stop'] as const) {
+    for (const where of ['handler', 'step'] as const) {
       it(`completes promptly when awaited inside a ${where}`, async () => {
         const instance = await factory.create()
         const id = `stop-inside-${crypto.randomUUID()}`
         let client: Client<any, any> | null = null
         type Outcome = { result?: unknown; error?: unknown; ms: number }
         const stopped = Promise.withResolvers<Outcome>()
-        const external = Promise.withResolvers<boolean>()
         const stopHere = async () => {
           const start = performance.now()
           try {
@@ -46,12 +45,7 @@ for (const factory of [
           name: 'shutdown',
           handler: async (ctx) => {
             if (where === 'step') await ctx.step('stop', stopHere)
-            else if (where === 'handler') await stopHere()
-            else {
-              // Another caller began stopping first; this handler then awaits stop() too.
-              void client!.stop().then(external.resolve, external.reject)
-              await stopHere()
-            }
+            else await stopHere()
             return {}
           },
         })
@@ -74,9 +68,6 @@ for (const factory of [
           expect(outcome.error).toBeUndefined()
           expect(outcome.result).toBe(true)
           expect(outcome.ms).toBeLessThan(3_000)
-          if (where === 'handler after an external stop') {
-            expect(await external.promise).toBe(true)
-          }
           if (factory.name === 'postgres') {
             // The calling job was aborted and wrote its cancellation; liveness was released.
             const reader = new PostgresAdapter({ connection: instance.connectionUrl })
@@ -94,5 +85,74 @@ for (const factory of [
         }
       }, 15_000)
     }
+
+    it('completes when a stop from outside began first and the handler then awaits stop()', async () => {
+      const instance = await factory.create()
+      const id = `stop-ordering-${crypto.randomUUID()}`
+      type Outcome = { result?: unknown; error?: unknown; ms: number }
+      const started = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const inner = Promise.withResolvers<Outcome>()
+      let client: Client<any, any> | null = null
+      const action = defineAction()({
+        name: 'held-shutdown',
+        handler: async () => {
+          started.resolve()
+          // Ignores the abort of the outside stop: its raw promise keeps the drain waiting.
+          await gate.promise
+          const start = performance.now()
+          try {
+            inner.resolve({ result: await client!.stop(), ms: performance.now() - start })
+          } catch (error) {
+            inner.resolve({ error, ms: performance.now() - start })
+          }
+          return {}
+        },
+      })
+      client = new Client({
+        id,
+        database: instance.adapter,
+        actions: { action },
+        syncPattern: false,
+        recoverJobsOnStart: false,
+        logger: 'silent',
+      })
+      try {
+        expect(await client.start()).toBe(true)
+        const jobId = await client.runAction('action', {})
+        await client.fetch()
+        await started.promise
+        // The test body has no lifecycle context: this stop excludes nothing.
+        const begun = performance.now()
+        const external = client.stop().then(
+          (result): Outcome => ({ result, ms: performance.now() - begun }),
+          (error: unknown): Outcome => ({ error, ms: performance.now() - begun }),
+        )
+        await Bun.sleep(100)
+        gate.resolve()
+        const outside = await Promise.race([
+          external,
+          Bun.sleep(4_000).then((): Outcome => ({ error: 'stop() did not settle', ms: 4_000 })),
+        ])
+        expect(outside.error).toBeUndefined()
+        expect(outside.result).toBe(true)
+        expect(outside.ms).toBeLessThan(3_000)
+        expect((await inner.promise).result).toBe(true)
+        if (factory.name === 'postgres') {
+          const reader = new PostgresAdapter({ connection: instance.connectionUrl })
+          reader.setId('stop-ordering-reader')
+          try {
+            expect((await reader.getJobById(jobId))?.status).toBe('cancelled')
+            expect(await livenessRows(reader, id)).toBe(0)
+          } finally {
+            await reader.stop()
+          }
+        }
+      } finally {
+        gate.resolve()
+        await client.stop().catch(() => undefined)
+        await instance.deleteDb()
+      }
+    }, 15_000)
   })
 }

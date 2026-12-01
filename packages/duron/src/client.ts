@@ -735,6 +735,8 @@ export class Client<
           if (outcome.reason === 'read-failed') {
             throw new WaitReadFailedError(jobId, { cause: outcome.error })
           }
+          // The Client stopped while waiting: the usual stop-gate refusal.
+          if (outcome.reason === 'stop') throw new Error('Lifecycle is not accepting work')
           throw new Error('Job not found')
         }
 

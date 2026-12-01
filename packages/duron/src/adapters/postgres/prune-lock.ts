@@ -2,6 +2,23 @@ import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 
 import type { Lifecycle } from '../../lifecycle.js'
 
+// postgres.js connection-loss codes and PostgreSQL admin/crash shutdown SQLSTATEs.
+const CONNECTION_LOSS = new Set([
+  'CONNECTION_CLOSED',
+  'CONNECTION_DESTROYED',
+  'CONNECTION_ENDED',
+  'ECONNRESET',
+  'EPIPE',
+  '57P01',
+  '57P02',
+  '57P03',
+])
+
+function isConnectionLoss(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' && CONNECTION_LOSS.has(code)
+}
+
 /** One opt-in lock-only backend. DELETEs continue on the adapter's query pool. */
 export class PostgresPruneLock {
   // Internal transport ownership; this helper is not a package entrypoint.
@@ -23,11 +40,14 @@ export class PostgresPruneLock {
   #lock: 'none' | 'held' | 'unknown' = 'none'
   #established = false
   #lostAfterEstablished = false
+  #bootstrapFailed = false
 
   constructor(
     connection: Options<any> | string,
     readonly lifecycle: Lifecycle,
     readonly retire: (error: unknown) => void,
+    /** Replaces a lost session's lock: a failed bootstrap may be retried on a later tick. */
+    readonly replacement = false,
   ) {
     const options: Options<any> = {
       ...(typeof connection === 'string' ? {} : connection),
@@ -97,10 +117,19 @@ export class PostgresPruneLock {
       // A failed transition cannot establish safe reservation ownership, even
       // when the transport is still alive and its observed PID is malformed.
       this.#uncertain = true
+      if (!this.#established) this.#bootstrapFailed = true
       throw error
     } finally {
       this.#bootstrapPending = false
     }
+  }
+
+  /** An established session whose statement failed because the connection was lost. */
+  #noteLoss<T>(statement: Promise<T>): Promise<T> {
+    return statement.catch((error: unknown) => {
+      if (this.#established && isConnectionLoss(error)) this.#lostAfterEstablished = true
+      throw error
+    })
   }
 
   async acquire(): Promise<boolean> {
@@ -110,9 +139,9 @@ export class PostgresPruneLock {
     }
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
-    const rows = await this.#session!<{ pid: number; acquired: boolean }[]>`
+    const rows = await this.#noteLoss(this.#session!<{ pid: number; acquired: boolean }[]>`
       SELECT pg_backend_pid() AS pid, pg_try_advisory_lock(42) AS acquired
-    `
+    `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || typeof rows[0]?.acquired !== 'boolean') {
       throw new Error('Malformed scheduled prune acquisition or changed backend')
     }
@@ -124,9 +153,9 @@ export class PostgresPruneLock {
     if (this.#uncertain || this.#closing) return
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
-    const rows = await this.#session!<{ pid: number; released: boolean }[]>`
+    const rows = await this.#noteLoss(this.#session!<{ pid: number; released: boolean }[]>`
       SELECT pg_backend_pid() AS pid, pg_advisory_unlock(42) AS released
-    `
+    `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || rows[0]?.released !== true) {
       throw new Error('False or malformed scheduled prune unlock or changed backend')
     }
@@ -135,11 +164,31 @@ export class PostgresPruneLock {
 
   /**
    * True when an established reserved session was lost (server restart, idle timeout,
-   * terminated backend). Once this client's close is confirmed, a new lock may replace it.
+   * terminated backend): observed as the session closing on its own, or as a statement of
+   * the session failing with a connection-loss error. Once this client's close is
+   * confirmed, a new lock may replace it.
    * Bootstrap failures and uncertain or malformed coordination results never qualify.
    */
   get lostAfterEstablished(): boolean {
     return this.#lostAfterEstablished
+  }
+
+  /**
+   * True when this replacement lock failed its bootstrap (the server was not reachable yet,
+   * for example during a failover). It never held key 42, so once its close is confirmed a
+   * later tick may try another replacement.
+   */
+  get replacementBootstrapFailed(): boolean {
+    return this.replacement && this.#bootstrapFailed
+  }
+
+  /**
+   * After a confirmed close: remove this lock's discharged lifecycle obligations, so the
+   * lifecycle no longer retains this replaced lock or its postgres.js client.
+   */
+  dispose(): void {
+    this.lifecycle.dispose(this.#obligation)
+    this.lifecycle.dispose(this.#returnObligation)
   }
 
   faultClose(): Promise<void> {

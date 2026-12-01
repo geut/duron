@@ -33,6 +33,8 @@ export type DB = ReturnType<typeof drizzle<ReturnType<typeof defineRelations<Dri
  */
 export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any> | string> {
   private pruneLock: PostgresPruneLock | undefined
+  /** The next lock replaces a lost one (see `_resetPruneLock`). */
+  private pruneLockReplaced = false
 
   protected override async _executeWaitRead<T>(
     budget: WaitReadBudget,
@@ -75,8 +77,11 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
   }
 
   protected override _acquirePruneLock(): Promise<boolean> {
-    this.pruneLock ??= new PostgresPruneLock(this.connection, lifecycleFor(this), (error) =>
-      this._retirePruning(error),
+    this.pruneLock ??= new PostgresPruneLock(
+      this.connection,
+      lifecycleFor(this),
+      (error) => this._retirePruning(error),
+      this.pruneLockReplaced,
     )
     return this.pruneLock.acquire()
   }
@@ -90,12 +95,21 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
   }
 
   protected override _canReplacePruneLock(): boolean {
-    return this.pruneLock?.lostAfterEstablished === true
+    return (
+      this.pruneLock?.lostAfterEstablished === true ||
+      this.pruneLock?.replacementBootstrapFailed === true
+    )
+  }
+
+  protected override _pruneLockBootstrapFailed(): boolean {
+    return this.pruneLock?.replacementBootstrapFailed === true
   }
 
   protected override _resetPruneLock(): void {
-    // Its session is confirmed closed (and its lifecycle obligations are done).
+    // Its session is confirmed closed and its obligations are done: forget them and the lock.
+    this.pruneLock?.dispose()
     this.pruneLock = undefined
+    this.pruneLockReplaced = true
   }
 
   /**

@@ -166,6 +166,13 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         super._retirePruning(error)
       }
       protected override async _pruneArchive(options: PruneArchiveOptions): Promise<number> {
+        // Passes of the re-established coordination (after the loss) do not prune, so the
+        // direct pruneArchive below finds the job.
+        const scheduled = (
+          this as unknown as { scheduledPrune: { getStore(): boolean | undefined } }
+        ).scheduledPrune.getStore()
+        if (entered && scheduled) return 0
+        if (entered) return super._pruneArchive(options)
         entered = true
         await release.promise
         try {

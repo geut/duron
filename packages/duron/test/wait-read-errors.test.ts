@@ -62,3 +62,35 @@ for (const factory of [
     }
   })
 }
+
+describe('runActionAndWait while the Client stops', () => {
+  it('rejects with the stop-gate refusal, not "Job not found"', async () => {
+    const instance = await pgliteFactory.create()
+    const action = defineAction()({ name: 'unclaimed', handler: async () => ({}) })
+    const client = new Client({
+      database: instance.adapter,
+      actions: { action },
+      syncPattern: false,
+      recoverJobsOnStart: false,
+      logger: 'silent',
+    })
+    try {
+      expect(await client.start()).toBe(true)
+      const waiting = client.runActionAndWait('action', {}).then(
+        () => null,
+        (error: unknown) => error,
+      )
+      // The job is created and the wait is pending (nothing claims the job).
+      const end = performance.now() + 5_000
+      while ((await instance.adapter.getJobs()).total === 0 && performance.now() < end) {
+        await Bun.sleep(10)
+      }
+      await Bun.sleep(50)
+      expect(await client.stop()).toBe(true)
+      expect(((await waiting) as Error).message).toBe('Lifecycle is not accepting work')
+    } finally {
+      await client.stop().catch(() => undefined)
+      await instance.deleteDb()
+    }
+  })
+})

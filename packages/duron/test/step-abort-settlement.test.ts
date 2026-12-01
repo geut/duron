@@ -137,7 +137,8 @@ for (const factory of [
                   { expire: 10_000 },
                 )
               },
-              { expire: 200 },
+              // Long enough for the child's row to exist first, even on a slow machine.
+              { expire: 2_000 },
             )
           },
         })
@@ -174,5 +175,64 @@ for (const factory of [
       },
       TEST_MS,
     )
+
+    // With steps.concurrency 1 a parent holds the only slot, so its child stays queued. An
+    // aborted or failing parent must not wait for a child that never started: that child
+    // starts after the parent settles, sees the abort and writes no row.
+    for (const path of ['times out', 'throws', 'returns without awaiting it'] as const) {
+      it(
+        `a parent that ${path} does not wait for a child still queued behind it`,
+        async () => {
+          const instance = await factory.create()
+          const action = defineAction()({
+            name: `queued-child-${path.replaceAll(' ', '-')}`,
+            steps: { concurrency: 1, retry: { limit: 0 } },
+            handler: async (ctx) => {
+              await ctx.step(
+                'parent',
+                async (stepCtx) => {
+                  const child = stepCtx.step('child', async () => ({}))
+                  if (path === 'times out') return child
+                  child.catch(() => undefined)
+                  if (path === 'throws') throw new Error('parent failure')
+                  return {}
+                },
+                { expire: 300 },
+              )
+            },
+          })
+          const client = new Client({
+            database: instance.adapter,
+            actions: { action },
+            syncPattern: false,
+            recoverJobsOnStart: false,
+            logger: 'silent',
+          })
+          try {
+            expect(await client.start()).toBe(true)
+            const jobId = await client.runAction('action', {})
+            await client.fetch()
+            const job = await client.waitForJob(jobId, { timeout: 5_000 })
+            expect(job?.status).toBe('failed')
+            expect((job?.error as { name?: string } | null)?.name).toBe(
+              path === 'times out'
+                ? 'StepTimeoutError'
+                : path === 'throws'
+                  ? 'NonRetriableError'
+                  : 'UnhandledChildStepsError',
+            )
+            // The queued child never started, so it has no row.
+            const steps = (await client.getJobSteps({ jobId })).steps
+            expect(steps.map((step) => [step.name, step.status])).toEqual([['parent', 'failed']])
+          } finally {
+            const begun = performance.now()
+            expect(await client.stop()).toBe(true)
+            expect(performance.now() - begun).toBeLessThan(2_000)
+            await instance.deleteDb()
+          }
+        },
+        TEST_MS,
+      )
+    }
   })
 }

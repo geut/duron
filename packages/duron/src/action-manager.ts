@@ -143,16 +143,6 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   }
 
   /**
-   * Wait for the queue to drain (all jobs completed).
-   *
-   * @returns Promise that resolves when the queue is drained
-   */
-  async drain(): Promise<void> {
-    // fastq's `drain` is the hook called when the queue empties; `drained()` waits for it.
-    return this.#queue.drained()
-  }
-
-  /**
    * Stop the action manager.
    * Aborts all active jobs and waits for the queue to drain.
    *

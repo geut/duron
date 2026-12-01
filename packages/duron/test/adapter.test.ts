@@ -708,7 +708,8 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         expect(secondary.jobs.map((job) => job.id)).toEqual([ids[1]!, ids[3]!, ids[2]!, ids[0]!])
         expect(secondary.total).toBe(4)
         for (const [sort, expected] of [
-          [[], ids],
+          // An empty sort is the default (startedAt desc): all unstarted, so id desc.
+          [[], ids.toReversed()],
           [[{ field: 'description', order: 'asc' }], ids],
           [[{ field: 'description', order: 'desc' }], ids.toReversed()],
           [
@@ -1037,9 +1038,10 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
           }
         }
         try {
+          // `sort: []` uses the default sort (startedAt desc): all unstarted, so id desc.
           for (const [page, expected] of [
-            [1, [ids[0]!, ids[1]!]],
-            [2, [ids[2]!, ids[3]!]],
+            [1, [ids[5]!, ids[4]!]],
+            [2, [ids[3]!, ids[2]!]],
             [9, []],
           ] as const) {
             payloadBatches.length = 0
@@ -1168,9 +1170,13 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
             cases.push([{ [field]: new Date('2026-01-01T00:00:01Z') }, [1, 2]])
           }
           for (const [filters, expected] of cases) {
+            // `sort: []` uses the default sort: startedAt desc, seeded in rank order.
             const result = await adapter.getJobs({ filters, sort: [], pageSize: 2 })
             expect(result.jobs.map((job) => job.id)).toEqual(
-              expected.slice(0, 2).map((rank) => ids[rank]!),
+              expected
+                .toReversed()
+                .slice(0, 2)
+                .map((rank) => ids[rank]!),
             )
             expect(result.total).toBe(expected.length)
             const empty = await adapter.getJobs({ filters, sort: [], page: 9, pageSize: 2 })

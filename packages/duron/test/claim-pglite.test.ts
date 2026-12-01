@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, spyOn } from 'bun:test'
 
 import type { PGlite } from '@electric-sql/pglite'
 import pino from 'pino'
@@ -272,6 +272,99 @@ describe('PGLite claim transaction', () => {
       }
     })
   }
+
+  // Serial: it pins the global Math.random so the last backoff is its full 160 ms.
+  it.serial('stop ends a pending claim-retry delay at once', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    adapter.setId('claim-pglite')
+    const random = spyOn(Math, 'random').mockReturnValue(0.999)
+    let stopping: Promise<boolean> | undefined
+    let stopAt = 0
+    adapter.setLogger(
+      pino(
+        { level: 'debug' },
+        {
+          write: (line: string) => {
+            const entry = JSON.parse(line)
+            // Stop 20 ms into the 160 ms delay before the 5th retry.
+            if (/claim conflict/.test(entry['msg']) && entry['attempt'] === 5) {
+              expect(entry['delay']).toBe(160)
+              setTimeout(() => {
+                stopAt = performance.now()
+                stopping ??= adapter.stop()
+              }, 20)
+            }
+          },
+        },
+      ),
+    )
+    try {
+      await adapter.start()
+      await injectSerializationFailures(engineOf(adapter), null)
+      await createJobs(adapter, 1, 1)
+      const failed = await adapter.fetch({ batch: 1 }).then(
+        () => null,
+        (error: unknown) => error,
+      )
+      const surfacedAfter = performance.now() - stopAt
+      expect(sqlState(failed)).toBe('40001')
+      expect(stopAt).toBeGreaterThan(0)
+      // The delay ended with the stop, well before its 160 ms.
+      expect(surfacedAfter).toBeLessThan(100)
+      expect(await stopping).toBe(true)
+    } finally {
+      random.mockRestore()
+      await adapter.stop()
+    }
+  })
+
+  it('logs a claim conflict surfaced by a normal stop at debug level, not as errors', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    const entries: Array<Record<string, any>> = []
+    let client: Client<any, any> | null = null
+    let stopRequested = false
+    const stopped = Promise.withResolvers<boolean>()
+    const logger = pino(
+      { level: 'debug' },
+      {
+        write: (line: string) => {
+          const entry = JSON.parse(line)
+          entries.push(entry)
+          // The first retried conflict of the startup claim: stop the Client now.
+          if (/claim conflict/.test(entry['msg']) && !stopRequested) {
+            stopRequested = true
+            client!.stop().then(stopped.resolve, stopped.reject)
+          }
+        },
+      },
+    )
+    const action = defineAction()({
+      name: 'claim-stop',
+      input: z.object({}),
+      output: z.object({}),
+      handler: async () => ({}),
+    })
+    // The job exists before start, so the startup claim conflicts (persistent fault).
+    client = new Client({
+      database: adapter,
+      actions: { claimStop: action },
+      syncPattern: 'pull',
+      pullInterval: 60_000,
+      recoverJobsOnStart: false,
+      recoverJobsInterval: 0,
+      logger,
+    })
+    adapter.setId('claim-stop')
+    expect(await adapter.start()).toBe(true)
+    await injectSerializationFailures(engineOf(adapter), null)
+    await createJobs(adapter, 1, 1)
+    expect(await client.start()).toBe(true)
+    expect(await Promise.race([stopped.promise, Bun.sleep(5_000).then(() => 'no stop')])).toBe(true)
+    // The surfaced conflict is reported at debug level by the adapter and by discovery.
+    expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
+    expect(entries.some((entry) => entry['msg'] === 'Error in Adapter.fetch()')).toBe(true)
+    expect(entries.some((entry) => /Background claim failed/.test(entry['msg']))).toBe(true)
+  })
 
   it('does not pause Client discovery for a single claim conflict', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })

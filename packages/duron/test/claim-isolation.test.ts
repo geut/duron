@@ -914,7 +914,9 @@ suite('Native PostgreSQL claim admission', () => {
       // A round has a natural conflict only sometimes, so rounds repeat (bounded) until
       // at least one conflict was retried.
       let active = 0
-      for (let round = 0; round < 40 && conflicts().length === 0; round++) {
+      // 100 rounds (measured: at most 14 needed) leave margin for quiet or slow CI runners;
+      // a round takes tens of milliseconds.
+      for (let round = 0; round < 100 && conflicts().length === 0; round++) {
         const ids = await createJobs(claimers[0]!.adapter, 30, 10_000)
         const claimed: string[] = []
         // Every claimer claims in a tight loop until a claim comes back empty.
@@ -948,5 +950,5 @@ suite('Native PostgreSQL claim admission', () => {
     } finally {
       await db.cleanup()
     }
-  }, 30_000)
+  }, 60_000)
 })

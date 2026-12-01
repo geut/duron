@@ -328,8 +328,10 @@ export class Lifecycle {
     await this.#settlePhase('startup settlement', this.#startupWork, failures)
     this.#drained = await this.#settlePhase('admitted-work drain', this.#work, failures)
     this.#ordinaryOpen = false
+    // Report quiesce failures once, in the attempt that observed them; a repeated stop
+    // then returns true when nothing else failed.
     failures.push(
-      ...this.#quiesceFailures.map((error): LifecycleFailure => ({
+      ...this.#quiesceFailures.splice(0).map((error): LifecycleFailure => ({
         error,
         phase: 'admitted-work drain',
       })),

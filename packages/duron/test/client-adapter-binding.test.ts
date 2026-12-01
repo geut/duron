@@ -112,3 +112,35 @@ describe('Client adapter binding', () => {
     }
   })
 })
+
+describe('Client.fetch without a started Client', () => {
+  it('rejects instead of hanging when start() resolves false while the lifecycle accepts work', async () => {
+    // A public Adapter.start override that declines to start.
+    class DecliningAdapter extends PGLiteAdapter {
+      override async start() {
+        return false
+      }
+    }
+    const adapter = new DecliningAdapter({ connection: ':memory:' })
+    const action = defineAction()({ name: 'declined', handler: async () => ({}) })
+    const client = new Client({
+      database: adapter,
+      actions: { action },
+      syncPattern: false,
+      logger: 'silent',
+    })
+    try {
+      expect(await client.start()).toBe(false)
+      const outcome = await Promise.race([
+        client.fetch().then(
+          () => 'fulfilled',
+          (error: Error) => error.message,
+        ),
+        Bun.sleep(2_000).then(() => 'hung'),
+      ])
+      expect(outcome).toBe('Client is not started: start() resolved false')
+    } finally {
+      await client.stop()
+    }
+  })
+})

@@ -454,7 +454,10 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
         const result = await this._fetch(parsedOptions)
         return JobsArrayResultSchema.parse(result)
       } catch (error) {
-        this.#logger?.error(error, 'Error in Adapter.fetch()')
+        // A claim that fails once stop began (for example a conflict it no longer retries)
+        // is part of a normal shutdown: report it at debug level.
+        if (this.#lifecycle.accepting) this.#logger?.error(error, 'Error in Adapter.fetch()')
+        else this.#logger?.debug(error, 'Error in Adapter.fetch()')
         throw error
       }
     })

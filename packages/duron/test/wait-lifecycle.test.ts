@@ -9,6 +9,35 @@ for (const factory of [
   ...(process.env['POSTGRES_TEST'] === 'true' ? [postgresFactory] : []),
 ]) {
   describe(`Wait lifecycle with ${factory.name}`, () => {
+    it('resolves a pending wait with null on stop; a wait started after stop rejects', async () => {
+      const instance = await factory.create()
+      const client = new Client({
+        database: instance.adapter,
+        syncPattern: false,
+        logger: 'silent',
+      })
+      try {
+        expect(await client.start()).toBe(true)
+        const jobId = await instance.adapter.createJob({
+          queue: 'wait-stop',
+          groupKey: '@default',
+          input: {},
+          timeoutMs: 60_000,
+          checksum: 'wait-stop',
+          concurrencyLimit: 1,
+          concurrencyStepLimit: 1,
+        })
+        const pending = client.waitForJob(jobId!)
+        await Bun.sleep(50)
+        expect(await client.stop()).toBe(true)
+        expect(await pending).toBeNull()
+        await expect(client.waitForJob(jobId!)).rejects.toThrow('Lifecycle is not accepting work')
+      } finally {
+        await client.stop().catch(() => undefined)
+        await instance.deleteDb()
+      }
+    })
+
     for (const waitReadTimeout of [40, 15_000]) {
       it(`retains the shared five-second drain with a ${waitReadTimeout}ms read budget`, async () => {
         const instance = await factory.create()

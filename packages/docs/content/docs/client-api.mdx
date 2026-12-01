@@ -298,7 +298,7 @@ const jobId = await client.runAction('sendEmail', {
 
 Manually fetch and process jobs from the database.
 
-Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. Direct `client.database.fetch()` calls are outside this coordination.
+Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. If the Client did not start (`start()` resolved `false`, for example because a custom adapter's `start()` declined), the call rejects instead of waiting. Direct `client.database.fetch()` calls are outside this coordination.
 
 ```ts
 const jobs = await client.fetch({
@@ -488,9 +488,9 @@ Job records include input, output, and error, but not steps. A terminal job rest
 active storage remains visible under its status filter.
 
 SQL adapters apply every requested sort key in order, then break ties by job ID in the
-direction of the last sort key (ID descending when that key is descending). An empty
-sort array uses only ID ascending. The order is total, so while the jobs do not change,
-every job appears on exactly one page. The default is `startedAt` descending. Nulls
+direction of the last sort key (ID descending when that key is descending). The order
+is total, so while the jobs do not change, every job appears on exactly one page. The
+default, also for an empty sort array, is `startedAt` descending. Nulls
 sort last ascending and first descending. Text (`status`, `actionName`, `description`)
 uses byte order (Unicode code point order in a UTF-8 database): it does not depend on
 the database locale and, unlike JavaScript UTF-16 order, sorts characters above U+FFFF
@@ -644,7 +644,7 @@ const job = await client.waitForJob(jobId)
 - `options.timeout` - Optional caller waiting timeout in milliseconds. Expiry resolves this waiter to `null`; omission means no caller timeout. This is separate from the Client's `waitReadTimeout`.
 - `options.signal` - Optional AbortSignal to cancel waiting. If aborted, the promise resolves to `null`.
 
-**Returns:** A terminal result containing `id`, `actionName`, `status`, `groupKey`, `description`, `input`, `output`, and `error`. Returns `null` on caller timeout/abort, stop, initial-check failure/expiry, or missing detail after a terminal status/hint. `null` does not mean the job failed.
+**Returns:** A terminal result containing `id`, `actionName`, `status`, `groupKey`, `description`, `input`, `output`, and `error`. Returns `null` on caller timeout/abort, initial-check failure/expiry, missing detail after a terminal status/hint, or when `stop()` begins while the wait is pending. A call made after `stop()` began rejects with `Lifecycle is not accepting work` instead. `null` does not mean the job failed.
 
 **Example:**
 

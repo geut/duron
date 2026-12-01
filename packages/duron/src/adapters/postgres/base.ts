@@ -52,6 +52,7 @@ import {
   type GetJobsOptions,
   type GetJobsResult,
   type Job,
+  type JobSort,
   type JobStatusResult,
   type JobStep,
   type JobStepStatusResult,
@@ -142,6 +143,7 @@ export abstract class PostgresBaseAdapter<
   private lastPrunedAt: Date | null = null
   private initialized = false
   protected ownedClosed = false
+  private readonly claimRetryWakers = new Set<() => void>()
   private listenerObligations: Array<{ done: boolean }> = []
   private readonly waitReadContext = new AsyncLocalStorage<{
     db: DrizzleDatabase
@@ -172,7 +174,12 @@ export abstract class PostgresBaseAdapter<
     this._initDb()
     this._guardTransactions()
     registerWaitReadExecutor(this, (budget, work) => this._executeWaitRead(budget, work))
-    lifecycleFor(this).onQuiesce(() => this._stopScheduler())
+    lifecycleFor(this).onQuiesce(() => {
+      this._stopScheduler()
+      // Stop ends pending claim-retry delays at once; their claims then surface the conflict.
+      // Each waker deletes itself; deleting the current entry is safe during Set iteration.
+      for (const wake of this.claimRetryWakers) wake()
+    })
   }
 
   /**
@@ -267,7 +274,7 @@ export abstract class PostgresBaseAdapter<
         WHERE last_seen_at < now() - interval '24 hours'
       `)
     } catch (error) {
-      if (!this._isUninitializedLivenessAbsence(error)) throw error
+      if (!(await this._isUninitializedLivenessAbsence(error))) throw error
     }
 
     if (!lifecycleFor(this).accepting) return
@@ -377,26 +384,31 @@ export abstract class PostgresBaseAdapter<
         .delete(this.tables.clientsTable)
         .where(eq(this.tables.clientsTable.client_id, this.id))
     } catch (error) {
-      if (!this._isUninitializedLivenessAbsence(error)) throw error
+      if (!(await this._isUninitializedLivenessAbsence(error))) throw error
     }
   }
 
-  private _isUninitializedLivenessAbsence(error: unknown): boolean {
+  // Before migration, a liveness statement fails with SQLSTATE 42P01 (undefined_table).
+  // The SQLSTATE plus a to_regclass probe of the clients table identify that case, not the
+  // message text, which follows the server's lc_messages locale. Any other missing relation
+  // (the probe finds the clients table) is rethrown.
+  private async _isUninitializedLivenessAbsence(error: unknown): Promise<boolean> {
     if (this.initialized) return false
     let cause = error
     const seen = new Set<unknown>()
+    let undefinedTable = false
     while (cause instanceof Error && !seen.has(cause)) {
       seen.add(cause)
-      if (
-        'code' in cause &&
-        cause.code === '42P01' &&
-        cause.message === `relation "${this.schema}.clients" does not exist`
-      ) {
-        return true
-      }
+      if ('code' in cause && cause.code === '42P01') undefinedTable = true
       cause = cause.cause
     }
-    return false
+    if (!undefinedTable) return false
+    const [row] = this._map(
+      await this.db.execute<{ missing: boolean }>(
+        sql`SELECT to_regclass(format('%I.%I', ${this.schema}::text, 'clients')) IS NULL AS missing`,
+      ),
+    )
+    return row?.missing === true
   }
 
   /**
@@ -1220,11 +1232,27 @@ export abstract class PostgresBaseAdapter<
           { err: conflict, attempt, retries: CLAIM_CONFLICT_RETRIES, delay },
           'Retrying claim conflict (SQLSTATE 40001)',
         )
-        await new Promise((resolve) => setTimeout(resolve, delay))
-        // Stop began during the delay: surface the conflict instead of claiming again.
+        await this._claimRetryDelay(delay)
+        // Stop began during the delay (which it ends early): surface the conflict instead
+        // of claiming again.
         if (!lifecycle.accepting) throw error
       }
     }
+  }
+
+  /** Wait `delay` ms, or less when stop begins (quiesce wakes the waiter). */
+  private _claimRetryDelay(delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      // Stop may have begun since the pre-delay check (for example from the retry log).
+      if (!lifecycleFor(this).accepting) return resolve()
+      const wake = () => {
+        clearTimeout(timer)
+        this.claimRetryWakers.delete(wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, delay)
+      this.claimRetryWakers.add(wake)
+    })
   }
 
   /** One claim attempt in its own SERIALIZABLE transaction. */
@@ -1451,51 +1479,50 @@ export abstract class PostgresBaseAdapter<
       `,
     )
 
-    if (unresponsiveClientIds.length > 0) {
-      recoveredCount += await this._recoverLockedJobs(
-        sql`
-          SELECT j.id
-          FROM ${this.tables.jobsActiveTable} j
-          WHERE j.status = ${JOB_STATUS_ACTIVE}
-            AND j.client_id IN ${unresponsiveClientIds}
-            AND (j.expires_at IS NULL OR j.expires_at > now())
-            ${notHeld}
-          FOR UPDATE OF j SKIP LOCKED
-        `,
-        (lockedIds) => sql`
-        WITH locked_jobs AS (
-          SELECT j.id
-          FROM ${this.tables.jobsActiveTable} j
-          WHERE j.status = ${JOB_STATUS_ACTIVE}
-            AND j.client_id IN ${unresponsiveClientIds}
-            AND (j.expires_at IS NULL OR j.expires_at > now())
-            AND j.id = ANY(${lockedIds})
-          FOR UPDATE OF j SKIP LOCKED
-        ),
-        updated_jobs AS (
-          UPDATE ${this.tables.jobsActiveTable} j
-          SET status = ${JOB_STATUS_CREATED},
-              started_at = NULL,
-              expires_at = NULL,
-              finished_at = NULL,
-              output = NULL,
-              error = NULL,
-              updated_at = now()
-          WHERE EXISTS (SELECT 1 FROM locked_jobs lj WHERE lj.id = j.id)
-          RETURNING id, checksum
-        ),
-        deleted_steps AS (
-          DELETE FROM ${this.tables.jobStepsActiveTable} s
-          WHERE EXISTS (
-            SELECT 1 FROM updated_jobs uj
-            WHERE uj.id = s.job_id
-            AND uj.checksum NOT IN ${checksums}
-          )
-        )
-        SELECT id FROM updated_jobs
+    // Requeue unexpired active jobs from unresponsive clients
+    recoveredCount += await this._recoverLockedJobs(
+      sql`
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id IN ${unresponsiveClientIds}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+          ${notHeld}
+        FOR UPDATE OF j SKIP LOCKED
       `,
+      (lockedIds) => sql`
+      WITH locked_jobs AS (
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id IN ${unresponsiveClientIds}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+          AND j.id = ANY(${lockedIds})
+        FOR UPDATE OF j SKIP LOCKED
+      ),
+      updated_jobs AS (
+        UPDATE ${this.tables.jobsActiveTable} j
+        SET status = ${JOB_STATUS_CREATED},
+            started_at = NULL,
+            expires_at = NULL,
+            finished_at = NULL,
+            output = NULL,
+            error = NULL,
+            updated_at = now()
+        WHERE EXISTS (SELECT 1 FROM locked_jobs lj WHERE lj.id = j.id)
+        RETURNING id, checksum
+      ),
+      deleted_steps AS (
+        DELETE FROM ${this.tables.jobStepsActiveTable} s
+        WHERE EXISTS (
+          SELECT 1 FROM updated_jobs uj
+          WHERE uj.id = s.job_id
+          AND uj.checksum NOT IN ${checksums}
+        )
       )
-    }
+      SELECT id FROM updated_jobs
+    `,
+    )
 
     return recoveredCount
   }
@@ -2195,8 +2222,10 @@ export abstract class PostgresBaseAdapter<
     const [count] = await this.db
       .select({ total: sql<number>`count(*)`.mapWith(Number) })
       .from(matchingIds)
-    const sortInput = options?.sort ?? { field: 'startedAt', order: 'desc' }
-    const sorts = Array.isArray(sortInput) ? sortInput : [sortInput]
+    // No sort, or an empty sort array, uses the default sort (as the server does).
+    const sortInput = options?.sort ?? []
+    const sorts: JobSort[] = Array.isArray(sortInput) ? [...sortInput] : [sortInput]
+    if (sorts.length === 0) sorts.push({ field: 'startedAt', order: 'desc' })
     // Sort keys are the stored columns so the per-table (column, id) indexes can serve them
     // (Merge Append over index scans of jobs_active and jobs_archive):
     // - timestamps sort by their stored (microsecond) precision;

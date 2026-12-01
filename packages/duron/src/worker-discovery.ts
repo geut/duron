@@ -292,7 +292,9 @@ export class WorkerDiscovery {
       if (request.kind === 'manual') {
         request.reject(error)
       } else {
-        this.#options.logger.error(
+        // After stop began, a failed chain is part of a normal shutdown: debug, not error.
+        const stopping = this.#stopped || !this.#options.lifecycle.accepting
+        this.#options.logger[stopping ? 'debug' : 'error'](
           { error, stage, triggers: [...request.triggers] },
           `[Duron] [WorkerDiscovery] Background ${stage} failed`,
         )

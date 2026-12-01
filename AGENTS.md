@@ -107,7 +107,10 @@ bun run build:docs  # docs only
 
 ## CI
 
-Workflow `.github/workflows/test.yml` runs: `bun install` → `typecheck` → `lint` → `test`.
+Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 1.4.5) has two jobs:
+
+- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun test` (mostly PGlite; a few suites also run PostgreSQL through `test/docker.ts` without `POSTGRES_TEST`).
+- `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun test`. `test/docker.ts` starts the container on the runner's Docker.
 
 ## Branch Workflow
 

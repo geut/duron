@@ -769,16 +769,21 @@ export class Client<
    * Calls are served one at a time with automatic discovery; a call may wait behind an
    * admitted chain (including a due recovery) or a failure cooldown. It returns after its claim,
    * not after the claimed handlers finish. Without actions it returns [] without claiming.
+   * Rejects when the Client did not start (`start()` resolved `false`), instead of waiting
+   * for a discovery that never runs.
    *
    * @param [options.batchSize] - Maximum number of jobs to fetch in this batch (defaults to `batchSize` from client options)
    * @returns Promise resolving to the array of fetched jobs
    */
   async fetch(options: FetchOptions = {}) {
     return this.#lifecycle.run(async () => {
-      await this.start()
+      const started = await this.start()
 
       if (!this.#discovery) {
         return []
+      }
+      if (!started) {
+        throw new Error('Client is not started: start() resolved false')
       }
 
       return this.#discovery.fetch(options.batchSize ?? this.#options.batchSize)
@@ -988,7 +993,9 @@ export class Client<
    *
    * @param jobId - The ID of the job to wait for
    * @param options - Optional configuration including timeout
-   * @returns Terminal result, or null on timeout/abort/stop, initial read failure/expiry, or missing detail
+   * @returns Terminal result, or null on timeout/abort, initial read failure/expiry, missing
+   * detail, or when `stop()` begins while the wait is pending. A call made after `stop()`
+   * began rejects (`Lifecycle is not accepting work`) instead of returning null.
    */
   async waitForJob(
     jobId: string,

@@ -141,7 +141,6 @@ export abstract class PostgresBaseAdapter<
   private pruneConfig: PruneSchedulerConfig | null = null
   private lastPrunedAt: Date | null = null
   private initialized = false
-  // Set by the first successful recovery after start; later recoveries skip own jobs.
   protected ownedClosed = false
   private listenerObligations: Array<{ done: boolean }> = []
   private readonly waitReadContext = new AsyncLocalStorage<{

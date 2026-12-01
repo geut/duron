@@ -595,7 +595,7 @@ for (const factory of factories) {
       'E5: a rejected write suppresses without replay; periodic recovery later requeues the unexpired job (fault-injected, default recoverJobsOnStart)',
       async () => {
         // Startup recovery on (the default): the own id stays in every later recovery.
-        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 500 })
+        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 1_500 })
         const startedAt = performance.now()
         try {
           let target: string | null = null
@@ -629,7 +629,7 @@ for (const factory of factories) {
 
           // The next due periodic recovery requeues this Client's own unheld active job, and
           // the same discovery turn claims it again: the claim is not suppressed.
-          await Bun.sleep(Math.max(0, startedAt + 600 - performance.now()))
+          await Bun.sleep(Math.max(0, startedAt + 1_600 - performance.now()))
           expect((await h.client.fetch()).map((job) => job.id)).toEqual([target])
           await eventually(
             async () => (await status(h.adapter, target!)) === 'completed',
@@ -676,7 +676,7 @@ for (const factory of factories) {
     it(
       'E5: after a rejected write an expired job is archived failed by periodic recovery (fault-injected, default recoverJobsOnStart)',
       async () => {
-        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 500 })
+        const h = await harness(factory, { recoverJobsOnStart: true, recoverJobsInterval: 1_500 })
         const startedAt = performance.now()
         try {
           let target: string | null = null
@@ -691,9 +691,9 @@ for (const factory of factories) {
           await fetching
           await h.sentinel()
           expect(h.starts).not.toContain(target)
-          // Past the job's 300 ms expiry and the 500 ms recovery interval: the discovery turn
+          // Past the job's 300 ms expiry and the 1500 ms recovery interval: the discovery turn
           // of this fetch archives the expired own job before it claims.
-          await Bun.sleep(Math.max(400, startedAt + 600 - performance.now()))
+          await Bun.sleep(Math.max(400, startedAt + 1_600 - performance.now()))
           expect(await h.client.fetch()).toEqual([])
           expect(await status(h.adapter, target)).toBe('failed')
           expect(cancels.for(target)).toHaveLength(1)

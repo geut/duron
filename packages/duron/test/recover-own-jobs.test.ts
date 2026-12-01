@@ -185,14 +185,18 @@ for (const engine of engines) {
 
           // A Client uses this adapter (its id becomes the own id). Without the Client's held
           // ids, a direct call cannot tell which own jobs are running, so it skips them all.
-          const action = defineAction()({ name: 'own-recovery', handler: async () => ({}) })
-          new Client({
+          const actions = {
+            action: defineAction()({ name: 'own-recovery', handler: async () => ({}) }),
+          }
+          const client = new Client({
             id: OWN,
             database: adapter,
-            actions: { action },
+            actions,
             syncPattern: false,
             logger: 'silent',
           })
+          expect(client.getConfig().actions).toBe(actions)
+          expect(adapter.id).toBe(OWN)
           expect(await adapter.recoverJobs({ checksums: [CHECKSUM] })).toBe(0)
           expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
         }),

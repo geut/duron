@@ -26,7 +26,7 @@ import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
-import { markClientAdapter } from './recovery-scope.js'
+import { markClientAdapter, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
 import { WaitManager } from './wait-manager.js'
 import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
@@ -435,9 +435,20 @@ export class Client<
   /**
    * Create a new Duron Client instance.
    *
+   * Use one adapter instance per Client: Clients on one adapter would share its client id,
+   * its liveness row and its lifecycle, and each one's recovery would requeue the other's
+   * running jobs.
+   *
    * @param options - Configuration options for the client
+   * @throws {TypeError} When another Client already uses `options.database`.
    */
   constructor(options: ClientOptions<TActions, TVariables>) {
+    if (usedByClient(options.database)) {
+      throw new TypeError(
+        'This adapter is already used by another Client. Create one adapter instance per ' +
+          'Client: Clients on one adapter share its client id and lifecycle.',
+      )
+    }
     const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()

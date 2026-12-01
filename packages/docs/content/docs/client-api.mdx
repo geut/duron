@@ -29,7 +29,7 @@ const client = duron({
 
 ### `database`
 
-**Required.** The database adapter to use.
+**Required.** The database adapter to use. Use one adapter instance per Client: the Client sets the adapter's client ID and owns its lifecycle (stopping the Client stops the adapter). Creating a second Client with an adapter that a Client already uses throws a `TypeError`.
 
 ```ts
 {
@@ -184,7 +184,7 @@ Startup recovery, like every recovery Duron runs for this Client, also rescues j
 
 Periodic recovery is part of worker discovery, not a separate timer: when a discovery turn runs and more than this interval has elapsed, recovery runs first. Elapsed time is measured with a process-local monotonic clock (`performance.now()`, whole milliseconds), so changes to the system clock do not affect it. A successful startup recovery starts the interval; after that, each recovery attempt starts it again when that attempt finishes, whether it succeeded or failed. Exactly reaching the interval is not enough; it must be exceeded. Without startup recovery, the first discovery turn recovers. If a recovery attempt fails, that turn claims nothing and the `pullInterval` cooldown applies; later turns claim as usual until the next recovery is due.
 
-Recovery runs while this Client's jobs are running and does not pause claiming: after the recovery, the same discovery turn claims as usual. It rescues other workers' abandoned jobs and this Client's own active jobs that it no longer holds locally, and it never touches a job this Client holds: claimed, queued behind `actionConcurrencyLimit`, running or writing its result, including a timed-out handler that still runs. So an own job that a rejected write left active (a failed `cancelJob` before the handler started, or a failed final `completeJob`/`failJob` write) is requeued and runs again, or is archived as `failed` if it expired, by the next recovery. This covers Duron's own startup and periodic recovery. A direct `client.database.recoverJobs()` call cannot see which jobs this Client holds, so it skips this Client's own `id` entirely and rescues only other owners. One recovery call can affect any number of jobs and has no time limit.
+Recovery runs while this Client's jobs are running and does not pause claiming: after the recovery, the same discovery turn claims as usual. It rescues other workers' abandoned jobs and this Client's own active jobs that it no longer holds locally, and it never touches a job this Client holds: claimed, queued behind `actionConcurrencyLimit`, running or writing its result, including a timed-out handler that still runs. So an own job that a rejected write left active is requeued and runs again, or is archived as `failed` if it expired, by the next recovery: a failed `cancelJob` before the handler started, a failed final `completeJob`/`failJob` write, or a failed cancellation write of a running job after its abort. A job claimed by a direct `client.database.fetch()` is not held either, so recovery requeues it too. This covers Duron's own startup and periodic recovery. A direct `client.database.recoverJobs()` call cannot see which jobs this Client holds, so it skips this Client's own `id` entirely and rescues only other owners. One recovery call can affect any number of jobs and has no time limit.
 
 Recovery checks for:
 

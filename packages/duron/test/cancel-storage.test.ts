@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
+import pino from 'pino'
 import postgres from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
@@ -760,11 +761,15 @@ suite('Native PostgreSQL cancellation storage', () => {
     )
 
     it(
-      'J3: a claim whose snapshot predates a committed cancellation rejects with 40001 and publishes nothing',
+      'J3: a claim whose snapshot predates a committed cancellation conflicts (40001), retries and publishes nothing',
       async () => {
         await withDatabase(async (db) => {
           const c = await db.adapter('c')
           const f = await db.adapter('f')
+          const conflicts: Array<Record<string, any>> = []
+          f.setLogger(
+            pino({ level: 'debug' }, { write: (line: string) => conflicts.push(JSON.parse(line)) }),
+          )
           const jobId = await createJob(c)
           await db.installClaimBarrier('f')
           await db.hold()
@@ -774,7 +779,11 @@ suite('Native PostgreSQL cancellation storage', () => {
             await db.waitingAtAdvisory('f')
             expect(fulfilment(await db.observe(c.cancelJob({ jobId })))).toBe(true)
             await db.release()
-            expect(sqlState(rejection(await claim))).toBe('40001')
+            // The stale attempt rolls back with 40001; the retry no longer sees the job.
+            expect(fulfilment(await claim)).toEqual([])
+            expect(
+              conflicts.filter((e) => /claim conflict/.test(e['msg'])).map((e) => e['err']['code']),
+            ).toEqual(['40001'])
             const job = await db.job(jobId)
             expect(job.active).toBeNull()
             expect(job.archive?.['status']).toBe('cancelled')

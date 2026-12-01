@@ -691,7 +691,8 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
         const jobId = await client.runAction('deeplyNestedAction', {})
 
         // Start fetching but cancel quickly. A cancel that lands after the
-        // SERIALIZABLE claim's snapshot can reject the claim with SQLSTATE 40001.
+        // SERIALIZABLE claim's snapshot makes the claim retry; only a persistent
+        // conflict rejects with SQLSTATE 40001.
         const fetchPromise = client.fetch({ batchSize: 10 }).then(
           () => undefined,
           (error: { code?: string; cause?: { code?: string } }) => {

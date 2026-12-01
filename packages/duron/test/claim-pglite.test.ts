@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 
 import type { PGlite } from '@electric-sql/pglite'
+import pino from 'pino'
 import { z } from 'zod'
 
 import { defineAction } from '../src/action.js'
@@ -31,6 +32,51 @@ async function createJobs(adapter: PGLiteAdapter, count: number, concurrencyLimi
 
 function engineOf(adapter: PGLiteAdapter): PGlite {
   return (adapter as unknown as { db: { $client: PGlite } }).db.$client
+}
+
+// Owned test-only fault: the claim UPDATE raises SQLSTATE 40001 for the first `failures`
+// attempts (all attempts when null). A sequence counts attempts across rollbacks.
+async function injectSerializationFailures(engine: PGlite, failures: number | null) {
+  await engine.exec(`
+    CREATE SEQUENCE duron.claim_test_attempts;
+    CREATE FUNCTION duron.claim_test_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF nextval('duron.claim_test_attempts') <= ${failures ?? 1_000_000} THEN
+        RAISE EXCEPTION 'injected claim conflict' USING ERRCODE = '40001';
+      END IF;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER claim_test_conflict AFTER UPDATE ON duron.jobs_active
+      FOR EACH STATEMENT EXECUTE FUNCTION duron.claim_test_conflict();
+  `)
+  return async () => {
+    await engine.exec('DROP TRIGGER claim_test_conflict ON duron.jobs_active')
+  }
+}
+
+async function claimAttempts(engine: PGlite): Promise<number> {
+  const rows = await engine.query<{ value: string }>(
+    'SELECT last_value::text AS value FROM duron.claim_test_attempts',
+  )
+  return Number(rows.rows[0]!.value)
+}
+
+function captureLogs() {
+  const entries: Array<Record<string, any>> = []
+  const logger = pino(
+    { level: 'debug' },
+    { write: (line: string) => entries.push(JSON.parse(line)) },
+  )
+  return {
+    logger,
+    at: (level: number) => entries.filter((entry) => entry['level'] === level),
+    conflicts: () => entries.filter((entry) => /claim conflict/.test(entry['msg'])),
+  }
+}
+
+function sqlState(error: unknown): unknown {
+  const value = error as { code?: unknown; cause?: { code?: unknown } } | null
+  return value?.code ?? value?.cause?.code
 }
 
 describe('PGLite claim transaction', () => {
@@ -102,6 +148,170 @@ describe('PGLite claim transaction', () => {
       await adapter.stop()
     }
   })
+
+  it('retries a 40001 claim conflict in a fresh transaction and claims the job once', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    adapter.setId('claim-pglite')
+    const logs = captureLogs()
+    adapter.setLogger(logs.logger)
+    try {
+      await adapter.start()
+      const engine = engineOf(adapter)
+      await injectSerializationFailures(engine, 2)
+      const [id] = await createJobs(adapter, 1, 1)
+      expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([id!])
+      expect(await claimAttempts(engine)).toBe(3)
+      // Each retried conflict is logged at debug level; nothing is logged at error level.
+      const conflicts = logs.conflicts()
+      expect(conflicts.map((entry) => [entry['level'], entry['attempt']])).toEqual([
+        [20, 1],
+        [20, 2],
+      ])
+      expect(conflicts.every((entry) => sqlState(entry['err']) === '40001')).toBe(true)
+      expect(logs.at(50)).toEqual([])
+      // Claimed exactly once: one active row, and no further claim finds it.
+      const statuses = await engine.query<{ status: string }>(
+        'SELECT status FROM duron.jobs_active',
+      )
+      expect(statuses.rows.map((row) => row.status)).toEqual(['active'])
+      expect(await adapter.fetch({ batch: 1 })).toEqual([])
+    } finally {
+      await adapter.stop()
+    }
+  })
+
+  it('surfaces a persistent 40001 after 5 backed-off retries and claims nothing', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    adapter.setId('claim-pglite')
+    const logs = captureLogs()
+    adapter.setLogger(logs.logger)
+    try {
+      await adapter.start()
+      const engine = engineOf(adapter)
+      const disarm = await injectSerializationFailures(engine, null)
+      const [id] = await createJobs(adapter, 1, 1)
+      const failed = await adapter.fetch({ batch: 1 }).then(
+        () => null,
+        (error: unknown) => error,
+      )
+      expect(sqlState(failed)).toBe('40001')
+      // One attempt plus 5 retries; the final failure is not logged as a retried conflict.
+      expect(await claimAttempts(engine)).toBe(6)
+      const conflicts = logs.conflicts()
+      expect(conflicts.map((entry) => entry['attempt'])).toEqual([1, 2, 3, 4, 5])
+      // Exponential full-jitter backoff: retry n waits 1..min(160, 5 * 2^n) ms.
+      const ceilings = [10, 20, 40, 80, 160]
+      expect(
+        conflicts.every(
+          (entry, index) => entry['delay'] >= 1 && entry['delay'] <= ceilings[index]!,
+        ),
+      ).toBe(true)
+      expect(logs.at(50).map((entry) => entry['msg'])).toEqual(['Error in Adapter.fetch()'])
+      const statuses = await engine.query<{ status: string }>(
+        'SELECT status FROM duron.jobs_active',
+      )
+      expect(statuses.rows.map((row) => row.status)).toEqual(['created'])
+      await disarm()
+      expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([id!])
+    } finally {
+      await adapter.stop()
+    }
+  })
+
+  for (const when of ['before', 'during'] as const) {
+    it(`starts no claim retry once stop has begun ${when} the retry delay`, async () => {
+      const adapter = new PGLiteAdapter({ connection: ':memory:' })
+      adapter.setId('claim-pglite')
+      const entries: Array<Record<string, any>> = []
+      let stopping: Promise<boolean> | undefined
+      adapter.setLogger(
+        pino(
+          { level: 'debug' },
+          {
+            write: (line: string) => {
+              const entry = JSON.parse(line)
+              entries.push(entry)
+              // 'during': stop begins right after the conflict is logged, inside the delay.
+              if (when === 'during' && /claim conflict/.test(entry['msg'])) {
+                stopping ??= adapter.stop()
+              }
+            },
+          },
+        ),
+      )
+      try {
+        await adapter.start()
+        const engine = engineOf(adapter)
+        await injectSerializationFailures(engine, 1)
+        await createJobs(adapter, 1, 1)
+        // Count claim attempts in-process: stop closes the engine once the claim settles.
+        const target = adapter as unknown as { _claim: (batch: number) => Promise<unknown> }
+        const attempt = target._claim.bind(adapter)
+        let attempts = 0
+        target._claim = (batch) => {
+          attempts++
+          return attempt(batch)
+        }
+        const claim = adapter.fetch({ batch: 1 })
+        // 'before': stop begins while the first attempt runs, before its conflict.
+        if (when === 'before') stopping = adapter.stop()
+        const failed = await claim.then(
+          () => null,
+          (error: unknown) => error,
+        )
+        // The original conflict surfaces; no second claim transaction began, so the
+        // rolled-back attempt left nothing claimed.
+        expect(sqlState(failed)).toBe('40001')
+        expect(attempts).toBe(1)
+        expect(entries.filter((entry) => /claim conflict/.test(entry['msg']))).toHaveLength(
+          when === 'during' ? 1 : 0,
+        )
+        expect(await stopping).toBe(true)
+      } finally {
+        await adapter.stop()
+      }
+    })
+  }
+
+  it('does not pause Client discovery for a single claim conflict', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    const logs = captureLogs()
+    let ran = 0
+    const action = defineAction()({
+      name: 'claim-conflict',
+      input: z.object({}),
+      output: z.object({}),
+      handler: async () => {
+        ran++
+        return {}
+      },
+    })
+    const client = new Client({
+      database: adapter,
+      actions: { claimConflict: action },
+      syncPattern: 'push',
+      // A discovery failure would pause every trigger for this long.
+      pullInterval: 60_000,
+      recoverJobsOnStart: false,
+      recoverJobsInterval: 0,
+      logger: logs.logger,
+    })
+    try {
+      await client.start()
+      await injectSerializationFailures(engineOf(adapter), 1)
+      const id = await client.runAction('claimConflict', {})
+      const end = performance.now() + 5_000
+      while ((await adapter.getJobStatus(id))?.status !== 'completed') {
+        if (performance.now() >= end) throw new Error('job was not claimed after one conflict')
+        await Bun.sleep(10)
+      }
+      expect(ran).toBe(1)
+      expect(logs.conflicts()).toHaveLength(1)
+      expect(logs.at(50)).toEqual([])
+    } finally {
+      await client.stop()
+    }
+  }, 15_000)
 
   it('keeps customized _fetch override dispatch for Adapter.fetch and Client.fetch', async () => {
     class CountingAdapter extends PGLiteAdapter {

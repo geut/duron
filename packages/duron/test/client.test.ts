@@ -435,7 +435,7 @@ function runClientTests(adapterFactory: AdapterFactory) {
         const jobId = await client.runAction('slowAction', {})
 
         // Start processing. A cancel that lands after the SERIALIZABLE claim's
-        // snapshot can reject the claim with SQLSTATE 40001.
+        // snapshot makes the claim retry; only a persistent conflict rejects with 40001.
         const fetching = client.fetch({ batchSize: 10 }).then(
           () => undefined,
           (error: { code?: string; cause?: { code?: string } }) => {

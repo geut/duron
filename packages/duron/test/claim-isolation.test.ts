@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
+import pino from 'pino'
 import postgres from 'postgres'
 import { z } from 'zod'
 
@@ -40,6 +41,18 @@ function rejection(settled: Settled<unknown>): unknown {
 function fulfilment<T>(settled: Settled<T>): T {
   expect(settled.status).toBe('fulfilled')
   return (settled as { value: T }).value
+}
+
+// Records the adapter's retried claim conflicts (debug level) and its error-level logs.
+function captureLogs(adapter: PostgresAdapter) {
+  const entries: Array<Record<string, any>> = []
+  adapter.setLogger(
+    pino({ level: 'debug' }, { write: (line: string) => entries.push(JSON.parse(line)) }),
+  )
+  return {
+    conflicts: () => entries.filter((entry) => /claim conflict/.test(entry['msg'])),
+    errors: () => entries.filter((entry) => entry['level'] >= 50),
+  }
 }
 
 function driverOf(adapter: PostgresAdapter): postgres.Sql {
@@ -282,11 +295,12 @@ const schedules = [
 const suite = process.env['POSTGRES_TEST'] === 'true' ? describe : describe.skip
 suite('Native PostgreSQL claim admission', () => {
   for (const schedule of schedules) {
-    it(`rejects a stale overlapping Adapter.fetch instead of exceeding group capacity (${schedule.name})`, async () => {
+    it(`retries a stale overlapping Adapter.fetch instead of exceeding group capacity (${schedule.name})`, async () => {
       const db = await claimDatabase()
       try {
         const a = db.adapter('claim-a')
         const b = db.adapter('claim-b')
+        const logs = captureLogs(b)
         await a.start()
         await b.start()
         await createJobs(a, schedule.jobs, schedule.limit)
@@ -306,7 +320,12 @@ suite('Native PostgreSQL claim admission', () => {
         await db.release()
         const result = await stale
         expect(await db.activeCount()).toBe(schedule.limit)
-        expect(sqlState(rejection(result))).toBe('40001')
+        // The stale attempt rolled back with 40001; the retry sees the full group.
+        expect(fulfilment(result)).toEqual([])
+        expect(logs.conflicts().map((entry) => [entry['attempt'], entry['err']['code']])).toEqual([
+          [1, '40001'],
+        ])
+        expect(logs.errors()).toEqual([])
       } catch (error) {
         db.recordFailure(error)
         throw error
@@ -627,7 +646,7 @@ suite('Native PostgreSQL claim admission', () => {
     }
   }, 30_000)
 
-  it('rejects a distinct-row write skew at COMMIT without publishing its provisional claim', async () => {
+  it('retries a distinct-row write skew rejected at COMMIT without publishing its provisional claim', async () => {
     const db = await claimDatabase()
     const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } })
     // Test-owned gates live outside try so finally can always release them.
@@ -637,6 +656,7 @@ suite('Native PostgreSQL claim admission', () => {
     try {
       const a = db.adapter('claim-a')
       const b = db.adapter('claim-b', 1)
+      const logs = captureLogs(b)
       await a.start()
       await b.start()
       const [first, second] = await createJobs(a, 2, 1)
@@ -668,10 +688,13 @@ suite('Native PostgreSQL claim admission', () => {
       const resultB = await claimB
       const final = await db.admin`SELECT id, status FROM duron.jobs_active ORDER BY created_at, id`
       expect(final.map((row) => row['status'])).toEqual(['active', 'created'])
-      // The original driver COMMIT error propagates unwrapped and unconverted.
-      const commitError = rejection(resultB) as { code?: string; detail?: string }
-      expect(commitError.code).toBe('40001')
-      expect(commitError.detail).toContain('during commit attempt')
+      // B's COMMIT failed with 40001 and published nothing; its retry, a new transaction,
+      // sees A's claim and the group at its limit.
+      expect(fulfilment(resultB)).toEqual([])
+      const conflicts = logs.conflicts()
+      expect(conflicts).toHaveLength(1)
+      expect(conflicts[0]!['err']['code']).toBe('40001')
+      expect(conflicts[0]!['err']['detail']).toContain('during commit attempt')
       // The same single pooled B session is reusable at its ordinary isolation.
       expect(await b.fetch({ batch: 1 })).toEqual([])
       const driver = driverOf(b)
@@ -863,7 +886,8 @@ suite('Native PostgreSQL claim admission', () => {
       await Bun.sleep(50)
       expect(started).toHaveLength(2)
       expect(await db.activeCount()).toBe(2)
-      expect(sqlState(rejection(result))).toBe('40001')
+      // The stale claim conflicted (40001) and its retry found the group at its limit.
+      expect(fulfilment(result)).toEqual([])
       handlers.resolve()
       await eventually(async () => (await db.activeCount()) === 0)
     } catch (error) {
@@ -873,6 +897,45 @@ suite('Native PostgreSQL claim admission', () => {
       handlers.resolve()
       await a.stop().catch(() => undefined)
       await b.stop().catch(() => undefined)
+      await db.cleanup()
+    }
+  }, 30_000)
+
+  it('retries natural conflicts between concurrent claimers and claims every job exactly once', async () => {
+    const db = await claimDatabase()
+    try {
+      const claimers = ['claim-a', 'claim-b', 'claim-c', 'claim-d'].map((name) => {
+        const adapter = db.adapter(name)
+        return { adapter, logs: captureLogs(adapter) }
+      })
+      for (const { adapter } of claimers) await adapter.start()
+      const ids = await createJobs(claimers[0]!.adapter, 60, 1_000)
+      const claimed: string[] = []
+      const failures: unknown[] = []
+      // Every claimer claims in a tight loop until a claim comes back empty.
+      await Promise.all(
+        claimers.map(async ({ adapter }) => {
+          for (;;) {
+            const jobs = await adapter.fetch({ batch: 2 }).catch((error: unknown) => {
+              failures.push(error)
+              return null
+            })
+            if (jobs === null) continue
+            if (jobs.length === 0) return
+            claimed.push(...jobs.map((job) => job.id))
+          }
+        }),
+      )
+      expect(claimed.toSorted()).toEqual(ids.toSorted())
+      expect(await db.activeCount()).toBe(60)
+      // Conflicts are retried, so none surfaces (4 consecutive conflicts are not expected).
+      expect(failures.map(sqlState)).toEqual([])
+      const conflicts = claimers.flatMap(({ logs }) => logs.conflicts())
+      expect(conflicts.every((entry) => entry['err']['code'] === '40001')).toBe(true)
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
       await db.cleanup()
     }
   }, 30_000)

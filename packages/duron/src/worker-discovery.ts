@@ -69,7 +69,10 @@ const notAccepting = () => new Error('Lifecycle is not accepting work')
  * - One actual discovery chain at a time across startup, periodic safety, hints and manual
  *   fetch calls. A chain is: optional due recovery, then at most one Adapter.fetch claim.
  * - At most one coalesced automatic request. Requests are served FIFO among eligible ones;
- *   cooldown and automatic claim room decide eligibility.
+ *   cooldown and automatic claim room decide eligibility. Each hint adds one job to its
+ *   demand and startup/periodic requests raise it to B (never above B). An automatic claim
+ *   that returns its full batch queues another automatic request of B, so a backlog keeps
+ *   draining without waiting for the periodic tick.
  * - Automatic claims use only the room left under a Client-wide ceiling of B outstanding
  *   local claims (claimed, queued, running and finalizing work, plus reservations). Manual
  *   calls keep their own batch and returned jobs and may exceed B.
@@ -121,7 +124,7 @@ export class WorkerDiscovery {
     this.#pump()
   }
 
-  /** Merge automatic demand. Hints request one job; startup/periodic request B. */
+  /** Merge automatic demand. Each hint adds one job; startup/periodic request B. */
   request(trigger: DiscoveryTrigger): void {
     if (!this.#options.automatic || this.#stopped || !this.#options.lifecycle.accepting) return
     this.#mergeAutomatic(trigger === 'hint' ? 1 : this.#batch, [trigger])
@@ -161,9 +164,10 @@ export class WorkerDiscovery {
     return this.#batch - this.#local.size - this.#reserved
   }
 
+  // Demand adds up (one job per hint, a re-queued request's own batch) and is capped at B.
   #mergeAutomatic(batch: number, triggers: Iterable<DiscoveryTrigger>): void {
     if (this.#automatic) {
-      this.#automatic.batch = Math.max(this.#automatic.batch, batch)
+      this.#automatic.batch = Math.min(this.#batch, this.#automatic.batch + batch)
       for (const trigger of triggers) this.#automatic.triggers.add(trigger)
       return
     }
@@ -265,7 +269,13 @@ export class WorkerDiscovery {
       } finally {
         claimed.release()
       }
-      if (request.kind === 'manual') request.resolve(claimed.jobs)
+      if (request.kind === 'manual') {
+        request.resolve(claimed.jobs)
+      } else if (claimed.jobs.length >= batch && this.#open) {
+        // A full claim suggests more claimable work. The follow-up waits for room,
+        // cooldown and due recovery like any automatic request.
+        this.#mergeAutomatic(this.#batch, request.triggers)
+      }
     } catch (error) {
       this.#cooldownUntil = monotonicMs() + this.#interval
       if (request.kind === 'manual') {

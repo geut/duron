@@ -509,34 +509,153 @@ for (const factory of factories) {
       TEST_MS,
     )
 
+    for (const [hints, followUp] of [
+      [3, 3],
+      [6, 4],
+    ] as const) {
+      it(
+        `coalesces ${hints} hints into one follow-up of one job per hint, capped at B (held)`,
+        async () => {
+          const instance = await factory.create()
+          let client: Client<any, any> | null = null
+          const fetch = holdFetch(instance.adapter)
+          try {
+            const action = defineAction()({ name: 'hinted', handler: async () => ({}) })
+            client = new Client({
+              database: instance.adapter,
+              actions: { hinted: action },
+              syncPattern: 'push',
+              pullInterval: 60_000,
+              batchSize: 4,
+              recoverJobsOnStart: false,
+              logger: 'silent',
+            })
+            expect(await client.start()).toBe(true)
+            await eventually(() => fetch.held === 1, 'startup pass is held')
+            for (let i = 0; i < hints; i++) {
+              instance.adapter.emit('job-available', { jobId: `hint-${i}` })
+            }
+            fetch.releaseNext()
+            await eventually(() => fetch.batches.length === 2, 'one follow-up')
+            fetch.releaseAll()
+            await Bun.sleep(50)
+            // Both claims return empty (not full), so no further automatic claim follows.
+            expect(fetch.batches).toEqual([4, followUp])
+            expect(fetch.maxActive).toBe(1)
+          } finally {
+            fetch.releaseAll()
+            await closeInstance(client, instance)
+          }
+        },
+        TEST_MS,
+      )
+    }
+
     it(
-      'coalesces hint-only demand into one single-job follow-up (held)',
+      'follows a full automatic claim with another one until a claim is not full (public-only)',
       async () => {
         const instance = await factory.create()
         let client: Client<any, any> | null = null
-        const fetch = holdFetch(instance.adapter)
         try {
-          const action = defineAction()({ name: 'hinted', handler: async () => ({}) })
+          let ran = 0
+          const action = defineAction()({
+            name: 'backlog-drain',
+            handler: async () => {
+              ran++
+              return {}
+            },
+          })
           client = new Client({
             database: instance.adapter,
-            actions: { hinted: action },
+            actions: { 'backlog-drain': action },
             syncPattern: 'push',
+            // No periodic tick and no hint during the test: only follow-ups drain the backlog.
             pullInterval: 60_000,
-            batchSize: 4,
+            batchSize: 2,
             recoverJobsOnStart: false,
+            recoverJobsInterval: 0,
+            logger: 'silent',
+          })
+          expect(await instance.adapter.start()).toBe(true)
+          const ids: string[] = []
+          for (let i = 0; i < 5; i++) {
+            ids.push(
+              (await instance.adapter.createJob({
+                queue: action.name,
+                groupKey: '@default',
+                input: {},
+                timeoutMs: 10_000,
+                checksum: action.checksum,
+                concurrencyLimit: 10,
+                concurrencyStepLimit: 10,
+                description: null,
+              }))!,
+            )
+          }
+          const batches: number[] = []
+          const claimed: number[] = []
+          const real = instance.adapter.fetch.bind(instance.adapter)
+          instance.adapter.fetch = async (options) => {
+            batches.push(options.batch)
+            const jobs = await real(options)
+            claimed.push(jobs.length)
+            return jobs
+          }
+          expect(await client.start()).toBe(true)
+          await eventually(
+            async () => count(await statuses(instance.adapter, ids), 'completed') === 5,
+            'the backlog drains without a periodic tick',
+          )
+          await Bun.sleep(100)
+          expect(ran).toBe(5)
+          // Each full claim is followed by another one within the room left under B; the
+          // first claim that returns less than its batch ends the drain.
+          expect(batches.every((batch) => batch >= 1 && batch <= 2)).toBe(true)
+          expect(claimed.slice(0, -1)).toEqual(batches.slice(0, -1))
+          expect(claimed.at(-1)!).toBeLessThan(batches.at(-1)!)
+          expect(claimed.reduce((sum, n) => sum + n, 0)).toBe(5)
+        } finally {
+          await closeInstance(client, instance)
+        }
+      },
+      TEST_MS,
+    )
+
+    it(
+      'claims a burst of hinted jobs without waiting for a periodic tick (public-only)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        try {
+          let ran = 0
+          const action = defineAction()({
+            name: 'burst',
+            handler: async () => {
+              ran++
+              return {}
+            },
+          })
+          client = new Client({
+            database: instance.adapter,
+            actions: { burst: action },
+            syncPattern: 'hybrid',
+            pullInterval: 60_000,
+            batchSize: 10,
+            recoverJobsOnStart: false,
+            recoverJobsInterval: 0,
             logger: 'silent',
           })
           expect(await client.start()).toBe(true)
-          await eventually(() => fetch.held === 1, 'startup pass is held')
-          for (let i = 0; i < 6; i++) instance.adapter.emit('job-available', { jobId: `hint-${i}` })
-          fetch.releaseNext()
-          await eventually(() => fetch.batches.length === 2, 'one follow-up')
-          fetch.releaseAll()
-          await Bun.sleep(50)
-          expect(fetch.batches).toEqual([4, 1])
-          expect(fetch.maxActive).toBe(1)
+          await Bun.sleep(100) // the startup pass has settled
+          const ids = await Promise.all(
+            Array.from({ length: 40 }, () => client!.runAction('burst', {})),
+          )
+          await eventually(
+            async () => count(await statuses(instance.adapter, ids), 'completed') === 40,
+            'the whole burst completes',
+          )
+          expect(ran).toBe(40)
         } finally {
-          fetch.releaseAll()
           await closeInstance(client, instance)
         }
       },

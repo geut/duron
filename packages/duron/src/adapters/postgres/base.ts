@@ -83,6 +83,21 @@ function jsonParam(value: unknown, column: PgColumn): SQL {
     : sql`${sql.param(value, column)}::jsonb`
 }
 
+/** Retries of a claim after a serialization failure (SQLSTATE 40001). */
+const CLAIM_CONFLICT_RETRIES = 3
+
+/** `error` or its first cause with SQLSTATE 40001 (serialization_failure), if any. */
+function serializationFailure(error: unknown): Error | undefined {
+  const seen = new Set<unknown>()
+  let cause = error
+  while (cause instanceof Error && !seen.has(cause)) {
+    seen.add(cause)
+    if ('code' in cause && cause.code === '40001') return cause
+    cause = cause.cause
+  }
+  return undefined
+}
+
 export interface PruneSchedulerConfig {
   olderThan: string | Date | number
   intervalMs: number
@@ -1170,13 +1185,38 @@ export abstract class PostgresBaseAdapter<
    *
    * Each claim runs the unchanged row-locking claim query in its own SERIALIZABLE
    * transaction, so concurrent claimants cannot both commit admissions from a stale
-   * group count. Claimed jobs are returned only after COMMIT succeeds. Statement and
-   * COMMIT errors, including serialization failures (SQLSTATE 40001), propagate
-   * without retry. SQL `now()` is the transaction's BEGIN time.
+   * group count. Claimed jobs are returned only after COMMIT succeeds. SQL `now()` is
+   * the transaction's BEGIN time.
+   *
+   * A serialization failure (SQLSTATE 40001, from the claim statement or COMMIT) always
+   * rolls the whole transaction back, so the claim is retried up to
+   * {@link CLAIM_CONFLICT_RETRIES} times in a new transaction after a 1-20 ms random
+   * delay. Retried conflicts are logged at debug level. After the last retry, the
+   * original 40001 error propagates. Other statement and COMMIT errors propagate
+   * without retry.
    *
    * @returns Promise resolving to an array of fetched jobs
    */
   protected async _fetch({ batch }: FetchOptions) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this._claim(batch)
+      } catch (error) {
+        const conflict = serializationFailure(error)
+        if (attempt > CLAIM_CONFLICT_RETRIES || !conflict) throw error
+        // Log the driver's 40001 error, not a wrapper that repeats the claim SQL.
+        this.logger?.debug(
+          { err: conflict, attempt, retries: CLAIM_CONFLICT_RETRIES },
+          'Retrying claim conflict (SQLSTATE 40001)',
+        )
+        const delay = 1 + Math.floor(Math.random() * 20)
+        await new Promise((resolve) => setTimeout(resolve, delay))
+      }
+    }
+  }
+
+  /** One claim attempt in its own SERIALIZABLE transaction. */
+  private async _claim(batch: number): Promise<Job[]> {
     let claim: Promise<Job[]> | undefined
     try {
       return await this.db.transaction(

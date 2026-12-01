@@ -180,7 +180,7 @@ describe('PGLite claim transaction', () => {
     }
   })
 
-  it('surfaces a persistent 40001 after 3 retries and claims nothing', async () => {
+  it('surfaces a persistent 40001 after 5 backed-off retries and claims nothing', async () => {
     const adapter = new PGLiteAdapter({ connection: ':memory:' })
     adapter.setId('claim-pglite')
     const logs = captureLogs()
@@ -195,9 +195,17 @@ describe('PGLite claim transaction', () => {
         (error: unknown) => error,
       )
       expect(sqlState(failed)).toBe('40001')
-      // One attempt plus 3 retries; the final failure is not logged as a retried conflict.
-      expect(await claimAttempts(engine)).toBe(4)
-      expect(logs.conflicts().map((entry) => entry['attempt'])).toEqual([1, 2, 3])
+      // One attempt plus 5 retries; the final failure is not logged as a retried conflict.
+      expect(await claimAttempts(engine)).toBe(6)
+      const conflicts = logs.conflicts()
+      expect(conflicts.map((entry) => entry['attempt'])).toEqual([1, 2, 3, 4, 5])
+      // Exponential full-jitter backoff: retry n waits 1..min(160, 5 * 2^n) ms.
+      const ceilings = [10, 20, 40, 80, 160]
+      expect(
+        conflicts.every(
+          (entry, index) => entry['delay'] >= 1 && entry['delay'] <= ceilings[index]!,
+        ),
+      ).toBe(true)
       expect(logs.at(50).map((entry) => entry['msg'])).toEqual(['Error in Adapter.fetch()'])
       const statuses = await engine.query<{ status: string }>(
         'SELECT status FROM duron.jobs_active',

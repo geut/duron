@@ -938,8 +938,9 @@ suite('Native PostgreSQL claim admission', () => {
       }
       expect(conflicts().length).toBeGreaterThan(0)
       expect(conflicts().every((entry) => entry['err']['code'] === '40001')).toBe(true)
-      // A claimer can still meet 4 conflicts in a row under this tight-loop contention;
-      // only that exhausted retry surfaces, as the original 40001.
+      // Exhaustion (6 conflicts in a row for one claim) was not observed in 40 runs per
+      // PostgreSQL version of this tight-loop contention, but it is not impossible; only
+      // that exhausted retry surfaces, as the original 40001.
       expect(failures.every((error) => sqlState(error) === '40001')).toBe(true)
     } catch (error) {
       db.recordFailure(error)

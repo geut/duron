@@ -113,7 +113,7 @@ const client = new Client({ database, waitReadTimeout: 3000 })
 
 For both schedules, a positive finite interval is floored and clamped to `1–2,147,483,647`; other accepted values use `5000`. `getConfig()` still returns the value you passed.
 
-Periodic discovery is not reset or postponed by notifications or `fetch()` calls. Missed ticks are not replayed: while a discovery is running, further demand is merged into one pending request. After any discovery failure (for example, a `40001` serialization failure from a concurrent claim that persisted through the claim's retries), every trigger waits one interval before the next claim, including notifications and queued `fetch()` calls. The failed claim is not replayed; the next claim is a new one.
+Periodic discovery is not reset or postponed by notifications or `fetch()` calls. Missed ticks are not replayed: while a discovery is running, further demand is merged into one pending request. After any discovery failure (for example, a `40001` serialization failure from a concurrent claim that persisted through the claim's 5 retries; see [Claim Admission and Group Capacity](/docs/multi-worker#claim-admission-and-group-capacity)), every trigger waits one interval before the next claim, including notifications and queued `fetch()` calls. The failed claim is not replayed; the next claim is a new one.
 
 ```ts
 {

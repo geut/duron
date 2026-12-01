@@ -337,15 +337,28 @@ for (const factory of factories) {
             recoverJobsInterval: 100,
             logger: 'silent',
           })
+          expect(await instance.adapter.start()).toBe(true)
           const dropped = dropAvailabilityHints(instance.adapter)
-          expect(await client.start()).toBe(true)
-          const jobId = await client.runAction('recovered', {})
+          // Fixture, seeded before the Client starts: its own discovery cannot claim the job
+          // before the direct claim below. The creation hint is dropped.
+          const jobId = (await instance.adapter.createJob({
+            queue: action.name,
+            groupKey: '@default',
+            input: {},
+            timeoutMs: action.expire,
+            checksum: action.checksum,
+            concurrencyLimit: 10,
+            concurrencyStepLimit: 10,
+            description: null,
+          }))!
           // Direct Adapter claim is outside the Client coordinator: SQL-active, never executed.
           const claimed = await instance.adapter.fetch({ batch: 1 })
           expect(claimed.map((job) => job.id)).toEqual([jobId])
-          // Fixture: hand the claim to another owner without liveness. Periodic recovery
-          // rescues other owners' work, never this worker's own claims.
+          // Fixture: hand the claim to another owner without liveness. Only the periodic
+          // recovery of the discovery chain (recoverJobsInterval; recoverJobsOnStart is off)
+          // can requeue it, and recovery sends no hint.
           await abandonTo(instance.adapter, jobId, 'gone-worker')
+          expect(await client.start()).toBe(true)
           await eventually(
             async () => (await status(instance.adapter, jobId)) === 'completed',
             'periodic recovery requeues and the worker completes the same job',
@@ -420,7 +433,6 @@ for (const factory of factories) {
           let ran = 0
           const action = defineAction()({
             name: 'expiry',
-            expire: 500,
             groups: { concurrency: async () => 1 },
             handler: async () => {
               ran++
@@ -436,19 +448,35 @@ for (const factory of factories) {
             recoverJobsInterval: 0,
             logger: 'silent',
           })
+          expect(await instance.adapter.start()).toBe(true)
           const dropped = dropAvailabilityHints(instance.adapter)
-          expect(await client.start()).toBe(true)
-          const blocker = await client.runAction('expiry', {})
+          // Fixture, seeded before the Client starts: its own discovery cannot claim the
+          // blocker before the direct claim below. Only the blocker has the short timeout, so
+          // a slow run of the waiting job cannot expire it before completion.
+          const blocker = (await instance.adapter.createJob({
+            queue: action.name,
+            groupKey: '@default',
+            input: {},
+            timeoutMs: 500,
+            checksum: action.checksum,
+            concurrencyLimit: 1,
+            concurrencyStepLimit: 10,
+            description: null,
+          }))!
           // Direct Adapter claim outside the coordinator holds the only group slot until expiry.
           const held = await instance.adapter.fetch({ batch: 1 })
           expect(held.map((job) => job.id)).toEqual([blocker])
+          expect(await client.start()).toBe(true)
           const waiting = await client.runAction('expiry', {})
-          await Bun.sleep(100)
-          expect(await status(instance.adapter, waiting)).toBe('created')
           await eventually(
             async () => (await status(instance.adapter, waiting)) === 'completed',
             'periodic safety claims after expiry',
           )
+          // Claimed only after the blocker's expiry freed the slot. Both times come from
+          // the database clock.
+          const expiresAt = (await instance.adapter.getJobById(blocker))?.expiresAt
+          const startedAt = (await instance.adapter.getJobById(waiting))?.startedAt
+          expect(startedAt!.getTime()).toBeGreaterThanOrEqual(expiresAt!.getTime())
           expect(ran).toBe(1)
           expect(dropped()).toBe(2)
         } finally {

@@ -848,7 +848,7 @@ function runIsolationTests(factory: AdapterFactory) {
     )
 
     it.each([JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED])(
-      'restores an archived %s job before returning false for a missing target',
+      'keeps an archived %s job archived when time travel returns false for a missing target',
       async (status) => {
         const { adapter, deleteDb } = await factory.create({ logger: 'silent' })
         try {
@@ -872,7 +872,8 @@ function runIsolationTests(factory: AdapterFactory) {
           expect(await adapter.timeTravelJob({ jobId, stepId: missingStepId })).toBe(false)
           expect(await adapter.getJobById(jobId)).toEqual(jobBefore)
           expect(await adapter.getJobStepById(stepId)).toEqual(stepBefore)
-          expect(await getJobStorage(adapter, jobId)).toEqual({ active: true, archived: false })
+          // The false result rolled the restore back: the job and step stay archived.
+          expect(await getJobStorage(adapter, jobId)).toEqual({ active: false, archived: true })
         } finally {
           await adapter.stop()
           await deleteDb()
@@ -903,6 +904,27 @@ async function createElapsedFixture(factory: AdapterFactory): Promise<AdapterIns
     connectionUrl: CONNECTION_URL,
     deleteDb,
   }
+}
+
+// Move an archived job and its steps to active storage unchanged (legacy stranded state).
+async function strandInActiveStorage(adapter: Adapter, jobId: string): Promise<void> {
+  const jobColumns = sql.raw(`id, action_name, group_key, description, status, checksum, input,
+    output, error, timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
+    concurrency_step_limit, created_at, updated_at`)
+  const stepColumns = sql.raw(`id, job_id, parent_step_id, parallel, name, status, output, error,
+    started_at, finished_at, timeout_ms, expires_at, retries_limit, retries_count, delayed_ms,
+    history_failed_attempts, created_at, updated_at`)
+  await elapsedSql(
+    adapter,
+    sql`INSERT INTO duron.jobs_active (${jobColumns})
+      SELECT ${jobColumns} FROM duron.jobs_archive WHERE id = ${jobId}`,
+  )
+  await elapsedSql(
+    adapter,
+    sql`INSERT INTO duron.job_steps_active (${stepColumns})
+      SELECT ${stepColumns} FROM duron.job_steps_archive WHERE job_id = ${jobId}`,
+  )
+  await elapsedSql(adapter, sql`DELETE FROM duron.jobs_archive WHERE id = ${jobId}`)
 }
 
 async function elapsedSql<Row>(adapter: Adapter, query: SQL): Promise<Row[]> {
@@ -984,8 +1006,9 @@ function runElapsedTests(factory: AdapterFactory) {
           const targetId = await createCompletedStep(adapter, jobId, 'target')
           expect(await adapter.completeJob({ jobId, output: { saved: 'elapsed-job' } })).toBe(true)
           if (storage === 'active') {
-            // Public false restoration supplies an eligible terminal graph in active storage.
-            expect(await adapter.timeTravelJob({ jobId, stepId: crypto.randomUUID() })).toBe(false)
+            // Seeded SQL (labelled): a terminal graph in active storage, as an older version's
+            // false time travel left it (a false result now rolls back).
+            await strandInActiveStorage(adapter, jobId)
           }
           expect(await getJobStorage(adapter, jobId)).toEqual({
             active: storage === 'active',

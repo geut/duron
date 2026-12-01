@@ -83,6 +83,9 @@ describe('Liveness table probe failure', () => {
     expect(reported.some((error) => String(error).includes('injected probe failure'))).toBe(false)
     const probe = entries.find((entry) => /Liveness table probe failed/.test(entry['msg']))
     expect(probe?.['err']?.['message']).toBe('injected probe failure')
+    // The log also identifies the original error (pino serializes only `err` as an Error).
+    expect(probe?.['originalCode']).toBe('42P01')
+    expect(probe?.['originalMessage']).toContain('clients')
     await adapter.stop().catch(() => undefined)
   })
 })

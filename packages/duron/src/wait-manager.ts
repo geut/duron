@@ -5,9 +5,18 @@ import type { JobResult } from './client.js'
 import type { Lifecycle } from './lifecycle.js'
 import { WaitReadBudget, WaitReadExpired, WaitReadStopped, executeWaitRead } from './wait-read.js'
 
+/**
+ * Why a wait settled. `read-expired`/`read-failed`: the waiter's initial read gave up
+ * (waitReadTimeout) or failed; the job may exist. `missing`: no readable job detail.
+ */
+export type WaitOutcome =
+  | { reason: 'result'; result: JobResult }
+  | { reason: 'missing' | 'timeout' | 'abort' | 'stop' | 'read-expired'; result: null }
+  | { reason: 'read-failed'; result: null; error: unknown }
+
 type Waiter = {
   initial: boolean
-  resolve: (result: JobResult | null) => void
+  resolve: (outcome: WaitOutcome) => void
   timer?: ReturnType<typeof setTimeout>
   signal?: AbortSignal
   abort?: () => void
@@ -50,7 +59,16 @@ export class WaitManager {
     id: string,
     options?: { timeout?: number; signal?: AbortSignal },
   ): Promise<JobResult | null> {
-    if (!this.lifecycle.accepting || options?.signal?.aborted) return Promise.resolve(null)
+    return this.waitOutcome(id, options).then((outcome) => outcome.result)
+  }
+
+  /** Like `wait`, with the reason it settled. */
+  waitOutcome(
+    id: string,
+    options?: { timeout?: number; signal?: AbortSignal },
+  ): Promise<WaitOutcome> {
+    if (!this.lifecycle.accepting) return Promise.resolve({ reason: 'stop', result: null })
+    if (options?.signal?.aborted) return Promise.resolve({ reason: 'abort', result: null })
     let cohort = this.#cohorts.get(id)
     if (!cohort) {
       cohort = { id, waiters: new Set(), cooldown: 0 }
@@ -61,10 +79,13 @@ export class WaitManager {
       const waiter: Waiter = { initial: true, resolve, signal: options?.signal }
       captured.waiters.add(waiter)
       if (options?.timeout) {
-        waiter.timer = setTimeout(() => this.#settle(captured, waiter, null), options.timeout)
+        waiter.timer = setTimeout(
+          () => this.#settle(captured, waiter, { reason: 'timeout', result: null }),
+          options.timeout,
+        )
       }
       if (options?.signal) {
-        waiter.abort = () => this.#settle(captured, waiter, null)
+        waiter.abort = () => this.#settle(captured, waiter, { reason: 'abort', result: null })
         options.signal.addEventListener('abort', waiter.abort)
       }
       this.#request(captured, false)
@@ -79,7 +100,9 @@ export class WaitManager {
 
   stop(): void {
     for (const cohort of this.#cohorts.values()) {
-      for (const waiter of cohort.waiters) this.#settle(cohort, waiter, null)
+      for (const waiter of cohort.waiters) {
+        this.#settle(cohort, waiter, { reason: 'stop', result: null })
+      }
     }
     this.#idle()
   }
@@ -88,11 +111,11 @@ export class WaitManager {
     return this.#cohorts.get(cohort.id) === cohort && cohort.waiters.size > 0
   }
 
-  #settle(cohort: Cohort, waiter: Waiter, result: JobResult | null): void {
+  #settle(cohort: Cohort, waiter: Waiter, outcome: WaitOutcome): void {
     if (!this.#current(cohort) || !cohort.waiters.delete(waiter)) return
     if (waiter.timer !== undefined) clearTimeout(waiter.timer)
     if (waiter.signal && waiter.abort) waiter.signal.removeEventListener('abort', waiter.abort)
-    waiter.resolve(result)
+    waiter.resolve(outcome)
     if (!cohort.waiters.size) {
       this.#cohorts.delete(cohort.id)
       this.#queue.delete(cohort)
@@ -182,7 +205,9 @@ export class WaitManager {
         },
         '[Duron] Wait read expired',
       )
-      for (const waiter of initial) this.#settle(cohort, waiter, null)
+      for (const waiter of initial) {
+        this.#settle(cohort, waiter, { reason: 'read-expired', result: null })
+      }
     })
     let failed = false
     const read = async (): Promise<Observation> => {
@@ -228,7 +253,10 @@ export class WaitManager {
                 error: job.error,
               }
             : null
-          for (const waiter of eligible) this.#settle(cohort, waiter, result)
+          const outcome: WaitOutcome = result
+            ? { reason: 'result', result }
+            : { reason: 'missing', result: null }
+          for (const waiter of eligible) this.#settle(cohort, waiter, outcome)
         },
         (error: unknown) => {
           budget.finish()
@@ -245,7 +273,11 @@ export class WaitManager {
             },
             '[Duron] Wait read failed',
           )
-          if (!budget.expired) for (const waiter of initial) this.#settle(cohort, waiter, null)
+          if (!budget.expired) {
+            for (const waiter of initial) {
+              this.#settle(cohort, waiter, { reason: 'read-failed', result: null, error })
+            }
+          }
         },
       )
       .finally(() => {

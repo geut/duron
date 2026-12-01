@@ -11,7 +11,12 @@ export {
 } from './action.js'
 export * from './client.js'
 export * from './constants.js'
-export { NonRetriableError, UnhandledChildStepsError } from './errors.js'
+export {
+  NonRetriableError,
+  UnhandledChildStepsError,
+  WaitReadFailedError,
+  WaitReadTimeoutError,
+} from './errors.js'
 export * from './server.js'
 export { validateSchema, isStandardSchema } from './standard-schema.js'
 export type { TelemetryContext } from './step-manager.js'

@@ -89,6 +89,15 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     await this.pruneLock?.faultClose()
   }
 
+  protected override _canReplacePruneLock(): boolean {
+    return this.pruneLock?.lostAfterEstablished === true
+  }
+
+  protected override _resetPruneLock(): void {
+    // Its session is confirmed closed (and its lifecycle obligations are done).
+    this.pruneLock = undefined
+  }
+
   /**
    * Initialize the database connection and Drizzle instance.
    */

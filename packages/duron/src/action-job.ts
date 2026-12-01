@@ -153,15 +153,18 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       const spanContext = trace.setSpan(context.active(), this.#jobSpan)
 
       // Keep the raw handler promise: an abort/timeout can settle the race first.
-      const handler = lifecycleFor(this.#database).run(() =>
-        context.with(spanContext, () => {
-          // The tracked invocation is deferred. Stop can win after preparation.
-          if (!lifecycleFor(this.#database).accepting) {
-            throw new ActionCancelError(this.#action.name, this.#job.id)
-          }
-          this.#abortController.signal.throwIfAborted()
-          return this.#action.handler(ctx)
-        }),
+      const handler = lifecycleFor(this.#database).run(
+        () =>
+          context.with(spanContext, () => {
+            // The tracked invocation is deferred. Stop can win after preparation.
+            if (!lifecycleFor(this.#database).accepting) {
+              throw new ActionCancelError(this.#action.name, this.#job.id)
+            }
+            this.#abortController.signal.throwIfAborted()
+            return this.#action.handler(ctx)
+          }),
+        // User code: a stop() it awaits is excluded from the drain (see Lifecycle.stop).
+        { userCode: true },
       )
       this.#handler = handler
       await Promise.race([

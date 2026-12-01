@@ -21,6 +21,8 @@ export class PostgresPruneLock {
   #physicallyClosed = false
   #endSettled = false
   #lock: 'none' | 'held' | 'unknown' = 'none'
+  #established = false
+  #lostAfterEstablished = false
 
   constructor(
     connection: Options<any> | string,
@@ -42,6 +44,8 @@ export class PostgresPruneLock {
         this.#confirmClosed()
         if (this.#closing) return
         this.#uncertain = true
+        // The server ended a session that was working: its advisory lock is released with it.
+        this.#lostAfterEstablished = this.#established
         this.retire(new Error('Scheduled prune coordination session was lost'))
       },
     }
@@ -87,6 +91,7 @@ export class PostgresPruneLock {
       if (identity.length !== 1 || identity[0]?.pid !== this.#pid) {
         throw new Error('Scheduled prune reservation changed backend identity')
       }
+      this.#established = true
       return true
     } catch (error) {
       // A failed transition cannot establish safe reservation ownership, even
@@ -126,6 +131,15 @@ export class PostgresPruneLock {
       throw new Error('False or malformed scheduled prune unlock or changed backend')
     }
     this.#lock = 'none'
+  }
+
+  /**
+   * True when an established reserved session was lost (server restart, idle timeout,
+   * terminated backend). Once this client's close is confirmed, a new lock may replace it.
+   * Bootstrap failures and uncertain or malformed coordination results never qualify.
+   */
+  get lostAfterEstablished(): boolean {
+    return this.#lostAfterEstablished
   }
 
   faultClose(): Promise<void> {

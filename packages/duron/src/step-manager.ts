@@ -468,7 +468,8 @@ export class StepManager {
    * Should be called when the job completes or is cancelled.
    */
   async drain(): Promise<void> {
-    await this.#queue.drain()
+    // fastq's `drain` is the hook called when the queue empties; `drained()` waits for it.
+    await this.#queue.drained()
   }
 
   /**
@@ -707,9 +708,16 @@ export class StepManager {
         let callbackError: Error | null = null
 
         await Promise.race([
-          abortPromise.promise.then(() => {
-            aborted = true
-          }),
+          // waitForAbort rejects with the abort reason: record the abort, then fall through
+          // to the abort branch below, which waits for the child steps before rethrowing.
+          abortPromise.promise.then(
+            () => {
+              aborted = true
+            },
+            () => {
+              aborted = true
+            },
+          ),
           callbackPromise
             .then((res) => {
               if (res !== undefined && res !== null) {

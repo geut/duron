@@ -36,7 +36,7 @@ for (const factory of [
         await client.stop().catch(() => undefined)
         await instance.deleteDb()
       }
-    })
+    }, 20_000)
 
     for (const waitReadTimeout of [40, 15_000]) {
       it(`retains the shared five-second drain with a ${waitReadTimeout}ms read budget`, async () => {

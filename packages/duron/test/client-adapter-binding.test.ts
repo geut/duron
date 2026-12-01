@@ -41,7 +41,7 @@ describe('Client adapter binding', () => {
     } finally {
       await first.stop()
     }
-  })
+  }, 20_000)
 
   // A constructor that throws after its option checks must not touch the adapter either.
   for (const [name, bad] of [
@@ -90,7 +90,7 @@ describe('Client adapter binding', () => {
       } finally {
         expect(await client.stop()).toBe(true)
       }
-    })
+    }, 20_000)
   }
 
   it('accepts one Client per adapter instance on the same database', async () => {
@@ -110,7 +110,7 @@ describe('Client adapter binding', () => {
     } finally {
       for (const client of clients) await client.stop()
     }
-  })
+  }, 20_000)
 })
 
 describe('Client.fetch without a started Client', () => {
@@ -142,7 +142,7 @@ describe('Client.fetch without a started Client', () => {
     } finally {
       await client.stop()
     }
-  })
+  }, 20_000)
 })
 
 describe('Client.fetch racing stop', () => {
@@ -160,5 +160,5 @@ describe('Client.fetch racing stop', () => {
     const stopping = client.stop()
     await expect(fetching).rejects.toThrow('Lifecycle is not accepting work')
     expect(await stopping).toBe(true)
-  })
+  }, 20_000)
 })

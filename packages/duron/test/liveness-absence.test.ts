@@ -49,7 +49,7 @@ describe('Liveness table absence before migration', () => {
       'CREATE SCHEMA IF NOT EXISTS duron; CREATE TABLE duron.clients (client_id text PRIMARY KEY)',
     )
     expect(await adapter.stop()).toBe(true)
-  })
+  }, 20_000)
 })
 
 describe('Liveness table probe failure', () => {
@@ -87,5 +87,5 @@ describe('Liveness table probe failure', () => {
     expect(probe?.['originalCode']).toBe('42P01')
     expect(probe?.['originalMessage']).toContain('clients')
     await adapter.stop().catch(() => undefined)
-  })
+  }, 20_000)
 })

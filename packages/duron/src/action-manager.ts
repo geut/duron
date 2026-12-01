@@ -148,7 +148,8 @@ export class ActionManager<TAction extends Action<any, any, any>> {
    * @returns Promise that resolves when the queue is drained
    */
   async drain(): Promise<void> {
-    return this.#queue.drain()
+    // fastq's `drain` is the hook called when the queue empties; `drained()` waits for it.
+    return this.#queue.drained()
   }
 
   /**

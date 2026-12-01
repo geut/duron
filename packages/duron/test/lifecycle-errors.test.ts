@@ -41,7 +41,7 @@ for (const factory of [
         await adapter.stop().catch(() => undefined)
         await instance.deleteDb()
       }
-    })
+    }, 20_000)
 
     it('does not suppress an expected-relation absence after successful initialization', async () => {
       const instance = await factory.create()

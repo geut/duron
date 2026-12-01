@@ -202,19 +202,16 @@ export class PostgresPruneLock {
    * (`#uncertain` is set and the setup is not repeated). Give the connection back so that the
    * fault close's `end()` closes it at once: a reserved connection would stay open until the
    * end timeout destroys it, and the close would fail its five-second budget. The client is
-   * ending, so postgres.js does not lease the connection again. The bootstrap close
-   * observation does not cover a new connection: when one is open, the close waits for native
-   * evidence that it closed.
+   * ending, so postgres.js does not lease the connection again.
+   * `#physicallyClosed` stays true from the bootstrap session's close, although a new
+   * connection can be open here. The close is still confirmed only after that connection
+   * closed: postgres.js 4 (the supported peer) resolves `end()` only when it has no connection
+   * left, also after its timeout destroys them, and `close()` awaits `end()` first.
    */
   #abandonLostBootstrapReservation(): void {
     const session = this.#session
     if (!session) return
     this.#session = undefined
-    const stats = (this.client as { stats?: { connections: number } }).stats
-    if (this.#physicallyClosed && stats !== undefined && stats.connections > 0) {
-      this.#physicallyClosed = false
-      this.#closed = this.#observeNativeClose()
-    }
     try {
       session.release()
     } catch {

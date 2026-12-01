@@ -519,6 +519,9 @@ export abstract class PostgresBaseAdapter<
    * error.
    */
   private _logReplaceableRetirement(err: unknown): boolean {
+    // During a stop no later tick runs. The fault can also be the stop's own close of the lock
+    // client (postgres.js CONNECTION_DESTROYED): the caller reports it as an error.
+    if (!lifecycleFor(this).accepting) return false
     switch (this._pruneLockReplacement()) {
       case 'lost':
         this.logger?.warn(
@@ -633,8 +636,10 @@ export abstract class PostgresBaseAdapter<
         let acquired = false
         try {
           acquired = await this._acquirePruneLock()
-          // The lock session works again: a later failed replacement starts a new backoff.
-          this.pruneReplaceFailures = 0
+          // The lock session works again: a later failed replacement starts a new backoff. An
+          // acquisition that resolves false after its lock retired (its bootstrap session
+          // closed while reserve() was pending) is a failed replacement.
+          if (acquired || !this.pruneRetired) this.pruneReplaceFailures = 0
         } catch (error) {
           this._retirePruning(error)
         }

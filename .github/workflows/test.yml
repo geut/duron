@@ -59,7 +59,7 @@ jobs:
       # Pull before the tests, so the first test's timeout does not include the download.
       - name: Pull PostgreSQL image
         run: docker pull "$DURON_TEST_POSTGRES_IMAGE"
-      # Includes the PostgreSQL path of client.test.ts, which runs only with POSTGRES_TEST.
+      # Every PostgreSQL test runs only with POSTGRES_TEST; the test job above is PGlite only.
       - name: Run native tests
         run: bun test --timeout 10000
       - name: PostgreSQL container logs

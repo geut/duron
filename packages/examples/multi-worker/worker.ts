@@ -3,8 +3,9 @@ import { duron } from 'duron'
 import { postgresAdapter } from 'duron/adapters/postgres'
 
 // Worker process: Processes jobs from the database
-// Each worker has a unique ID and processes jobs independently
-const workerId = process.env.WORKER_ID || `worker-${process.pid}`
+// Each worker has a unique ID and processes jobs independently. The ID must be unique per
+// running process: a shared ID makes recovery requeue the jobs another worker is running.
+const workerId = process.env.WORKER_ID || `worker-${crypto.randomUUID()}`
 
 const client = duron({
   id: workerId,

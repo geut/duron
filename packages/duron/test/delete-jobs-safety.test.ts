@@ -128,6 +128,9 @@ function runDeleteJobsSafetyTests(adapterFactory: AdapterFactory) {
 }
 
 describe('Delete Jobs Safety Tests', () => {
-  runDeleteJobsSafetyTests(postgresFactory)
   runDeleteJobsSafetyTests(pgliteFactory)
+  // oxlint-disable-next-line useLiteralKeys
+  if (process.env['POSTGRES_TEST'] === 'true') {
+    runDeleteJobsSafetyTests(postgresFactory)
+  }
 })

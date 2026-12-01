@@ -10,7 +10,7 @@ import {
   type JobStatus,
 } from '../constants.js'
 import { isStopFailure, lifecycleFor } from '../lifecycle.js'
-import { usedByClient } from '../recovery-scope.js'
+import { scopeRecovery } from '../recovery-scope.js'
 
 import {
   ArchiveStatsSchema,
@@ -469,9 +469,10 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   /**
    * Recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    *
-   * Without the internal `heldJobIds` option, a call on an adapter used by a Client skips the
-   * adapter's own id (it cannot tell which own jobs the Client is running); a call on an
-   * adapter without a Client includes it.
+   * A direct call on an adapter used by a Client skips the adapter's own id (it cannot tell
+   * which own jobs the Client is running); a call on an adapter without a Client includes it
+   * (its own running jobs too). Only the Client's own recoveries rescue the adapter's own
+   * jobs that the Client does not hold.
    *
    * @returns Promise resolving to the number of jobs recovered
    */
@@ -482,9 +483,7 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
           throw new Error('Adapter is not accepting work')
         }
         const parsedOptions = RecoverJobsOptionsSchema.parse(options)
-        if (parsedOptions.heldJobIds === undefined) {
-          parsedOptions.heldJobIds = usedByClient(this) ? null : []
-        }
+        scopeRecovery(this, options, parsedOptions)
         const result = await this._recoverJobs(parsedOptions)
         return NumberResultSchema.parse(result)
       } catch (error) {

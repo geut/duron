@@ -29,6 +29,7 @@ import {
   STEP_STATUS_FAILED,
 } from '../../constants.js'
 import { lifecycleFor, throwLifecycleErrors } from '../../lifecycle.js'
+import { heldJobIdsOf } from '../../recovery-scope.js'
 import { type WaitReadBudget, registerWaitReadExecutor } from '../../wait-read.js'
 import {
   Adapter,
@@ -1553,16 +1554,18 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    * Uses the clients liveness table to detect dead owners: a client whose heartbeat is older than staleTimeoutMs (or missing) is considered dead.
-   * This adapter's own id is included too, except for the jobs listed in `heldJobIds` (the jobs
-   * its Client holds locally), so own jobs a previous process left, or that a rejected write
-   * left active, are rescued while held jobs are never touched. `heldJobIds: null` skips the own
-   * id. Expired archival and then requeue each run in their own transaction (see
+   * In a recovery of this adapter's Client, its own id is included too, except for the jobs
+   * the Client holds locally, so own jobs a previous process left, or that a rejected write
+   * left active, are rescued while held jobs are never touched. A direct call skips the own id
+   * when a Client uses this adapter, and includes it entirely otherwise (see
+   * `recovery-scope.ts`). Expired archival and then requeue each run in their own transaction (see
    * `_recoverLockedJobs`).
    *
    * @returns Promise resolving to the number of jobs recovered
    */
   protected async _recoverJobs(options: RecoverJobsOptions): Promise<number> {
-    const { checksums, staleTimeoutMs = 15_000, heldJobIds = [] } = options
+    const { checksums, staleTimeoutMs = 15_000 } = options
+    const heldJobIds = heldJobIdsOf(this, options)
 
     // Find owners of active jobs that are dead: no liveness row or stale heartbeat.
     // This instance's own id is added below, apart from its held jobs (null: skipped).

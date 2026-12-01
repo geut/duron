@@ -74,10 +74,13 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       let settlement: (() => Promise<void>) | undefined
       try {
         if (this.#stopped || !lifecycleFor(this.#database).accepting) return
-        await lifecycleFor(this.#database).run(() =>
-          this.#executeJob(entry.job, (settled) => {
-            settlement = settled
-          }),
+        // A root context: the queue can start this job from another job's settlement.
+        await lifecycleFor(this.#database).run(
+          () =>
+            this.#executeJob(entry.job, (settled) => {
+              settlement = settled
+            }),
+          { root: true },
         )
       } finally {
         // Dequeued without reaching #executeJob (early return or rejected admission): release

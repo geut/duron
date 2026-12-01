@@ -67,6 +67,8 @@ const client = duron({
 
 **Optional.** Unique identifier for this Duron instance. Defaults to a random UUID.
 
+The id must be unique per running process. Recovery requeues the jobs of this Client's own `id` that it does not hold, so two running Clients with the same `id` requeue each other's running jobs. Do not derive it from `process.pid` alone: in containers every worker is usually PID 1. See [Worker IDs](/docs/multi-worker#worker-ids).
+
 ```ts
 {
   id: 'worker-1',
@@ -273,7 +275,7 @@ Stop the Duron instance. Stops worker discovery, aborts all running jobs, waits 
 await client.stop()
 ```
 
-`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it.
+`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it. The exclusion never crosses a job boundary: when job A enqueues job B and B calls `stop()`, the drain still waits for A's handler.
 
 ## Job Methods
 

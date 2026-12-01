@@ -385,6 +385,22 @@ Thrown when an action is cancelled (e.g., via `client.cancelJob()`). This is a n
 await client.cancelJob(jobId)
 ```
 
+### WaitReadTimeoutError and WaitReadFailedError
+
+Thrown by `client.runActionAndWait()` when its first read of the job's status did not finish within the Client's [`waitReadTimeout`](/docs/client-api#waitreadtimeout) (`WaitReadTimeoutError`), or failed (`WaitReadFailedError`, with the read error as its `cause`). Both carry the job id in `metadata.jobId`. The job may exist and keep running: only the caller's read gave up, and the job is not cancelled.
+
+```ts
+import { WaitReadFailedError, WaitReadTimeoutError } from 'duron'
+
+try {
+  await client.runActionAndWait('sendEmail', { to: 'user@example.com' })
+} catch (error) {
+  if (error instanceof WaitReadTimeoutError || error instanceof WaitReadFailedError) {
+    // The job may still run: look it up later with client.getJobById(error.metadata.jobId)
+  }
+}
+```
+
 ## Error Utility Functions
 
 Duron exports utility functions for checking error types without using `instanceof`:

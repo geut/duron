@@ -221,7 +221,8 @@ export class WorkerDiscovery {
     this.#chain = true
     let chain: Promise<void>
     try {
-      chain = this.#options.lifecycle.run(() => this.#chainWork(request, recover))
+      // A root context: the chain does not inherit the job or claim that triggered it.
+      chain = this.#options.lifecycle.run(() => this.#chainWork(request, recover), { root: true })
     } catch (error) {
       chain = Promise.reject(error)
     }

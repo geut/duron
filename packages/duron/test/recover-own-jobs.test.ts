@@ -7,14 +7,16 @@ import { defineAction } from '../src/action.js'
 import type { Adapter } from '../src/adapters/adapter.js'
 import { PGLiteAdapter } from '../src/adapters/postgres/pglite.js'
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
+import type { RecoverJobsOptions } from '../src/adapters/schemas.js'
 import { Client } from '../src/client.js'
+import { recoverJobsForClient } from '../src/recovery-scope.js'
 
 import { getPostgresConnection } from './docker.js'
 
 // Own-id recovery scope (adapter level). Recovery rescues owners whose liveness is missing
 // or stale and, unless told to skip it, this adapter's own id too, except the job ids its
-// Client holds locally (internal `heldJobIds` option). An adapter used by a Client skips its
-// own id in direct calls. Controls: public Adapter calls and reads; setId to claim as another
+// Client holds locally (passed only through the internal `recoverJobsForClient`). An adapter
+// used by a Client skips its own id in direct calls. Controls: public Adapter calls and reads; setId to claim as another
 // owner (no liveness row); one fault-injected recovery transaction.
 
 const TEST_MS = 30_000
@@ -157,7 +159,7 @@ for (const engine of engines) {
           await Bun.sleep(400)
 
           const heldJobIds = [heldRunning, heldExpired, deadHeld]
-          expect(await adapter.recoverJobs({ checksums: [CHECKSUM], heldJobIds })).toBe(5)
+          expect(await recoverJobsForClient(adapter, { checksums: [CHECKSUM] }, heldJobIds)).toBe(5)
           expect(await job(adapter, heldRunning)).toEqual({ ...before, status: 'active' })
           expect(await job(adapter, heldExpired)).toMatchObject({ status: 'active', clientId: OWN })
           expect(await job(adapter, ownRunning)).toMatchObject({ status: 'created' })
@@ -166,20 +168,20 @@ for (const engine of engines) {
           expect(await job(adapter, deadExpired)).toMatchObject({ status: 'failed' })
           expect(await job(adapter, deadHeld)).toMatchObject({ status: 'created' })
           // With only held jobs left, a later recovery has nothing to rescue.
-          expect(await adapter.recoverJobs({ checksums: [CHECKSUM], heldJobIds })).toBe(0)
+          expect(await recoverJobsForClient(adapter, { checksums: [CHECKSUM] }, heldJobIds)).toBe(0)
           expect(await job(adapter, heldRunning)).toEqual({ ...before, status: 'active' })
         }),
       TEST_MS,
     )
 
     it(
-      'heldJobIds null skips the own id, and so does a direct call on an adapter used by a Client',
+      'held ids null skip the own id, and so does a direct call on an adapter used by a Client',
       () =>
         withStore(async (start) => {
           const adapter = await start()
           const own = await claimAs(adapter, OWN)
           const dead = await claimAs(adapter, DEAD)
-          expect(await adapter.recoverJobs({ checksums: [CHECKSUM], heldJobIds: null })).toBe(1)
+          expect(await recoverJobsForClient(adapter, { checksums: [CHECKSUM] }, null)).toBe(1)
           expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
           expect(await job(adapter, dead)).toMatchObject({ status: 'created' })
 
@@ -199,6 +201,44 @@ for (const engine of engines) {
           expect(adapter.id).toBe(OWN)
           expect(await adapter.recoverJobs({ checksums: [CHECKSUM] })).toBe(0)
           expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
+          // The held ids are not a public option: passing them cannot widen a direct call.
+          // @ts-expect-error heldJobIds is not part of RecoverJobsOptions
+          const typed: RecoverJobsOptions = { checksums: [CHECKSUM], heldJobIds: [] }
+          expect(typed.checksums).toEqual([CHECKSUM])
+          const widened = { checksums: [CHECKSUM], heldJobIds: [] }
+          expect(await adapter.recoverJobs(widened)).toBe(0)
+          expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
+        }),
+      TEST_MS,
+    )
+
+    it(
+      'a custom _recoverJobs that forwards the options keeps the held ids; new options use the default',
+      () =>
+        withStore(async (start) => {
+          const adapter = await start()
+          const own = await claimAs(adapter, OWN)
+          const client = new Client({
+            id: OWN,
+            database: adapter,
+            actions: {
+              action: defineAction()({ name: 'own-recovery', handler: async () => ({}) }),
+            },
+            syncPattern: false,
+            logger: 'silent',
+          })
+          expect(client.getConfig().id).toBe(OWN)
+          type Recover = (options: RecoverJobsOptions) => Promise<number>
+          const custom = adapter as unknown as { _recoverJobs: Recover }
+          const builtIn = custom._recoverJobs.bind(adapter)
+          // New options object: the Client-bound default applies (skip the own id).
+          custom._recoverJobs = (options) => builtIn({ ...options })
+          expect(await recoverJobsForClient(adapter, { checksums: [CHECKSUM] }, [])).toBe(0)
+          expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
+          // Forwarded options: the Client's held ids apply (none held, so the own job is rescued).
+          custom._recoverJobs = (options) => builtIn(options)
+          expect(await recoverJobsForClient(adapter, { checksums: [CHECKSUM] }, [])).toBe(1)
+          expect(await job(adapter, own)).toMatchObject({ status: 'created' })
         }),
       TEST_MS,
     )
@@ -212,12 +252,14 @@ for (const engine of engines) {
           expect(await first.stop()).toBe(true)
 
           const restarted = await start()
-          expect(await restarted.recoverJobs({ checksums: [CHECKSUM], heldJobIds: [] })).toBe(1)
+          expect(await recoverJobsForClient(restarted, { checksums: [CHECKSUM] }, [])).toBe(1)
           expect(await job(restarted, leftover)).toMatchObject({ status: 'created' })
 
           expect((await restarted.fetch({ batch: 1 })).map((value) => value.id)).toEqual([leftover])
           const heldJobIds = [leftover]
-          expect(await restarted.recoverJobs({ checksums: [CHECKSUM], heldJobIds })).toBe(0)
+          expect(await recoverJobsForClient(restarted, { checksums: [CHECKSUM] }, heldJobIds)).toBe(
+            0,
+          )
           expect(await job(restarted, leftover)).toMatchObject({ status: 'active', clientId: OWN })
         }),
       TEST_MS,

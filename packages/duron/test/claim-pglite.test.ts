@@ -124,8 +124,10 @@ describe('PGLite claim transaction', () => {
       await engine.exec(`
         CREATE TABLE duron.claim_test_faults (armed boolean);
         INSERT INTO duron.claim_test_faults VALUES (true);
+        CREATE SEQUENCE duron.claim_test_attempts;
         CREATE FUNCTION duron.claim_test_fault() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
+          PERFORM nextval('duron.claim_test_attempts');
           IF (SELECT armed FROM duron.claim_test_faults) THEN PERFORM 1 / 0; END IF;
           RETURN NULL;
         END $$;
@@ -138,6 +140,8 @@ describe('PGLite claim transaction', () => {
         (error: { cause?: { code?: string } }) => error,
       )
       expect(failed?.cause?.code).toBe('22012')
+      // Only a 40001 conflict is retried: any other statement error surfaces after one attempt.
+      expect(await claimAttempts(engine)).toBe(1)
       const statuses = await engine.query<{ status: string }>(
         'SELECT status FROM duron.jobs_active',
       )

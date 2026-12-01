@@ -145,7 +145,12 @@ function runClientTests(adapterFactory: AdapterFactory) {
     const extraDbs: Array<() => Promise<void>> = []
     async function freshDatabase(): Promise<Adapter> {
       const instance = await adapterFactory.create({})
-      extraDbs.push(instance.deleteDb)
+      // Stop the adapter first: a test that failed before stopping its Client leaves it open,
+      // and dropping a database with open connections fails.
+      extraDbs.push(async () => {
+        await instance.adapter.stop().catch(() => undefined)
+        await instance.deleteDb()
+      })
       return instance.adapter
     }
 
@@ -156,7 +161,10 @@ function runClientTests(adapterFactory: AdapterFactory) {
       if (deleteDb) {
         await deleteDb()
       }
-      for (const drop of extraDbs.splice(0)) await drop()
+      // Drop every extra database even if one drop fails; report the first failure.
+      const drops = await Promise.allSettled(extraDbs.splice(0).map((drop) => drop()))
+      const failed = drops.find((drop) => drop.status === 'rejected')
+      if (failed) throw failed.reason
     })
 
     describe('Lifecycle', () => {
@@ -1337,8 +1345,9 @@ function runClientTests(adapterFactory: AdapterFactory) {
   })
 }
 
-runClientTests(postgresFactory)
+// PGlite always; native PostgreSQL only with POSTGRES_TEST, like the other suites.
+runClientTests(pgliteFactory)
 // oxlint-disable-next-line useLiteralKeys
 if (process.env['POSTGRES_TEST'] === 'true') {
-  runClientTests(pgliteFactory)
+  runClientTests(postgresFactory)
 }

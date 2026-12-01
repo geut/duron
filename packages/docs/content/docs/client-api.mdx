@@ -29,7 +29,7 @@ const client = duron({
 
 ### `database`
 
-**Required.** The database adapter to use. Use one adapter instance per Client: the Client sets the adapter's client ID and owns its lifecycle (stopping the Client stops the adapter). Creating a second Client with an adapter that a Client already uses throws a `TypeError`.
+**Required.** The database adapter to use. Use one adapter instance per Client: the Client sets the adapter's client ID and owns its lifecycle (stopping the Client stops the adapter). Creating a second Client with an adapter that a Client already uses throws a `TypeError`. This includes an adapter whose Client was stopped: a stopped adapter cannot start again, so create a new adapter instance for a new Client.
 
 ```ts
 {

@@ -449,15 +449,25 @@ export class Client<
           'Client: Clients on one adapter share its client id and lifecycle.',
       )
     }
+    // Every fallible step (option checks, logger and tracer creation, which can run
+    // application code) comes before the first side effect on the adapter, so a constructor
+    // that throws leaves the adapter unbound, with its id, logger and lifecycle unchanged.
     const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
-    this.#database = options.database
-    this.#lifecycle = lifecycleFor(this.#database)
-    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#actions = options.actions ?? null
     this.#variables = options?.variables ?? {}
     this.#logger = this.#normalizeLogger(options?.logger)
+    // Telemetry is scoped to this client: the tracer comes from the provider the
+    // application passed in. Without one, a ProxyTracerProvider with no delegate
+    // gives a no-op tracer. It never reads the global tracer provider.
+    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
+
+    // Side effects from here on.
+    this.#database = options.database
+    this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#database.setId(this.#id)
     markClientAdapter(this.#database)
     this.#database.setLogger(this.#logger)
@@ -494,12 +504,6 @@ export class Client<
         this.getJobById === Client.prototype.getJobById &&
         this.start === Client.prototype.start,
     )
-
-    // Telemetry is scoped to this client: the tracer comes from the provider the
-    // application passed in. Without one, a ProxyTracerProvider with no delegate
-    // gives a no-op tracer. It never reads the global tracer provider.
-    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
-    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
   }
 
   #normalizeLogger(

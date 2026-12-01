@@ -43,6 +43,56 @@ describe('Client adapter binding', () => {
     }
   })
 
+  // A constructor that throws after its option checks must not touch the adapter either.
+  for (const [name, bad] of [
+    ['an invalid logger level', { logger: 'bogus' }],
+    [
+      'a tracer provider whose getTracer throws',
+      {
+        telemetry: {
+          tracerProvider: {
+            getTracer: () => {
+              throw new Error('injected getTracer failure')
+            },
+          },
+        },
+      },
+    ],
+  ] as const) {
+    it(`leaves the adapter unbound and unchanged when the constructor throws on ${name}`, async () => {
+      const adapter = new PGLiteAdapter({ connection: ':memory:' })
+      adapter.setId('before')
+      const action = defineAction()({ name: 'unbound', handler: async () => ({}) })
+      expect(
+        () =>
+          new Client({
+            id: 'rejected',
+            database: adapter,
+            actions: { action },
+            syncPattern: false,
+            ...bad,
+          } as never),
+      ).toThrow()
+      expect(adapter.id).toBe('before')
+      // A later valid Client binds the adapter and starts and stops cleanly.
+      const client = new Client({
+        id: 'valid',
+        database: adapter,
+        actions: { action },
+        syncPattern: false,
+        logger: 'silent',
+      })
+      expect(adapter.id).toBe('valid')
+      try {
+        expect(await client.start()).toBe(true)
+        const jobId = await client.runAction('action', {})
+        expect((await client.fetch()).map((job) => job.id)).toEqual([jobId])
+      } finally {
+        expect(await client.stop()).toBe(true)
+      }
+    })
+  }
+
   it('accepts one Client per adapter instance on the same database', async () => {
     const action = defineAction()({ name: 'separate', handler: async () => ({}) })
     const clients = ['one', 'two'].map(

@@ -108,10 +108,12 @@ it('reports a replacement that fails during a stop as an error, not as a later r
   let now = 0
   internals.pruneClock = () => now
   expect(await adapter.start()).toBe(true)
-  while (internals.pruneRunning || attempts === 0) await Bun.sleep(1)
+  // Read through a function: the replacement bootstrap increments the counter asynchronously.
+  const attemptCount = () => attempts
+  while (internals.pruneRunning || attemptCount() === 0) await Bun.sleep(1)
   now = interval
   void internals._pruneTick(config)
-  while (attempts < 2) await Bun.sleep(1)
+  while (attemptCount() < 2) await Bun.sleep(1)
   const stopping = adapter.stop()
   await Bun.sleep(10)
   // The stop ends the replacement client: postgres.js rejects its bootstrap.

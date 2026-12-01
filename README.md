@@ -42,16 +42,16 @@ The complete documentation includes detailed guides on actions, adapters, client
 ### Installation
 
 ```bash
-bun add duron postgres drizzle-orm@rc @opentelemetry/api
+bun add duron postgres drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 # or
-npm install duron postgres drizzle-orm@rc @opentelemetry/api
+npm install duron postgres drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 # or
-pnpm add duron postgres drizzle-orm@rc @opentelemetry/api
+pnpm add duron postgres drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 # or
-yarn add duron postgres drizzle-orm@rc @opentelemetry/api
+yarn add duron postgres drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 ```
 
-Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0, on PostgreSQL 16 and 19, and with PGlite 0.6.1. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
+Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0, on PostgreSQL 16 and 19, and with PGlite 0.6.1. Install that exact `drizzle-orm` version: Duron's peer range is `1.0.0-rc.6 || ^1.0.0`, and a later release candidate (such as `drizzle-orm@rc` once rc.7 ships) does not satisfy it. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
 `@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](https://duron-docs.pages.dev/docs/telemetry).
 

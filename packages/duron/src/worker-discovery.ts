@@ -1,7 +1,7 @@
 import type { Logger } from 'pino'
 
 import type { Job } from './adapters/adapter.js'
-import type { Lifecycle } from './lifecycle.js'
+import { type Lifecycle, isStopFailure } from './lifecycle.js'
 
 export type DiscoveryTrigger = 'startup' | 'periodic' | 'hint'
 
@@ -292,7 +292,10 @@ export class WorkerDiscovery {
       if (request.kind === 'manual') {
         request.reject(error)
       } else {
-        this.#options.logger.error(
+        // After stop began, a chain that stopping made fail is part of a normal shutdown:
+        // debug, not error. Other failures stay errors.
+        const stopping = this.#stopped || !this.#options.lifecycle.accepting
+        this.#options.logger[stopping && isStopFailure(error) ? 'debug' : 'error'](
           { error, stage, triggers: [...request.triggers] },
           `[Duron] [WorkerDiscovery] Background ${stage} failed`,
         )

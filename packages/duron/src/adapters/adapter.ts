@@ -9,7 +9,7 @@ import {
   JOB_STATUS_FAILED,
   type JobStatus,
 } from '../constants.js'
-import { lifecycleFor } from '../lifecycle.js'
+import { isStopFailure, lifecycleFor } from '../lifecycle.js'
 import { usedByClient } from '../recovery-scope.js'
 
 import {
@@ -454,7 +454,13 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
         const result = await this._fetch(parsedOptions)
         return JobsArrayResultSchema.parse(result)
       } catch (error) {
-        this.#logger?.error(error, 'Error in Adapter.fetch()')
+        // A claim that stopping made fail (a conflict it no longer retries, a stop-gate
+        // refusal) is part of a normal shutdown: debug level. Other errors stay errors.
+        if (!this.#lifecycle.accepting && isStopFailure(error)) {
+          this.#logger?.debug(error, 'Error in Adapter.fetch()')
+        } else {
+          this.#logger?.error(error, 'Error in Adapter.fetch()')
+        }
         throw error
       }
     })

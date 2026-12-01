@@ -112,3 +112,53 @@ describe('Client adapter binding', () => {
     }
   })
 })
+
+describe('Client.fetch without a started Client', () => {
+  it('rejects instead of hanging when start() resolves false while the lifecycle accepts work', async () => {
+    // A public Adapter.start override that declines to start.
+    class DecliningAdapter extends PGLiteAdapter {
+      override async start() {
+        return false
+      }
+    }
+    const adapter = new DecliningAdapter({ connection: ':memory:' })
+    const action = defineAction()({ name: 'declined', handler: async () => ({}) })
+    const client = new Client({
+      database: adapter,
+      actions: { action },
+      syncPattern: false,
+      logger: 'silent',
+    })
+    try {
+      expect(await client.start()).toBe(false)
+      const outcome = await Promise.race([
+        client.fetch().then(
+          () => 'fulfilled',
+          (error: Error) => error.message,
+        ),
+        Bun.sleep(2_000).then(() => 'hung'),
+      ])
+      expect(outcome).toBe('Client is not started: start() resolved false')
+    } finally {
+      await client.stop()
+    }
+  })
+})
+
+describe('Client.fetch racing stop', () => {
+  it('rejects with the stop-gate refusal when stop begins before the Client started', async () => {
+    const adapter = new PGLiteAdapter({ connection: ':memory:' })
+    const action = defineAction()({ name: 'raced', handler: async () => ({}) })
+    const client = new Client({
+      database: adapter,
+      actions: { action },
+      syncPattern: false,
+      logger: 'silent',
+    })
+    // fetch() is admitted synchronously; stop() begins before its start() runs.
+    const fetching = client.fetch()
+    const stopping = client.stop()
+    await expect(fetching).rejects.toThrow('Lifecycle is not accepting work')
+    expect(await stopping).toBe(true)
+  })
+})

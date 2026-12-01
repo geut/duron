@@ -4,6 +4,7 @@ import { type SQL, sql } from 'drizzle-orm'
 import postgres from 'postgres'
 
 import { Client } from '../src/client.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
@@ -26,6 +27,22 @@ for (const factory of [
   ...(process.env['POSTGRES_TEST'] === 'true' ? [postgresFactory] : []),
 ]) {
   describe(`Lifecycle errors with ${factory.name}`, () => {
+    it('reports a quiesce hook failure in the stop attempt that observed it, not in later ones', async () => {
+      const instance = await factory.create()
+      const adapter = instance.adapter
+      adapter.setId('quiesce-failure')
+      try {
+        expect(await adapter.start()).toBe(true)
+        lifecycleFor(adapter).onQuiesce(() => Promise.reject(new Error('injected quiesce failure')))
+        await expect(adapter.stop()).rejects.toThrow('injected quiesce failure')
+        // The failure was reported once; a repeated stop has nothing left to report.
+        expect(await adapter.stop()).toBe(true)
+      } finally {
+        await adapter.stop().catch(() => undefined)
+        await instance.deleteDb()
+      }
+    })
+
     it('does not suppress an expected-relation absence after successful initialization', async () => {
       const instance = await factory.create()
       const adapter = instance.adapter as ErrorProbe

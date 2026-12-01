@@ -15,6 +15,32 @@ export function lifecycleFor(adapter: object): Lifecycle {
   return lifecycle
 }
 
+// Refusals of the stop gate (lifecycle and adapter admission, SQL continuation).
+const STOP_GATE_MESSAGES = new Set([
+  'Lifecycle is not accepting work',
+  'Lifecycle ordinary work has drained',
+  'Lifecycle SQL resources are unavailable',
+  'Adapter is not accepting work',
+])
+
+/**
+ * Internal: true when `error`, or one of its causes, is a failure that stopping causes or
+ * explains: a stop-gate refusal, or a claim serialization failure (SQLSTATE 40001) that is
+ * no longer retried once stop began. Callers log these at debug level after stop began;
+ * every other error keeps its error level.
+ */
+export function isStopFailure(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  let cause = error
+  while (cause instanceof Error && !seen.has(cause)) {
+    seen.add(cause)
+    if (STOP_GATE_MESSAGES.has(cause.message)) return true
+    if ('code' in cause && cause.code === '40001') return true
+    cause = cause.cause
+  }
+  return false
+}
+
 // A deadline bounds observation, not execution. The losing promise remains observed.
 class ShutdownBudget {
   readonly #deadline = performance.now() + 5_000
@@ -328,8 +354,10 @@ export class Lifecycle {
     await this.#settlePhase('startup settlement', this.#startupWork, failures)
     this.#drained = await this.#settlePhase('admitted-work drain', this.#work, failures)
     this.#ordinaryOpen = false
+    // Report quiesce failures once, in the attempt that observed them; a repeated stop
+    // then returns true when nothing else failed.
     failures.push(
-      ...this.#quiesceFailures.map((error): LifecycleFailure => ({
+      ...this.#quiesceFailures.splice(0).map((error): LifecycleFailure => ({
         error,
         phase: 'admitted-work drain',
       })),

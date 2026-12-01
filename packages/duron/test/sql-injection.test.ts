@@ -200,6 +200,9 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
 }
 
 describe('SQL Injection Tests', () => {
-  runSqlInjectionTests(postgresFactory)
   runSqlInjectionTests(pgliteFactory)
+  // oxlint-disable-next-line useLiteralKeys
+  if (process.env['POSTGRES_TEST'] === 'true') {
+    runSqlInjectionTests(postgresFactory)
+  }
 })

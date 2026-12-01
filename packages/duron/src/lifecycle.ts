@@ -338,7 +338,23 @@ export class Lifecycle {
     }
   }
 
-  run<T>(work: () => Promise<T>, options?: { userCode?: boolean }): Promise<T> {
+  /** Diagnostic: the number of this lifecycle's contexts linked around the caller. */
+  contextDepth(): number {
+    let depth = 0
+    for (let token = context.getStore(); token; token = token.parent) {
+      if (token.lifecycle === this) depth++
+    }
+    return depth
+  }
+
+  /**
+   * Admit ordinary work. `root` starts a context without a parent: use it for work that the
+   * framework starts itself (a discovery chain, a job run, a heartbeat), so that it does not
+   * inherit the context of the job or claim that happened to trigger it. Without it,
+   * `excludeCallerFromDrain` could exclude another job's handler, and the chain of linked
+   * contexts would grow with every claim while a backlog drains.
+   */
+  run<T>(work: () => Promise<T>, options?: { userCode?: boolean; root?: boolean }): Promise<T> {
     const caller = context.getStore()
     if (
       !this.#ordinaryOpen ||
@@ -347,7 +363,7 @@ export class Lifecycle {
     ) {
       return Promise.reject(new Error('Lifecycle is not accepting work'))
     }
-    const promise = this.#inContext('operation', work, options?.userCode)
+    const promise = this.#inContext('operation', work, options?.userCode, options?.root)
     this.#observe(promise, this.#work)
     return promise
   }
@@ -488,8 +504,13 @@ export class Lifecycle {
     )
   }
 
-  #inContext<T>(kind: Context['kind'], work: () => Promise<T>, userCode = false): Promise<T> {
-    const enclosing = context.getStore()
+  #inContext<T>(
+    kind: Context['kind'],
+    work: () => Promise<T>,
+    userCode = false,
+    root = false,
+  ): Promise<T> {
+    const enclosing = root ? undefined : context.getStore()
     const token: Context = {
       lifecycle: this,
       kind,

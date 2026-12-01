@@ -27,7 +27,7 @@ import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './const
 import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
 import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
-import { markClientAdapter, usedByClient } from './recovery-scope.js'
+import { markClientAdapter, recoverJobsForClient, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
 import { WaitManager, type WaitOutcome } from './wait-manager.js'
 import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
@@ -484,11 +484,14 @@ export class Client<
         recoverJobsInterval: this.#options.recoverJobsInterval,
         // Automatic and manual discovery call the Adapter's public methods directly.
         recover: () =>
-          this.#database.recoverJobs({
-            checksums: Object.values(actions).map((action) => action.checksum),
-            staleTimeoutMs: this.#options.heartbeatTimeout,
-            heldJobIds: this.#heldJobIds(),
-          }),
+          recoverJobsForClient(
+            this.#database,
+            {
+              checksums: Object.values(actions).map((action) => action.checksum),
+              staleTimeoutMs: this.#options.heartbeatTimeout,
+            },
+            this.#heldJobIds(),
+          ),
         claim: (batch) => this.#claim(batch),
       })
     }
@@ -1168,11 +1171,14 @@ export class Client<
         await this.#database.heartbeat()
         if (!this.#lifecycle.accepting) return false
         if (this.#actions && this.#options.recoverJobsOnStart) {
-          await this.#database.recoverJobs({
-            checksums: Object.values(this.#actions).map((action) => action.checksum),
-            staleTimeoutMs: this.#options.heartbeatTimeout,
-            heldJobIds: this.#heldJobIds(),
-          })
+          await recoverJobsForClient(
+            this.#database,
+            {
+              checksums: Object.values(this.#actions).map((action) => action.checksum),
+              staleTimeoutMs: this.#options.heartbeatTimeout,
+            },
+            this.#heldJobIds(),
+          )
           if (!this.#lifecycle.accepting) return false
           this.#discovery?.anchorRecovery()
         }
@@ -1379,15 +1385,19 @@ export class Client<
 
     this.#heartbeatTimer = setTimeout(() => {
       if (!this.#lifecycle.accepting) return
+      // A root context: each beat schedules the next, so they must not link into a chain.
       void this.#lifecycle
-        .run(async () => {
-          try {
-            await this.#database.heartbeat()
-          } catch (error) {
-            this.#logger.error({ error }, '[Duron] Periodic heartbeat failed')
-          }
-          this.#scheduleHeartbeat()
-        })
+        .run(
+          async () => {
+            try {
+              await this.#database.heartbeat()
+            } catch (error) {
+              this.#logger.error({ error }, '[Duron] Periodic heartbeat failed')
+            }
+            this.#scheduleHeartbeat()
+          },
+          { root: true },
+        )
         .catch((error: unknown) => {
           this.#logger.error({ error }, '[Duron] Heartbeat callback failed')
         })

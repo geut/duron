@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   type Context,
   context,
@@ -209,6 +211,12 @@ export interface TaskStep {
   onStart?: () => void
 }
 
+/** A queued step task with the async context of the code that pushed it. */
+interface QueuedTask {
+  task: TaskStep
+  pusher: <R>(fn: () => R) => R
+}
+
 /**
  * StepStore manages step records in the database.
  * Provides methods to create, update, and delay steps.
@@ -327,7 +335,7 @@ export class StepManager {
   #stepStore: StepStore
   #lifecycle: Lifecycle
   #tracer: Tracer
-  #queue: fastq.queueAsPromised<TaskStep, any>
+  #queue: fastq.queueAsPromised<QueuedTask, any>
   #logger: Logger
   // each step name should be executed only once per parent (name + parentStepId)
   #historySteps = new Set<string>()
@@ -356,25 +364,34 @@ export class StepManager {
     this.#tracer = options.tracer
     this.#stepStore = new StepStore(options.adapter)
     this.#lifecycle = lifecycleFor(options.adapter)
-    this.#queue = fastq.promise(async (task: TaskStep) => {
-      task.onStart?.()
-      // Create composite key: name + parentStepId (allows same name under different parents)
-      const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
-      if (this.#historySteps.has(stepKey)) {
-        throw new StepAlreadyExecutedError(task.name, this.#jobId, this.#actionName)
-      }
-      this.#historySteps.add(stepKey)
-      return this.#lifecycle.run(() =>
-        this.#executeStep(
-          task.name,
-          task.cb,
-          task.options,
-          task.abortSignal,
-          task.parentStepId,
-          task.parallel,
-        ),
-      )
-    }, options.concurrencyLimit)
+    // fastq starts a queued task from the settlement of the task that finished, in that task's
+    // async context. Run each task in the context of the code that pushed it instead, so a
+    // queued step never inherits a sibling step's callback context (which would let its
+    // stop() exclude that sibling from the drain).
+    this.#queue = fastq.promise(
+      ({ task, pusher }: QueuedTask) => pusher(() => this.#runTask(task)),
+      options.concurrencyLimit,
+    )
+  }
+
+  async #runTask(task: TaskStep): Promise<any> {
+    task.onStart?.()
+    // Create composite key: name + parentStepId (allows same name under different parents)
+    const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
+    if (this.#historySteps.has(stepKey)) {
+      throw new StepAlreadyExecutedError(task.name, this.#jobId, this.#actionName)
+    }
+    this.#historySteps.add(stepKey)
+    return this.#lifecycle.run(() =>
+      this.#executeStep(
+        task.name,
+        task.cb,
+        task.options,
+        task.abortSignal,
+        task.parentStepId,
+        task.parallel,
+      ),
+    )
   }
 
   /**
@@ -463,7 +480,7 @@ export class StepManager {
         '[StepManager] Potential starvation: child step queued while all concurrency slots are occupied by parent steps. Consider increasing steps.concurrency.',
       )
     }
-    return this.#queue.push(task)
+    return this.#queue.push({ task, pusher: AsyncLocalStorage.snapshot() })
   }
 
   /**

@@ -623,4 +623,7 @@ function runArchiveTests(adapterFactory: AdapterFactory) {
 }
 
 runArchiveTests(pgliteFactory)
-runArchiveTests(postgresFactory)
+// oxlint-disable-next-line useLiteralKeys
+if (process.env['POSTGRES_TEST'] === 'true') {
+  runArchiveTests(postgresFactory)
+}

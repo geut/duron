@@ -3,8 +3,11 @@ import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 import type { Lifecycle } from '../../lifecycle.js'
 
 /**
- * Errors of a statement on an established session whose server session ended. The server
- * released the session's advisory lock with it.
+ * Errors of a statement on an established session that this lock lost: its server session
+ * ended, or its socket failed. When the server ends the session, it releases the session's
+ * advisory lock. After a socket failure, a half-open backend can keep the lock (key 42) until
+ * the server reaps it; until then the replacement lock simply does not acquire it, so no
+ * pass runs twice.
  * - `CONNECTION_CLOSED`: postgres.js, the socket closed under a pending statement;
  * - `ECONNRESET`, `EPIPE`, `ETIMEDOUT`: the socket failed (reset, broken, keepalive timeout);
  * - `57P01` admin shutdown (also `pg_terminate_backend`), `57P02` crash shutdown,

@@ -703,8 +703,8 @@ function runServerTests(adapterFactory: AdapterFactory) {
   })
 }
 
-runServerTests(postgresFactory)
+runServerTests(pgliteFactory)
 // oxlint-disable-next-line useLiteralKeys
 if (process.env['POSTGRES_TEST'] === 'true') {
-  runServerTests(pgliteFactory)
+  runServerTests(postgresFactory)
 }

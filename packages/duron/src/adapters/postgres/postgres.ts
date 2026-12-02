@@ -6,7 +6,7 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
 import type { Options as PostgresOptions } from 'postgres'
 
-import { lifecycleFor } from '../../lifecycle.js'
+import { driverEndTimeout, lifecycleFor } from '../../lifecycle.js'
 import type { WaitReadBudget } from '../../wait-read.js'
 
 import { type AdapterOptions, PostgresBaseAdapter, type PruneLockReplacement } from './base.js'
@@ -162,7 +162,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    */
   protected override async _close() {
     if (this.ownedClosed) return
-    await this.db.$client.end({ timeout: 5 })
+    await this.db.$client.end({ timeout: driverEndTimeout(lifecycleFor(this)) })
     await super._close()
   }
 

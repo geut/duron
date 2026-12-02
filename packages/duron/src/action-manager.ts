@@ -189,9 +189,20 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   #releaseUnstarted(jobId: string): Promise<void> {
     if (this.#cancellation.cancelling(jobId)) return this.#cancellation.consumeQueued(jobId)
     const released = this.#database.releaseJob({ jobId }).then(
-      () => undefined,
+      (done) => {
+        // The default of a custom adapter, or a job no longer this worker's active job.
+        if (!done) {
+          this.#logger.warn(
+            { jobId },
+            `[ActionManager] Job ${jobId} not released on stop: an active job is left to recovery`,
+          )
+        }
+      },
       (error: unknown) => {
-        this.#logger.warn({ error, jobId }, `[ActionManager] Could not release job ${jobId}`)
+        this.#logger.warn(
+          { error, jobId },
+          `[ActionManager] Could not release job ${jobId}: it is left active for recovery`,
+        )
       },
     )
     return Promise.all([released, this.#cancellation.consumeQueued(jobId)]).then(() => undefined)
@@ -232,6 +243,9 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     })
     this.#activeJobs.set(job.id, actionJob)
     track(() => actionJob.settled())
+    // Dequeued just before stop() began (its releaseAll did not see this job): release it like
+    // the others, instead of letting it fail the lifecycle check and be cancelled.
+    if (this.#stopped) actionJob.release()
 
     try {
       // Execute the job - all error handling is done inside ActionJob.execute()

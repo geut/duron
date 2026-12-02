@@ -344,6 +344,10 @@ export class StepManager {
   // Store the job span for creating step spans
   #jobSpan!: Span
   #releasing = false
+  // Final step writes that a release skipped (see `release` and `writeSkipped`)
+  #skippedWrites: Array<() => Promise<boolean>> = []
+  // Raw step callbacks that have not settled (an abort can settle their step first)
+  #callbacks = new Set<Promise<unknown>>()
   // Factory function to create run functions with the correct parent step ID and abort signal
   #runFnFactory:
     | ((parentStepId: string | null, abortSignal: AbortSignal) => StepHandlerContext['run'])
@@ -396,18 +400,49 @@ export class StepManager {
   }
 
   /**
-   * Set the job span for this step manager.
-   * Called from ActionJob after the job span is created.
-   */
-  /**
    * The job is being released to the queue (graceful stop): steps that end from now on keep
-   * their stored status (as recovery keeps them), so a new run of the job runs them again
-   * instead of failing on a step stored as cancelled or failed.
+   * their stored status (`active`, as recovery keeps them), so a new run of the job runs them
+   * again instead of failing on a step stored as cancelled or failed. Their final writes are
+   * kept for `writeSkipped`.
    */
   release(): void {
     this.#releasing = true
   }
 
+  /**
+   * The released job ends anyway (its handler resolved, or it fails): write the final status
+   * (cancelled or failed) that `release` skipped, so the finished job keeps no active step.
+   */
+  async writeSkipped(): Promise<void> {
+    await Promise.all(this.#skippedWrites.splice(0).map((write) => write()))
+  }
+
+  /**
+   * Resolves once no step callback of this job runs (`'settled'`), or once one is excluded
+   * from the drain because it awaits `stop()` (`'excluded'`). An aborted step settles before
+   * its callback when the callback ignores the abort: a released job must not run again
+   * elsewhere while that callback still runs here. Never rejects.
+   */
+  async callbacksSettled(): Promise<'settled' | 'excluded'> {
+    while (this.#callbacks.size > 0) {
+      const outcomes = [...this.#callbacks].map((callback) =>
+        this.#lifecycle.settledOrExcluded(callback),
+      )
+      const excluded = new Promise<'excluded'>((resolve) => {
+        for (const outcome of outcomes) {
+          void outcome.then((value) => value === 'excluded' && resolve('excluded'))
+        }
+      })
+      const settled = Promise.all(outcomes).then(() => 'settled' as const)
+      if ((await Promise.race([excluded, settled])) === 'excluded') return 'excluded'
+    }
+    return 'settled'
+  }
+
+  /**
+   * Set the job span for this step manager.
+   * Called from ActionJob after the job span is created.
+   */
   setJobSpan(span: Span): void {
     this.#jobSpan = span
   }
@@ -744,6 +779,9 @@ export class StepManager {
           // User code: a stop() it awaits is excluded from the drain (see Lifecycle.stop).
           { userCode: true },
         )
+        this.#callbacks.add(callbackPromise)
+        const untrack = () => this.#callbacks.delete(callbackPromise)
+        callbackPromise.then(untrack, untrack)
 
         let result: any = null
         let aborted = false
@@ -935,17 +973,16 @@ export class StepManager {
           this.#stepSpans.delete(step.id)
         }
 
+        const stepId = step.id
+        const write = isCancelError(error)
+          ? () => this.#stepStore.updateStatus(stepId, STEP_STATUS_CANCELLED)
+          : () =>
+              this.#stepStore.updateStatus(stepId, STEP_STATUS_FAILED, null, serializeError(error))
         if (this.#releasing) {
           // Released job: the step keeps its stored status for the next run.
-        } else if (isCancelError(error)) {
-          await this.#stepStore.updateStatus(step.id, 'cancelled')
+          this.#skippedWrites.push(write)
         } else {
-          await this.#stepStore.updateStatus(
-            step.id,
-            STEP_STATUS_FAILED,
-            null,
-            serializeError(error),
-          )
+          await write()
         }
       }
       throw error

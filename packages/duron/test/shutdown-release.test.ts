@@ -79,6 +79,17 @@ async function stepRows(adapter: Adapter, jobId: string) {
   return Object.fromEntries(rows.map((row) => [row['name'], row['status']]))
 }
 
+async function inspect(store: Store, jobId: string) {
+  const reader = store.adapter()
+  reader.setId('release-reader')
+  await reader.start()
+  try {
+    return { job: (await jobRow(reader, jobId))?.['status'], steps: await stepRows(reader, jobId) }
+  } finally {
+    await reader.stop()
+  }
+}
+
 async function until(check: () => boolean, ms = 5_000) {
   const end = performance.now() + ms
   while (!check()) {
@@ -319,6 +330,245 @@ for (const { name, create: createStore } of stores) {
       }
     }, 30_000)
   })
+
+  describe(`Graceful stop keeps the outcome a job already has`, () => {
+    it(`fails a job whose handler failed before the stop (${name})`, async () => {
+      const store = await createStore()
+      const failing = Promise.withResolvers<void>()
+      const action = defineAction()({
+        name: 'fails',
+        handler: async (ctx) => {
+          await Promise.all([
+            ctx.step(
+              'slow',
+              async () => {
+                await Bun.sleep(400)
+                return {}
+              },
+              { parallel: true },
+            ),
+            ctx.step(
+              'boom',
+              async () => {
+                await Bun.sleep(20)
+                throw new Error('boom')
+              },
+              { parallel: true, retry: { limit: 0 } },
+            ),
+          ])
+          return {}
+        },
+      })
+      try {
+        const adapter = store.adapter()
+        // The job failed: its handler rejected. Hold the aborted sibling's write, so that the
+        // job's fail write waits for the step drain while stop() begins.
+        const failJobStep = adapter.failJobStep.bind(adapter)
+        let calls = 0
+        adapter.failJobStep = async (options) => {
+          if (++calls === 2) {
+            failing.resolve()
+            await Bun.sleep(300)
+          }
+          return failJobStep(options)
+        }
+        const worker = client(adapter, { action })
+        await worker.start()
+        const jobId = await worker.runAction('action', {})
+        await worker.fetch()
+        await failing.promise
+        expect(await worker.stop()).toBe(true)
+        expect(await inspect(store, jobId)).toEqual({
+          job: 'failed',
+          steps: { boom: 'failed', slow: 'failed' },
+        })
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+
+    it(`fails a job whose handler resolves an invalid output during the stop (${name})`, async () => {
+      const store = await createStore()
+      const started = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<void>()
+      const action = defineAction()({
+        name: 'invalid-output',
+        output: z.object({ value: z.number() }),
+        handler: async () => {
+          started.resolve()
+          await finish.promise
+          return { value: 'not a number' } as unknown as { value: number }
+        },
+      })
+      try {
+        const worker = client(store.adapter(), { action })
+        await worker.start()
+        const jobId = await worker.runAction('action', {})
+        await worker.fetch()
+        await started.promise
+        const stopping = worker.stop()
+        await Bun.sleep(50)
+        finish.resolve()
+        expect(await stopping).toBe(true)
+        expect((await inspect(store, jobId)).job).toBe('failed')
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+
+    it(`completes a job during the stop without leaving an active step (${name})`, async () => {
+      const store = await createStore()
+      const inStep = Promise.withResolvers<void>()
+      const action = defineAction()({
+        name: 'fallback',
+        handler: async (ctx) => {
+          await ctx.step('done', async () => ({}))
+          try {
+            await ctx.step('wait', async ({ signal }) => {
+              inStep.resolve()
+              await new Promise((_, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+            })
+          } catch {
+            return { fallback: true }
+          }
+          return {}
+        },
+      })
+      try {
+        const worker = client(store.adapter(), { action })
+        await worker.start()
+        const jobId = await worker.runAction('action', {})
+        await worker.fetch()
+        await inStep.promise
+        expect(await worker.stop()).toBe(true)
+        expect(await inspect(store, jobId)).toEqual({
+          job: 'completed',
+          steps: { done: 'completed', wait: 'cancelled' },
+        })
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+
+    it(`cancels a job that is cancelled during the stop while its handler never settles (${name})`, async () => {
+      const store = await createStore()
+      const started = { stuck: false, canceller: false }
+      let stuckId = ''
+      let worker!: Client<any, any>
+      const stuck = defineAction()({
+        name: 'stuck',
+        handler: async () => {
+          started.stuck = true
+          await new Promise(() => undefined)
+          return {}
+        },
+      })
+      const canceller = defineAction()({
+        name: 'canceller',
+        handler: async (ctx) => {
+          // On the stop's abort, this step (an admitted operation) cancels the stuck job.
+          await ctx.step('cancel-other', async ({ signal }) => {
+            started.canceller = true
+            await new Promise((_, reject) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  // Later than the stuck job's release: it already waits for its handler.
+                  void Bun.sleep(100)
+                    .then(() => worker.cancelJob(stuckId))
+                    .catch(() => undefined)
+                    .finally(() => reject(signal.reason))
+                },
+                { once: true },
+              )
+            })
+          })
+          return {}
+        },
+      })
+      try {
+        worker = client(store.adapter(), { stuck, canceller }, { shutdownTimeout: 500 })
+        await worker.start()
+        stuckId = await worker.runAction('stuck', {})
+        await worker.runAction('canceller', {})
+        await worker.fetch({ batchSize: 2 })
+        await until(() => started.stuck && started.canceller)
+        const failure = await worker.stop().then(
+          () => null,
+          (error: unknown) => error,
+        )
+        // The handler never settles: the drain still exceeds its budget.
+        expect(failure).not.toBeNull()
+        expect((await inspect(store, stuckId)).job).toBe('cancelled')
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+
+    it(`keeps the liveness of a stopping worker until its jobs are released (${name})`, async () => {
+      const store = await createStore()
+      const inStep = Promise.withResolvers<void>()
+      let ended = false
+      const action = defineAction()({
+        name: 'slow-stop',
+        handler: async (ctx) => {
+          await ctx.step('work', async () => {
+            inStep.resolve()
+            // Ignores the abort: the drain lasts longer than the heartbeat timeout.
+            await Bun.sleep(800)
+            ended = true
+            return {}
+          })
+          return {}
+        },
+      })
+      try {
+        const adapter = store.adapter()
+        const worker = client(
+          adapter,
+          { action },
+          { heartbeatInterval: 50, heartbeatTimeout: 200, shutdownTimeout: 3_000 },
+        )
+        await worker.start()
+        const jobId = await worker.runAction('action', {})
+        await worker.fetch()
+        await inStep.promise
+        const stopping = worker.stop()
+        await Bun.sleep(500)
+        // Recovery of another worker treats an owner as dead once last_seen_at is older than
+        // the heartbeat timeout: the stopping worker keeps beating while it drains.
+        const [row] = await query(
+          adapter,
+          sql`SELECT (extract(epoch FROM now() - last_seen_at) * 1000)::int AS age
+              FROM duron.clients WHERE client_id = ${adapter.id}`,
+        )
+        expect(row?.['age']).toBeLessThan(200)
+        expect(await stopping).toBe(true)
+        expect(ended).toBe(true)
+        const reader = store.adapter()
+        reader.setId('release-reader')
+        await reader.start()
+        try {
+          // Released once the step callback ended.
+          expect(await stepRows(reader, jobId)).toEqual({ work: 'active' })
+          expect((await jobRow(reader, jobId))?.['status']).toBe('created')
+          // No beat after the drain: the stop removed the liveness row for good.
+          await Bun.sleep(150)
+          const rows = await query(
+            reader,
+            sql`SELECT client_id FROM duron.clients WHERE client_id = ${adapter.id}`,
+          )
+          expect(rows).toEqual([])
+        } finally {
+          await reader.stop()
+        }
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+  })
 }
 
 describe('shutdownTimeout option', () => {
@@ -374,6 +624,52 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         expect(runs).toEqual([jobId, jobId])
         const result = await b.waitForJob(jobId, { timeout: 5_000 })
         expect(result?.status).toBe('completed')
+      } finally {
+        await a.stop().catch(() => undefined)
+        await b.stop().catch(() => undefined)
+        await store.close()
+      }
+    }, 30_000)
+
+    it('does not let another worker run a job while a stopping worker still runs it (shutdownTimeout > heartbeatTimeout)', async () => {
+      const store = await postgresStore()
+      const inStep = Promise.withResolvers<void>()
+      const events: string[] = []
+      const action = defineAction()({
+        name: 'long-drain',
+        handler: async (ctx) => {
+          events.push('run')
+          await ctx.step('work', async () => {
+            if (events.length === 1) {
+              inStep.resolve()
+              // Ignores the abort: the drain lasts several heartbeat timeouts.
+              await Bun.sleep(1_200)
+            }
+            events.push('step end')
+            return {}
+          })
+          return {}
+        },
+      })
+      const liveness = { heartbeatInterval: 100, heartbeatTimeout: 300 }
+      const a = client(store.adapter(), { action }, { ...liveness, shutdownTimeout: 5_000 })
+      const b = client(
+        store.adapter(),
+        { action },
+        { ...liveness, syncPattern: 'pull', pullInterval: 50, recoverJobsInterval: 50 },
+      )
+      try {
+        await a.start()
+        const jobId = await a.runAction('action', {})
+        await a.fetch()
+        await inStep.promise
+        // B starts after A claimed the job, and runs recovery every 50 ms.
+        await b.start()
+        expect(await a.stop()).toBe(true)
+        const result = await b.waitForJob(jobId, { timeout: 5_000 })
+        expect(result?.status).toBe('completed')
+        // B runs the job only after A released it, once A's step callback ended.
+        expect(events).toEqual(['run', 'step end', 'run', 'step end'])
       } finally {
         await a.stop().catch(() => undefined)
         await b.stop().catch(() => undefined)

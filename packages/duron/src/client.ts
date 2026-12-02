@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   ProxyTracerProvider,
   type Span,
@@ -430,6 +432,8 @@ export class Client<
   #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
+  /** performance.now() of the next scheduled heartbeat (see #heartbeatWhileDraining). */
+  #heartbeatDueAt = 0
   #discovery: WorkerDiscovery | null = null
   #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
@@ -1229,6 +1233,7 @@ export class Client<
   }
 
   #quiesce(): Promise<void> {
+    const beating = this.#heartbeatTimer !== null
     if (this.#heartbeatTimer) {
       clearTimeout(this.#heartbeatTimer)
       this.#heartbeatTimer = null
@@ -1245,9 +1250,54 @@ export class Client<
       this.#pushListenerSetup = false
     }
     this.#waits.stop()
-    return Promise.all([...this.#actionManagers.values()].map((manager) => manager.stop())).then(
-      () => undefined,
-    )
+    const stopped = Promise.all(
+      [...this.#actionManagers.values()].map((manager) => manager.stop()),
+    ).then(() => undefined)
+    if (!beating) return stopped
+    const stopBeating = this.#heartbeatWhileDraining()
+    return stopped.finally(stopBeating)
+  }
+
+  /**
+   * Keep this Client's liveness while stop() drains its jobs: until each job is completed,
+   * failed, cancelled or released. Other workers' recovery requeues the active jobs of a
+   * client whose last heartbeat is older than `heartbeatTimeout`, so without it a drain
+   * longer than that would let another worker run a job whose handler still runs here.
+   * The beats run in the quiesce hook's operation context, which the drain waits for. A beat
+   * is never issued once the drain phase ends (the lifecycle rejects it), so a job whose
+   * handler does not settle within `shutdownTimeout` is left to recovery once database
+   * cleanup removes the liveness record. Returns a function that stops the beats.
+   */
+  #heartbeatWhileDraining(): () => void {
+    const inQuiesce = AsyncLocalStorage.snapshot()
+    let timer: NodeJS.Timeout | null = null
+    let stopped = false
+    // The first beat keeps the cadence of the periodic heartbeat that quiesce cleared.
+    let delay = Math.max(0, this.#heartbeatDueAt - performance.now())
+    const schedule = () => {
+      if (stopped || !this.#lifecycle.ordinaryOpen) return
+      timer = setTimeout(() => {
+        timer = null
+        inQuiesce(() => {
+          if (stopped || !this.#lifecycle.ordinaryOpen) return
+          this.#database.heartbeat().then(schedule, (error: unknown) => {
+            if (this.#lifecycle.ordinaryOpen) {
+              this.#logger.error({ error }, '[Duron] Heartbeat during stop failed')
+            }
+            schedule()
+          })
+        })
+      }, delay)
+      delay = this.#options.heartbeatInterval
+      // The drain itself keeps the process alive while there is work to wait for.
+      timer.unref?.()
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer) clearTimeout(timer)
+      timer = null
+    }
   }
 
   // ============================================================================
@@ -1408,6 +1458,7 @@ export class Client<
       return
     }
 
+    this.#heartbeatDueAt = performance.now() + this.#options.heartbeatInterval
     this.#heartbeatTimer = setTimeout(() => {
       if (!this.#lifecycle.accepting) return
       // A root context: each beat schedules the next, so they must not link into a chain.

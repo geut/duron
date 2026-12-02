@@ -62,6 +62,15 @@ function signal(): { promise: Promise<void>; resolve: () => void } {
 /** Default budget of each shutdown phase (Client option `shutdownTimeout`). */
 export const DEFAULT_SHUTDOWN_TIMEOUT = 5_000
 
+/**
+ * The `timeout` (seconds) of a postgres.js `end()` in the owned close: at most 5 s, and not
+ * longer than the close's budget, so that a short `shutdownTimeout` still lets `end()` force
+ * the connections closed before the budget expires.
+ */
+export function driverEndTimeout(lifecycle: Lifecycle): number {
+  return Math.min(5, lifecycle.shutdownTimeout / 1000)
+}
+
 // A deadline bounds observation, not execution. The losing promise remains observed.
 class ShutdownBudget {
   readonly #deadline: number

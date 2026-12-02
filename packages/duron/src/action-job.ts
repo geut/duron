@@ -56,6 +56,8 @@ export class ActionJob<TAction extends Action<any, any, any>> {
   #cancelled = false
   /** A graceful stop aborted the job: it is returned to the queue (see `release`). */
   #releasing = false
+  /** Resolved by `cancel()`: a released job that waits for its handler is cancelled at once. */
+  #cancelRequested = Promise.withResolvers<'cancelled'>()
   #jobSpan!: Span
 
   // ============================================================================
@@ -227,33 +229,13 @@ export class ActionJob<TAction extends Action<any, any, any>> {
         isCancelError(error) ||
         (error instanceof Error && error.name === 'AbortError' && isCancelError(error.cause))
       ) {
-        this.#logger.warn(
-          { jobId: this.#job.id, actionName: this.#action.name },
-          '[ActionJob] Job cancelled',
-        )
-        await this.#database.cancelJob({ jobId: this.#job.id })
-
-        // End job span as cancelled
-        this.#jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'Job cancelled' })
-        this.#jobSpan.end()
-        return
+        return await this.#finishCancelled()
       }
 
-      const message = isTimeoutError(error) ? '[ActionJob] Job timed out' : '[ActionJob] Job failed'
-
-      this.#logger.error({ jobId: this.#job.id, actionName: this.#action.name }, message)
-      await this.#database.failJob({ jobId: this.#job.id, error: serializeError(error) })
-
-      // End job span with error
-      this.#jobSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      })
-      if (error instanceof Error) {
-        this.#jobSpan.recordException(error)
-      }
-      this.#jobSpan.end()
-
+      // A failing job keeps no active step: write the final step statuses that a release
+      // left unwritten (a step timeout that raced with the stop; a no-op otherwise).
+      await this.#stepManager.writeSkipped()
+      await this.#finishFailed(error)
       throw error
     } finally {
       this.#clear()
@@ -285,6 +267,7 @@ export class ActionJob<TAction extends Action<any, any, any>> {
    */
   cancel() {
     this.#cancelled = true
+    this.#cancelRequested.resolve('cancelled')
     this.#clear()
     const cancelError = new ActionCancelError(this.#action.name, this.#job.id)
     this.#abortController.abort(cancelError)
@@ -294,8 +277,12 @@ export class ActionJob<TAction extends Action<any, any, any>> {
    * Graceful stop: abort the handler like `cancel()` (its signal's reason is an
    * ActionCancelError), but return the job to the queue instead of cancelling it, unless its
    * handler still completes (see `#finishReleased`). A later `cancel()` still cancels it.
+   *
+   * A job that an earlier abort already ends (its handler failed, it timed out or it was
+   * cancelled) keeps that outcome: it is not released, and its steps are written as usual.
    */
   release() {
+    if (this.#abortController.signal.aborted) return
     this.#releasing = true
     this.#stepManager.release()
     this.#clear()
@@ -309,31 +296,40 @@ export class ActionJob<TAction extends Action<any, any, any>> {
   // ============================================================================
 
   /**
-   * End a job that a graceful stop aborted. Waits for its raw handler: a handler that still
-   * resolves completes the job normally (output validated); one that rejects, or a failed
-   * completion, returns the job to the queue (`releaseJob`). The steps already kept their
-   * stored status (see StepManager.release). An explicit `cancel()` meanwhile cancels it. A
-   * handler that awaits `stop()` itself cannot settle before stop does: that job is
-   * cancelled, as before, so that it does not stop the next worker that would claim it.
+   * End a job that a graceful stop aborted. Waits for its raw handler:
+   * - A handler that resolves completes the job normally. The steps that ended after the
+   *   release are first written with the status they would have had without it (see
+   *   `StepManager.writeSkipped`), so no step of the finished job stays active. An output that
+   *   fails validation fails the job: a new run would produce the same result.
+   * - A handler that rejects, or a completion that fails, returns the job to the queue
+   *   (`releaseJob`) once its step callbacks settled too. Its steps keep their stored status
+   *   (see `StepManager.release`).
+   * - An explicit `cancel()` cancels the job, also while this waits for a handler or a step
+   *   callback that does not settle. A handler or step that awaits `stop()` itself cannot
+   *   settle before stop does: that job is cancelled, as before, so that it does not stop the
+   *   next worker that claims it.
    */
   async #finishReleased(): Promise<void> {
-    const lifecycle = lifecycleFor(this.#database)
-    const handled = await lifecycle.settledOrExcluded(this.#handler)
-    let outcome: 'complete' | 'release' | 'cancel' = 'release'
-    let result: unknown
-    if (handled === 'excluded' || this.#cancelled) {
-      outcome = 'cancel'
-    } else {
-      const settled = await Promise.allSettled([this.#handler])
-      if (this.#handlerInvoked && settled[0].status === 'fulfilled') {
-        outcome = 'complete'
-        result = settled[0].value ?? null
-      }
-    }
-    if (outcome === 'complete') {
+    const handled = this.#cancelled
+      ? 'cancelled'
+      : await Promise.race([
+          lifecycleFor(this.#database).settledOrExcluded(this.#handler),
+          this.#cancelRequested.promise,
+        ])
+    if (handled !== 'settled' || this.#cancelled) return await this.#finishCancelled()
+    const [settled] = await Promise.allSettled([this.#handler])
+    if (this.#handlerInvoked && settled.status === 'fulfilled') {
+      let output: unknown = settled.value ?? null
       try {
-        if (this.#action.output) result = await validateSchema(this.#action.output, result)
-        if (await this.#database.completeJob({ jobId: this.#job.id, output: result })) {
+        if (this.#action.output) output = await validateSchema(this.#action.output, output)
+      } catch (error) {
+        await this.#stepManager.writeSkipped()
+        await this.#finishFailed(error)
+        throw error
+      }
+      try {
+        await this.#stepManager.writeSkipped()
+        if (await this.#database.completeJob({ jobId: this.#job.id, output })) {
           this.#logger.debug(
             { jobId: this.#job.id, actionName: this.#action.name },
             '[ActionJob] Action finished executing during stop',
@@ -349,22 +345,66 @@ export class ActionJob<TAction extends Action<any, any, any>> {
         )
       }
     }
-    if (outcome === 'cancel') {
+    // Release only once no step callback of the job runs here, so that the job does not run
+    // on another worker at the same time. A callback that awaits stop() cancels the job.
+    const callbacks = await Promise.race([
+      this.#stepManager.callbacksSettled(),
+      this.#cancelRequested.promise,
+    ])
+    if (callbacks !== 'settled' || this.#cancelled) return await this.#finishCancelled()
+    await this.#finishRelease()
+  }
+
+  /** Return the job to the queue. Never rejects: a job not released stays for recovery. */
+  async #finishRelease(): Promise<void> {
+    const log = { jobId: this.#job.id, actionName: this.#action.name }
+    let released = false
+    try {
+      released = await this.#database.releaseJob({ jobId: this.#job.id })
+      if (released) {
+        this.#logger.info(log, '[ActionJob] Job released to the queue on stop')
+      } else {
+        // The default of a custom adapter, or a job that is no longer this worker's active job
+        // (finished, cancelled or recovered elsewhere, or expired).
+        this.#logger.warn(
+          log,
+          '[ActionJob] Job not released on stop: an active job is left to recovery',
+        )
+      }
+    } catch (error) {
       this.#logger.warn(
-        { jobId: this.#job.id, actionName: this.#action.name },
-        '[ActionJob] Job cancelled',
+        { ...log, error },
+        '[ActionJob] Could not release job on stop: it is left active for recovery',
       )
-      await this.#database.cancelJob({ jobId: this.#job.id })
-      this.#jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'Job cancelled' })
-      this.#jobSpan.end()
-      return
     }
-    this.#logger.info(
+    this.#jobSpan.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: released ? 'Job released' : 'Job not released',
+    })
+    this.#jobSpan.end()
+  }
+
+  async #finishCancelled(): Promise<void> {
+    this.#logger.warn(
       { jobId: this.#job.id, actionName: this.#action.name },
-      '[ActionJob] Job released to the queue on stop',
+      '[ActionJob] Job cancelled',
     )
-    await this.#database.releaseJob({ jobId: this.#job.id })
-    this.#jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'Job released' })
+    await this.#database.cancelJob({ jobId: this.#job.id })
+    this.#jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'Job cancelled' })
+    this.#jobSpan.end()
+  }
+
+  async #finishFailed(error: unknown): Promise<void> {
+    const message = isTimeoutError(error) ? '[ActionJob] Job timed out' : '[ActionJob] Job failed'
+    this.#logger.error({ jobId: this.#job.id, actionName: this.#action.name }, message)
+    await this.#database.failJob({ jobId: this.#job.id, error: serializeError(error) })
+    this.#jobSpan.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    if (error instanceof Error) {
+      this.#jobSpan.recordException(error)
+    }
     this.#jobSpan.end()
   }
 

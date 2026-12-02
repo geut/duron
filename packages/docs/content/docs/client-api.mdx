@@ -223,9 +223,11 @@ Recovery checks for:
 
 **Optional.** Budget in milliseconds of each phase of [`stop()`](#stop): settling a startup that is still running, draining admitted work (running handlers and steps, their final writes, and the release of the jobs that did not finish), database cleanup, and closing the adapter's connections. A phase that exceeds it makes `stop()` reject. It applies to this Client's adapter. An integer from `1` to `2147483647`; other values make the constructor throw. Defaults to `5000` (5 seconds).
 
+The stopping Client keeps its heartbeat (every `heartbeatInterval`) until each of its jobs is completed, failed, cancelled or released, so the drain can last longer than `heartbeatTimeout`: other workers do not recover a job that still runs here. A job whose handler or step does not settle within `shutdownTimeout` stays `active`: the heartbeat stops when the drain phase ends, and recovery requeues the job once this Client's liveness is gone.
+
 ```ts
 {
-  shutdownTimeout: 10_000, // give running jobs up to 10 seconds to finish or release
+  shutdownTimeout: 30_000, // give running jobs up to 30 seconds to finish or be released
 }
 ```
 
@@ -287,11 +289,13 @@ await client.stop()
 
 A graceful stop releases unfinished jobs instead of cancelling them:
 
-- Each running handler is aborted: its steps' `signal` aborts with an `ActionCancelError`. Once the handler settles, a handler that still resolves completes its job normally (its output is validated). A handler that rejects, for example because a step honored the abort, returns its job to the queue.
+- Each running handler is aborted: its steps' `signal` aborts with an `ActionCancelError`. Once the handler settles, a handler that still resolves completes its job normally: its output is validated (an invalid output fails the job), and the steps that the abort ended are stored `cancelled` (or `failed`). A handler that rejects, for example because a step honored the abort, returns its job to the queue once its step callbacks have ended too, so the job does not run on another worker while its handler or a step callback still runs here.
+- A job that already ended before the stop reached it keeps its outcome: a handler that failed or timed out fails its job, a cancelled job is cancelled.
 - Claimed jobs that have not started (queued behind `actionConcurrencyLimit`, or claimed while the stop began) are returned to the queue too.
-- A returned job is `created` again, without an owner, start or expiry, and a `job-available` notification is sent, so any worker can claim it. Its steps are kept, as [recovery](/docs/multi-worker#job-recovery) keeps them: the next run reuses completed steps and runs again the steps that were running or waiting for a retry, whose retry count starts again at 0. Jobs have no attempt counter, so a release does not count as a failed attempt.
-- An explicit `cancelJob()` still cancels: a job cancelled before or during the stop ends `cancelled`, not released.
-- The drain waits for the handlers within [`shutdownTimeout`](#shutdowntimeout). A handler that does not settle in time is not released: the stop rejects, the job stays `active`, and recovery requeues it once this Client's liveness is gone (another worker's periodic recovery, or this `id`'s next startup).
+- A returned job is `created` again, without an owner, start or expiry, and a `job-available` notification is sent, so any worker can claim it. A release never deletes its steps: the next run reuses completed steps (with their stored output) and runs again the steps that were running or waiting for a retry, whose retry count starts again at 0. Jobs have no attempt counter, so a release does not count as a failed attempt.
+- Unlike a release, [recovery](/docs/multi-worker#job-recovery) deletes the steps of a requeued job when the recovering worker does not know the job's action checksum (its handler code or `version` changed). A claim does not compare checksums. So in a rolling deploy, a worker with the new code that claims a job released by an old worker reuses the outputs of the steps that the old code completed, matched by step name and parent step, and runs only the others. Keep step outputs compatible across versions, or give a step whose output changed a new name.
+- An explicit `cancelJob()` still cancels: a job cancelled before or during the stop ends `cancelled`, not released, also while the stop waits for its handler.
+- The drain waits for the handlers within [`shutdownTimeout`](#shutdowntimeout), and the Client keeps its heartbeat meanwhile. A handler or step that does not settle in time is not released: the stop rejects, the job stays `active`, and recovery requeues it once this Client's liveness is gone (another worker's periodic recovery, or this `id`'s next startup).
 
 <Callout type="warn">
   Breaking change: before, `stop()` cancelled every running job, and its queued jobs stayed claimed

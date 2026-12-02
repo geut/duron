@@ -5,6 +5,8 @@ import { identifier, query as templateQuery } from '@electric-sql/pglite/templat
 import pino from 'pino'
 import postgres from 'postgres'
 
+import { lifecycleFor } from '../src/lifecycle.js'
+
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
 const noop = () => {}
@@ -567,6 +569,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as NotificationProbe
       adapter.setId('pending-notification')
+      // The drain waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = 300
       const reports = captureErrors(adapter)
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
@@ -622,10 +626,10 @@ for (const factory of [
         expect(stopped).toBeInstanceOf(AggregateError)
         expect(
           (stopped as AggregateError).errors.some((error) =>
-            String(error).includes('admitted-work drain exceeded five seconds'),
+            String(error).includes('admitted-work drain exceeded the shutdown timeout (300 ms)'),
           ),
         ).toBe(true)
-        expect(performance.now() - started).toBeGreaterThanOrEqual(4_900)
+        expect(performance.now() - started).toBeGreaterThanOrEqual(250)
         expect(closes).toBe(1)
         expect(livenessAtClose).toEqual([{ id: 'pending-notification' }])
         expect(settled).toBe(false)

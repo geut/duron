@@ -236,6 +236,15 @@ export default function createSchema(schemaName: string) {
     last_seen_at: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
   })
 
+  // ============================================================================
+  // Claim Lock (claim serialization)
+  // ============================================================================
+
+  // Always empty. Each claim transaction locks it (LOCK TABLE ... IN EXCLUSIVE MODE) before
+  // its claim statement, so claims of this schema run one at a time. LOCK TABLE takes no
+  // snapshot, so the claim's SERIALIZABLE snapshot starts after the previous claim committed.
+  const claimLockTable = schema.table('claim_lock', {})
+
   return {
     schema,
     jobsActiveTable,
@@ -243,5 +252,6 @@ export default function createSchema(schemaName: string) {
     jobStepsActiveTable,
     jobStepsArchiveTable,
     clientsTable,
+    claimLockTable,
   }
 }

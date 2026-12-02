@@ -1,4 +1,4 @@
-import type { Tracer } from '@opentelemetry/api'
+import type { Tracer, TracerProvider } from '@opentelemetry/api'
 import fastq from 'fastq'
 import type { Logger } from 'pino'
 
@@ -24,6 +24,7 @@ export interface ActionManagerOptions<TAction extends Action<any, any, any>> {
   action: TAction
   database: Adapter
   tracer: Tracer
+  tracerProvider?: TracerProvider
   variables: Record<string, unknown>
   logger: Logger
   concurrencyLimit: number
@@ -41,6 +42,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   #action: TAction
   #database: Adapter
   #tracer: Tracer
+  #tracerProvider: TracerProvider | undefined
   #variables: Record<string, unknown>
   #logger: Logger
   #queue: fastq.queueAsPromised<QueueEntry, void>
@@ -63,6 +65,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     this.#action = options.action
     this.#database = options.database
     this.#tracer = options.tracer
+    this.#tracerProvider = options.tracerProvider
     this.#variables = options.variables
     this.#logger = options.logger
     this.#concurrencyLimit = options.concurrencyLimit
@@ -73,7 +76,11 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       this.#unstarted.delete(entry)
       let settlement: (() => Promise<void>) | undefined
       try {
-        if (this.#stopped || !lifecycleFor(this.#database).accepting) return
+        if (this.#stopped || !lifecycleFor(this.#database).accepting) {
+          // Stop began before this claimed job started: return it to the queue.
+          settlement = () => this.#releaseUnstarted(entry.job.id)
+          return
+        }
         // A root context: the queue can start this job from another job's settlement.
         await lifecycleFor(this.#database).run(
           () =>
@@ -128,11 +135,12 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   }
 
   /**
-   * Cancel all active jobs.
+   * Graceful stop of all active jobs: abort their handlers and return the jobs that do not
+   * complete to the queue (see ActionJob.release).
    */
-  abortAll(): void {
+  releaseAll(): void {
     for (const actionJob of this.#activeJobs.values()) {
-      actionJob.cancel()
+      actionJob.release()
     }
   }
 
@@ -157,12 +165,13 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     }
 
     this.#stopped = true
-    this.abortAll()
+    this.releaseAll()
     const drained = this.#queue.killAndDrain()
-    // Killed queue entries never start a handler; their local accounting settles now, or once
-    // the cancellation writes of a suppressed entry settle. Killed push promises never settle.
+    // Killed queue entries never start a handler: they are returned to the queue. Their local
+    // accounting settles once that write and the cancellation writes of a suppressed entry
+    // settle. Killed push promises never settle.
     for (const entry of this.#unstarted) {
-      entry.settle(this.#cancellation.consumeQueued(entry.job.id))
+      entry.settle(this.#releaseUnstarted(entry.job.id))
     }
     this.#unstarted.clear()
     await drained
@@ -174,6 +183,33 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   // ============================================================================
   // Private Methods
   // ============================================================================
+
+  /**
+   * A claimed job that will not start because stop began: return it to the queue, and settle
+   * its queued state and any cancellation flag. A job with a pending explicit cancellation is
+   * left to that cancellation. Never rejects.
+   */
+  #releaseUnstarted(jobId: string): Promise<void> {
+    if (this.#cancellation.cancelling(jobId)) return this.#cancellation.consumeQueued(jobId)
+    const released = this.#database.releaseJob({ jobId }).then(
+      (done) => {
+        // The default of a custom adapter, or a job no longer this worker's active job.
+        if (!done) {
+          this.#logger.warn(
+            { jobId },
+            `[ActionManager] Job ${jobId} not released on stop: an active job is left to recovery`,
+          )
+        }
+      },
+      (error: unknown) => {
+        this.#logger.warn(
+          { error, jobId },
+          `[ActionManager] Could not release job ${jobId}: it is left active for recovery`,
+        )
+      },
+    )
+    return Promise.all([released, this.#cancellation.consumeQueued(jobId)]).then(() => undefined)
+  }
 
   /**
    * Execute a job by creating an ActionJob and running it.
@@ -205,11 +241,15 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       action: this.#action,
       database: this.#database,
       tracer: this.#tracer,
+      ...(this.#tracerProvider ? { tracerProvider: this.#tracerProvider } : {}),
       variables: this.#variables,
       logger: this.#logger,
     })
     this.#activeJobs.set(job.id, actionJob)
     track(() => actionJob.settled())
+    // Dequeued just before stop() began (its releaseAll did not see this job): release it like
+    // the others, instead of letting it fail the lifecycle check and be cancelled.
+    if (this.#stopped) actionJob.release()
 
     try {
       // Execute the job - all error handling is done inside ActionJob.execute()

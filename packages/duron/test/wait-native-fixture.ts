@@ -1,6 +1,7 @@
 // Test-local helpers for the two native wait-deadline fixtures in wait-native.test.ts (the slow-SQL
 // and table-lock cases). Pure: every clock, SQL, close, drop and report effect is injected by the
-// caller, so wait-native-fixture.test.ts can drive them deterministically without PostgreSQL.
+// caller, so the wait-native-fixture block of wait-native.test.ts can drive them
+// deterministically without PostgreSQL.
 
 // ---------------------------------------------------------------------------------------------
 // Statement-timeout (SQLSTATE 57014) evidence from the two real logger sites:

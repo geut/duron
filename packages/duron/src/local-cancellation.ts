@@ -150,6 +150,11 @@ export class LocalCancellation {
     return this.#consume(jobId, intent)
   }
 
+  /** True while an explicit cancellation of `jobId` has an Adapter call that has not settled. */
+  cancelling(jobId: string): boolean {
+    return (this.#intents.get(jobId)?.pendingWrites ?? 0) > 0
+  }
+
   /** A queued entry left without starting (early return, rejected admission or kill). */
   consumeQueued(jobId: string): Promise<void> {
     if (!this.#queued.delete(jobId)) return Promise.resolve()

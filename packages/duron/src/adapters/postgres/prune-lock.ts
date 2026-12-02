@@ -1,11 +1,13 @@
 import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 
-import type { Lifecycle } from '../../lifecycle.js'
+import { driverEndTimeout, type Lifecycle } from '../../lifecycle.js'
+
+import { pruneLockKeyText } from './prune-key.js'
 
 /**
  * Errors of a statement on an established session that this lock lost: its server session
  * ended, or its socket failed. When the server ends the session, it releases the session's
- * advisory lock. After a socket failure, a half-open backend can keep the lock (key 42) until
+ * advisory lock. After a socket failure, a half-open backend can keep the lock (the prune key) until
  * the server reaps it; until then the replacement lock simply does not acquire it, so no
  * pass runs twice.
  * - `CONNECTION_CLOSED`: postgres.js, the socket closed under a pending statement;
@@ -70,7 +72,7 @@ function isStartupFault(error: unknown): boolean {
   return code !== undefined && (STARTUP_FAULT.has(code) || /^08[0-9A-Z]{3}$/.test(code))
 }
 
-/** A bootstrap result that does not prove which backend would own key 42. */
+/** A bootstrap result that does not prove which backend would own the prune key. */
 class SingleOwnerFault extends Error {}
 
 /**
@@ -91,14 +93,17 @@ export class PostgresPruneLock {
   #setup: Promise<boolean> | undefined
   #close: Promise<void> | undefined
   #pid: number | undefined
-  #bootstrapPending = false
-  #bootstrapSucceeded = false
+  /**
+   * The setup of the reserved session: `idle` before it, `bootstrapping` until the bootstrap
+   * identity query replied, `reserving` until the reserved session proved the same backend,
+   * then `established`; `ended` when the setup ended without establishing it.
+   */
+  #phase: 'idle' | 'bootstrapping' | 'reserving' | 'established' | 'ended' = 'idle'
   #uncertain = false
   #closing = false
   #physicallyClosed = false
   #endSettled = false
   #lock: 'none' | 'held' | 'unknown' = 'none'
-  #established = false
   #lostAfterEstablished = false
   #bootstrapFault: BootstrapFault | undefined
 
@@ -108,6 +113,8 @@ export class PostgresPruneLock {
     readonly retire: (error: unknown) => void,
     /** Replaces a lost session's lock: a failed bootstrap may be retried on a later tick. */
     readonly replacement = false,
+    /** The key text of the advisory lock (see {@link pruneLockKeyText}). */
+    readonly key = pruneLockKeyText('duron'),
   ) {
     const options: Options<any> = {
       ...(typeof connection === 'string' ? {} : connection),
@@ -120,12 +127,12 @@ export class PostgresPruneLock {
         // observation if the pending bootstrap subsequently rejects instead.
         this.#physicallyClosed = true
         this.#resolveClosed()
-        if (!this.#closing && this.#bootstrapPending && !this.#bootstrapSucceeded) return
+        if (!this.#closing && this.#phase === 'bootstrapping') return
         this.#confirmClosed()
         if (this.#closing) return
         this.#uncertain = true
         // The server ended a session that was working: its advisory lock is released with it.
-        this.#lostAfterEstablished = this.#established
+        this.#lostAfterEstablished = this.#phase === 'established'
         this.retire(new Error('Scheduled prune coordination session was lost'))
       },
     }
@@ -148,10 +155,10 @@ export class PostgresPruneLock {
   }
 
   async #establish(): Promise<boolean> {
-    this.#bootstrapPending = true
+    this.#phase = 'bootstrapping'
     try {
       const rows = await this.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`
-      this.#bootstrapSucceeded = true
+      this.#phase = 'reserving'
       if (!this.#closing) {
         // A successful permitted setup attempt supersedes an earlier setup close,
         // but a late reply after owned close must not erase its positive evidence.
@@ -178,13 +185,13 @@ export class PostgresPruneLock {
       if (identity.length !== 1 || identity[0]?.pid !== this.#pid) {
         throw new SingleOwnerFault('Scheduled prune reservation changed backend identity')
       }
-      this.#established = true
+      this.#phase = 'established'
       return true
     } catch (error) {
       // A failed transition cannot establish safe reservation ownership, even
       // when the transport is still alive and its observed PID is malformed.
       this.#uncertain = true
-      if (!this.#established) {
+      if (this.#phase !== 'established') {
         this.#bootstrapFault ??=
           error instanceof SingleOwnerFault
             ? 'single-owner'
@@ -194,17 +201,18 @@ export class PostgresPruneLock {
       }
       throw error
     } finally {
-      this.#bootstrapPending = false
+      if (this.#phase !== 'established') this.#phase = 'ended'
     }
   }
 
   /**
    * The bootstrap session closed while reserve() was pending. postgres.js then opened a new
    * connection for the pending reservation (or granted the closing one). That reservation never
-   * ran a statement and never requested key 42, and this lock never uses its client again
+   * ran a statement and never requested the prune key, and this lock never uses its client again
    * (`#uncertain` is set and the setup is not repeated). Give the connection back so that the
    * fault close's `end()` closes it at once: a reserved connection would stay open until the
-   * end timeout destroys it, and the close would fail its five-second budget. The client is
+   * end timeout destroys it, and the close would fail its budget (`shutdownTimeout`, 5 s by
+   * default; the end timeout is 80% of that budget, see `driverEndTimeout`). The client is
    * ending, so postgres.js does not lease the connection again.
    * `#physicallyClosed` stays true from the bootstrap session's close, although a new
    * connection can be open here. The close is still confirmed only after that connection
@@ -225,7 +233,9 @@ export class PostgresPruneLock {
   /** An established session whose statement failed because the connection was lost. */
   #noteLoss<T>(statement: Promise<T>): Promise<T> {
     return statement.catch((error: unknown) => {
-      if (this.#established && isConnectionLoss(error)) this.#lostAfterEstablished = true
+      if (this.#phase === 'established' && isConnectionLoss(error)) {
+        this.#lostAfterEstablished = true
+      }
       throw error
     })
   }
@@ -238,7 +248,7 @@ export class PostgresPruneLock {
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
     const rows = await this.#noteLoss(this.#session!<{ pid: number; acquired: boolean }[]>`
-      SELECT pg_backend_pid() AS pid, pg_try_advisory_lock(42) AS acquired
+      SELECT pg_backend_pid() AS pid, pg_try_advisory_lock(hashtextextended(${this.key}, 0)) AS acquired
     `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || typeof rows[0]?.acquired !== 'boolean') {
       throw new Error('Malformed scheduled prune acquisition or changed backend')
@@ -252,7 +262,7 @@ export class PostgresPruneLock {
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
     const rows = await this.#noteLoss(this.#session!<{ pid: number; released: boolean }[]>`
-      SELECT pg_backend_pid() AS pid, pg_advisory_unlock(42) AS released
+      SELECT pg_backend_pid() AS pid, pg_advisory_unlock(hashtextextended(${this.key}, 0)) AS released
     `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || rows[0]?.released !== true) {
       throw new Error('False or malformed scheduled prune unlock or changed backend')
@@ -279,7 +289,7 @@ export class PostgresPruneLock {
    *   startup fault (for example during a failover);
    * - `failed`: this replacement lock failed its bootstrap with another fault (rejected
    *   credentials, configuration).
-   * A failed replacement never requested key 42, so another attempt keeps a single owner.
+   * A failed replacement never requested the prune key, so another attempt keeps a single owner.
    * A bootstrap failure of the first lock, and a bootstrap result that does not prove the
    * backend identity, give `none`.
    */
@@ -363,7 +373,7 @@ export class PostgresPruneLock {
       // Independent of the database-cleanup return obligation: even its rejected
       // or still-pending acknowledgment cannot consume the owned-close opportunity.
       try {
-        await this.client.end({ timeout: 5 })
+        await this.client.end({ timeout: driverEndTimeout(this.lifecycle) })
         if (!this.#physicallyClosed) await Promise.race([this.#closed, this.#driverDrained()])
         this.#obligation.done = true
       } finally {

@@ -24,26 +24,76 @@ export function lifecycleFor(adapter: object): Lifecycle {
   return lifecycle
 }
 
-// Refusals of the stop gate (lifecycle and adapter admission, SQL continuation).
-const STOP_GATE_MESSAGES = new Set([
-  'Lifecycle is not accepting work',
-  'Lifecycle ordinary work has drained',
-  'Lifecycle SQL resources are unavailable',
-  'Adapter is not accepting work',
-])
+/** The refusals of the stop gate: lifecycle and adapter admission, and SQL continuation. */
+const STOP_GATE_MESSAGES = {
+  'not accepting': 'Lifecycle is not accepting work',
+  drained: 'Lifecycle ordinary work has drained',
+  'sql unavailable': 'Lifecycle SQL resources are unavailable',
+  'adapter not accepting': 'Adapter is not accepting work',
+} as const
+
+export type StopGate = keyof typeof STOP_GATE_MESSAGES
+
+/**
+ * The brand of a {@link StopGateError}. A registered symbol, so `isStopFailure` and
+ * `instanceof StopGateError` also recognize the error of another loaded copy of duron (for
+ * example `dist` and `src`, or a duplicate install).
+ */
+const STOP_GATE_BRAND = Symbol.for('duron.stopGate')
+
+function hasStopGateBrand(value: unknown): boolean {
+  return (
+    value instanceof Error && (value as { [STOP_GATE_BRAND]?: unknown })[STOP_GATE_BRAND] === true
+  )
+}
+
+/**
+ * Internal: a refusal of the stop gate (work or SQL refused because stop began or drained).
+ * `isStopFailure` recognizes it by its brand, not by its message.
+ *
+ * `new StopGateError(gate)` returns a plain `Error` (prototype `Error.prototype`, `name`
+ * `Error`, stack from the caller) with the gate message, so logs and serialized errors keep
+ * the shape they had before the brand: pino logs `type: 'Error'`. The brand and `gate` are
+ * non-enumerable own fields, so a serialized error has no extra fields. `instanceof
+ * StopGateError` checks the brand, so it also matches the error of another loaded copy of
+ * duron.
+ */
+export type StopGateError = Error & { readonly gate: StopGate }
+
+/** See {@link StopGateError}: the constructor returns the branded plain `Error`. */
+class PlainStopGateError {
+  constructor(gate: StopGate) {
+    const error = new Error(STOP_GATE_MESSAGES[gate])
+    Error.captureStackTrace(error, PlainStopGateError)
+    Object.defineProperties(error, {
+      gate: { value: gate },
+      [STOP_GATE_BRAND]: { value: true },
+    })
+    return error
+  }
+
+  static [Symbol.hasInstance](value: unknown): value is StopGateError {
+    return hasStopGateBrand(value)
+  }
+}
+
+export const StopGateError = PlainStopGateError as unknown as {
+  new (gate: StopGate): StopGateError
+  [Symbol.hasInstance](value: unknown): value is StopGateError
+}
 
 /**
  * Internal: true when `error`, or one of its causes, is a failure that stopping causes or
- * explains: a stop-gate refusal, or a claim serialization failure (SQLSTATE 40001) that is
- * no longer retried once stop began. Callers log these at debug level after stop began;
- * every other error keeps its error level.
+ * explains: a stop-gate refusal ({@link StopGateError}), or a claim serialization failure
+ * (SQLSTATE 40001) that is no longer retried once stop began. Callers log these at debug level
+ * after stop began; every other error keeps its error level.
  */
 export function isStopFailure(error: unknown): boolean {
   const seen = new Set<unknown>()
   let cause = error
   while (cause instanceof Error && !seen.has(cause)) {
     seen.add(cause)
-    if (STOP_GATE_MESSAGES.has(cause.message)) return true
+    if (hasStopGateBrand(cause)) return true
     if ('code' in cause && cause.code === '40001') return true
     cause = cause.cause
   }
@@ -59,11 +109,28 @@ function signal(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+/** Default budget of each shutdown phase (Client option `shutdownTimeout`). */
+export const DEFAULT_SHUTDOWN_TIMEOUT = 5_000
+
+/**
+ * The `timeout` (seconds) of a postgres.js `end()` in the owned close: at most 5 s, and 80% of
+ * the close's budget, so that `end()` forces busy connections closed before the budget expires
+ * (also at the default 5 s budget, where 5 s would fire at the deadline itself).
+ */
+export function driverEndTimeout(lifecycle: Lifecycle): number {
+  return Math.min(5, (lifecycle.shutdownTimeout / 1000) * 0.8)
+}
+
 // A deadline bounds observation, not execution. The losing promise remains observed.
 class ShutdownBudget {
-  readonly #deadline = performance.now() + 5_000
+  readonly #deadline: number
 
-  constructor(readonly phase: Phase) {}
+  constructor(
+    readonly phase: Phase,
+    readonly timeout: number,
+  ) {
+    this.#deadline = performance.now() + timeout
+  }
 
   async observe<T>(work: Promise<T>): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -72,7 +139,12 @@ class ShutdownBudget {
         work,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error(`Incomplete shutdown: ${this.phase} exceeded five seconds`)),
+            () =>
+              reject(
+                new Error(
+                  `Incomplete shutdown: ${this.phase} exceeded the shutdown timeout (${this.timeout} ms)`,
+                ),
+              ),
             Math.max(0, this.#deadline - performance.now()),
           )
         }),
@@ -102,7 +174,7 @@ class CleanupObligation {
   // An isolated resource can close before global shutdown. The raw attempt stays
   // in this same ledger; a later stop observes its original deadline, not a new one.
   observeEarlyClose(): Promise<void> {
-    this.#earlyCloseBudget ??= new ShutdownBudget(this.phase)
+    this.#earlyCloseBudget ??= new ShutdownBudget(this.phase, this.timeout())
     return this.observe()
   }
 
@@ -116,6 +188,7 @@ class CleanupObligation {
     readonly phase: 'database cleanup' | 'owned close',
     readonly execute: () => Promise<void>,
     readonly usable: () => boolean,
+    readonly timeout: () => number,
   ) {}
 
   attempt(): Promise<void> {
@@ -203,6 +276,16 @@ export class Lifecycle {
   #stopping: StopAttempt | null = null
   #lastStop: StopAttempt | null = null
   #phase: Phase | null = null
+  #timeout = DEFAULT_SHUTDOWN_TIMEOUT
+
+  /** The budget of each shutdown phase, in ms (the Client's `shutdownTimeout`). */
+  get shutdownTimeout(): number {
+    return this.#timeout
+  }
+  /** Read when a phase begins: a phase already running keeps its deadline. */
+  set shutdownTimeout(timeout: number) {
+    this.#timeout = timeout
+  }
 
   get accepting(): boolean {
     return !this.#terminal
@@ -248,7 +331,7 @@ export class Lifecycle {
     execute: () => Promise<void>,
     usable: () => boolean = () => true,
   ): CleanupObligation {
-    const obligation = new CleanupObligation(name, phase, execute, usable)
+    const obligation = new CleanupObligation(name, phase, execute, usable, () => this.#timeout)
     this.#obligations.add(obligation)
     return obligation
   }
@@ -338,6 +421,24 @@ export class Lifecycle {
     }
   }
 
+  /**
+   * Resolves when `work` settles (`'settled'`) or once it is excluded from the drain
+   * (`'excluded'`: its user code awaits `stop()`, so it cannot settle before stop does).
+   * Never rejects.
+   */
+  async settledOrExcluded(work: Promise<unknown>): Promise<'settled' | 'excluded'> {
+    const settled = work.then(
+      () => 'settled' as const,
+      () => 'settled' as const,
+    )
+    for (;;) {
+      if (this.#drainExcluded.has(work)) return 'excluded'
+      const changed = this.#drainExclusionChanged.promise.then(() => null)
+      const outcome = await Promise.race([settled, changed])
+      if (outcome) return outcome
+    }
+  }
+
   /** Diagnostic: the number of this lifecycle's contexts linked around the caller. */
   contextDepth(): number {
     let depth = 0
@@ -361,7 +462,7 @@ export class Lifecycle {
       (this.#terminal &&
         !(caller?.lifecycle === this && caller.active && caller.kind === 'operation'))
     ) {
-      return Promise.reject(new Error('Lifecycle is not accepting work'))
+      return Promise.reject(new StopGateError('not accepting'))
     }
     const promise = this.#inContext('operation', work, options?.userCode, options?.root)
     this.#observe(promise, this.#work)
@@ -378,7 +479,7 @@ export class Lifecycle {
       !this.closing
     )
       return
-    if (!this.#ordinaryOpen) throw new Error('Lifecycle ordinary work has drained')
+    if (!this.#ordinaryOpen) throw new StopGateError('drained')
   }
 
   quiesce(): void {
@@ -451,7 +552,7 @@ export class Lifecycle {
       )
       if (!obligations.length) continue
       this.#phase = phase
-      const budget = new ShutdownBudget(phase)
+      const budget = new ShutdownBudget(phase, this.#timeout)
       const work = obligations.map((task) =>
         this.#inContext('cleanup', () => task.observe()).catch((error: unknown) => {
           failures.push({ error, phase, obligation: task.name })
@@ -488,7 +589,7 @@ export class Lifecycle {
       }
     }
     try {
-      await new ShutdownBudget(phase).observe(settle())
+      await new ShutdownBudget(phase, this.#timeout).observe(settle())
       return true
     } catch (error) {
       failures.push({ error, phase })

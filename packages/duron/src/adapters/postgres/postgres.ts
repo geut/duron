@@ -6,10 +6,11 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
 import type { Options as PostgresOptions } from 'postgres'
 
-import { lifecycleFor } from '../../lifecycle.js'
+import { driverEndTimeout, lifecycleFor } from '../../lifecycle.js'
 import type { WaitReadBudget } from '../../wait-read.js'
 
 import { type AdapterOptions, PostgresBaseAdapter, type PruneLockReplacement } from './base.js'
+import { pruneLockKeyText } from './prune-key.js'
 import { PostgresPruneLock } from './prune-lock.js'
 import type createSchema from './schema.js'
 
@@ -46,7 +47,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     budget.remaining('transaction acquisition')
     let callback: Promise<T> | undefined
     try {
-      return await this.db.transaction((tx) => {
+      return await this._transaction((tx) => {
         callback = (async () => {
           budget.remaining('transaction setup')
           // Explicitly keep wait reads READ COMMITTED even with a different inherited
@@ -82,6 +83,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
       lifecycleFor(this),
       (error) => this._retirePruning(error),
       this.pruneLockReplaced,
+      pruneLockKeyText(this.schema),
     )
     return this.pruneLock.acquire()
   }
@@ -145,11 +147,14 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    */
   protected override async _start() {
     if (this.migrateOnStart) {
-      await migrate(this.db, {
-        migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-        migrationsTable: 'migrations',
-        migrationsSchema: 'duron',
-      })
+      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+      await this._migrateLocked('duron', (tx) =>
+        migrate(tx as unknown as typeof this.db, {
+          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
+          migrationsTable: 'migrations',
+          migrationsSchema: 'duron',
+        }),
+      )
     }
     await super._start()
   }
@@ -162,7 +167,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    */
   protected override async _close() {
     if (this.ownedClosed) return
-    await this.db.$client.end({ timeout: 5 })
+    await this.db.$client.end({ timeout: driverEndTimeout(lifecycleFor(this)) })
     await super._close()
   }
 

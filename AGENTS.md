@@ -39,7 +39,7 @@ bun run lint        # oxlint check
 bun run lint:fix    # oxlint fix
 bun run fmt:check   # oxfmt check
 bun run fmt         # oxfmt fix
-bun test --timeout 10000  # runs packages/duron tests (same as `bun run test`)
+bun run test       # packages/duron tests in parallel processes (scripts/test-parallel.ts)
 
 # Build
 bun run build       # all packages
@@ -61,9 +61,19 @@ bun run build:docs  # docs only
 - Framework: `bun:test`
 - Tests live in `packages/duron/test/*.test.ts`
 - Run single file: `bun test --timeout 10000 specific.test.ts`
-- Default per-test timeout: pass `--timeout 10000` (the `test` script and CI do). Bun ignores a `timeout` key in `bunfig.toml` (oven-sh/bun#7789), so a plain `bun test` uses 5000 ms.
-- Core tests run with `bun test --timeout 10000` (no `--concurrent`: many suites share native resources and time-sensitive lifecycle budgets, and fail under cross-file concurrency)
-- A plain `bun test --timeout 10000` runs PGlite only and needs no Docker. PostgreSQL tests run only with `POSTGRES_TEST=true`; every file that uses PostgreSQL gates it on that variable.
+- Default per-test timeout: pass `--timeout 10000` (the runner and CI do). Bun ignores a `timeout` key in `bunfig.toml` (oven-sh/bun#7789), so a plain `bun test` uses 5000 ms.
+- Full suite: `bun run test` (root or `packages/duron`) runs `packages/duron/scripts/test-parallel.ts`. CI uses it too.
+  - Each test file runs in its own `bun test --timeout 10000 <file>` process. Files without wall-clock budgets run in a pool of `--jobs N` processes (default: half the CPU cores; `DURON_TEST_JOBS` overrides).
+  - Files with wall-clock budgets (the `SERIAL` list in the script: `lifecycle*`, `prune-*`, `stop*`, `shutdown-*`, `wait-native*`, `wait-timing`, `discovery-throughput`, `claim-isolation`, `claim.test`, `cross-mechanism`, `step-abort-settlement`, `local-cancellation.test`, `worker-discovery`) run after the pool, one at a time, with no other test process. Add a file there when it asserts elapsed time or observes timers/cadences under a bound, and put a timing-sensitive test only in a file of that list.
+- Test files are grouped by feature (for example `lifecycle.test.ts`, `prune-lock.test.ts`, `prune-scheduler.test.ts`, `wait.test.ts`, `wait-timing.test.ts`). Each former file is one `{ ... }` block with its own helpers, under a `// ===` banner with its old name; the imports are shared at the top. Keep a new group's helpers inside its block (the lint override for `packages/duron/test/*.test.ts` turns off `unicorn/consistent-function-scoping` for this reason).
+  - Output: one line per finished file (pass/skip/fail counts, time); then the complete output of each failed file, a per-file count table and the totals. Exit status 1 when a file fails (non-zero `bun test` exit, a failed test, no summary, or longer than the file timeout: 300000 ms, `--file-timeout` or `DURON_TEST_FILE_TIMEOUT`; a timed-out file is killed and reported by name, and the run continues). Every file's log is kept in `DURON_TEST_LOG_DIR` (default: a new temporary directory; the path is printed).
+  - Filters: `bun run test -- wait-` (in `packages/duron`) runs the files whose path contains a filter.
+- `bun test --timeout 10000` (root, or `bun run test:serial` in `packages/duron`) still runs every file in one process, one file after another. It is slower; use it for one file or to compare.
+- PGlite tests need no Docker. PostgreSQL tests run only with `POSTGRES_TEST=true`; every file that uses PostgreSQL gates it on that variable.
+- Test databases (`test/adapters.ts`, `test/docker.ts`):
+  - `pgliteFactory` / `postgresFactory` give a database with all migrations already applied; `migrateOnStart` only checks them. With `fresh: true` or `migrateOnStart: false` the database is empty (as a new one). Use `fresh: true` in a test that observes the migrations themselves.
+  - PGlite: each process dumps one migrated and one empty engine once (`dumpDataDir`); every factory engine starts from a dump (`loadDataDir`), which skips `initdb` (about 450 ms of the 500 ms of a new engine).
+  - PostgreSQL: each test database is `CREATE DATABASE "<random>" TEMPLATE "<template>"` over SQL, and `deleteDb` drops it over SQL. The templates `duron_test_tpl_base_<key>` (pgcrypto) and `duron_test_tpl_migrated_<key>` (plus all migrations) are built once per server, under an advisory lock. `<key>` hashes the migrations folder and the Drizzle version, so a changed migration builds new templates. The runner drops the templates of other keys before a run (best effort); a run that loses its template rebuilds it. With `POSTGRES_TEST=true` the runner prepares the container and templates once and sets `DURON_TEST_CONTAINER_READY=1`, so the test processes skip the container checks. `getPostgresConnection()` gives an empty (base) database unless `{ migrated: true }`.
 - With `POSTGRES_TEST=true`, `test/docker.ts` auto-creates a Docker container on port 5440 for the PostgreSQL tests. Docker must be running.
   - Image: `DURON_TEST_POSTGRES_IMAGE` (default `postgres:19-alpine`). The suite is also verified on `postgres:16-alpine`.
   - Container: `duron-postgres-test-<image>` (for example `duron-postgres-test-postgres-19-alpine`), so a changed image never reuses a container of another version. `DURON_TEST_POSTGRES_CONTAINER` overrides the name; an existing container must run the selected image.
@@ -110,8 +120,8 @@ bun run build:docs  # docs only
 
 Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 1.4.5) has two jobs:
 
-- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun test --timeout 10000` (PGlite only, no Docker).
-- `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun test --timeout 10000`. `test/docker.ts` starts the container on the runner's Docker.
+- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun run test` (parallel runner, PGlite only, no Docker).
+- `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun run test`. `test/docker.ts` starts the container on the runner's Docker.
 
 ## Branch Workflow
 
@@ -122,7 +132,7 @@ Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 
   ```bash
   bun run typecheck   # TypeScript check across all packages
   bun run lint        # Lint check
-  bun test --timeout 10000  # Full test suite (not just packages/duron)
+  bun run test        # Full test suite (parallel runner)
   ```
 
 ## Telemetry

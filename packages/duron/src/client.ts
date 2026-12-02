@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   ProxyTracerProvider,
   type Span,
@@ -25,7 +27,12 @@ import type {
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
-import { type Lifecycle, lifecycleFor } from './lifecycle.js'
+import {
+  DEFAULT_SHUTDOWN_TIMEOUT,
+  type Lifecycle,
+  StopGateError,
+  lifecycleFor,
+} from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
 import { markClientAdapter, recoverJobsForClient, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
@@ -306,6 +313,17 @@ export interface BaseOptionsInput {
    * @default 60000
    */
   recoverJobsInterval?: number
+
+  /**
+   * Budget in milliseconds of each phase of `stop()`: startup settlement, the drain of
+   * admitted work (running handlers and steps, their final writes and the release of jobs
+   * that did not finish), database cleanup and the close of owned connections. A phase that
+   * exceeds it makes `stop()` reject. It applies to this Client's adapter. An integer from 1
+   * to 2147483647.
+   *
+   * @default 5000
+   */
+  shutdownTimeout?: number
 }
 
 const BaseOptionsSchema = z.object({
@@ -327,6 +345,10 @@ const BaseOptionsSchema = z.object({
   heartbeatInterval: z._default(z.number(), 5000),
   heartbeatTimeout: z._default(z.number(), 15000),
   recoverJobsInterval: z._default(z.number(), 60_000),
+  shutdownTimeout: z._default(
+    z.number().check(z.int(), z.minimum(1), z.maximum(2_147_483_647)),
+    DEFAULT_SHUTDOWN_TIMEOUT,
+  ),
 })
 
 // Compile-time check: ensure BaseOptionsInput is assignable to the Zod schema's input type
@@ -410,11 +432,14 @@ export class Client<
   #actions: TActions | null
   #database: Adapter
   #tracer: Tracer
+  #tracerProvider: TracerProvider
   #variables: Record<string, unknown>
   #logger: Logger
   #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
+  /** performance.now() of the next scheduled heartbeat (see #heartbeatWhileDraining). */
+  #heartbeatDueAt = 0
   #discovery: WorkerDiscovery | null = null
   #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
@@ -463,11 +488,13 @@ export class Client<
     // application passed in. Without one, a ProxyTracerProvider with no delegate
     // gives a no-op tracer. It never reads the global tracer provider.
     const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracerProvider = tracerProvider
     this.#tracer = tracerProvider.getTracer(TRACER_NAME)
 
     // Side effects from here on.
     this.#database = options.database
     this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.shutdownTimeout = this.#options.shutdownTimeout
     this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#database.setId(this.#id)
     markClientAdapter(this.#database)
@@ -574,10 +601,7 @@ export class Client<
       ? StandardSchemaV1.InferInput<NonNullable<TActions[TActionName]['input']>>
       : never,
   ): Promise<string> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       const action = this.#actions?.[actionName]
       if (!action) {
         throw new Error(`Action ${String(actionName)} not found`)
@@ -739,7 +763,7 @@ export class Client<
             throw new WaitReadFailedError(jobId, { cause: outcome.error })
           }
           // The Client stopped while waiting: the usual stop-gate refusal.
-          if (outcome.reason === 'stop') throw new Error('Lifecycle is not accepting work')
+          if (outcome.reason === 'stop') throw new StopGateError('not accepting')
           throw new Error('Job not found')
         }
 
@@ -800,7 +824,7 @@ export class Client<
       }
       if (!started) {
         // Stop began (start() declines then): the usual stop-gate refusal.
-        if (!this.#lifecycle.accepting) throw new Error('Lifecycle is not accepting work')
+        if (!this.#lifecycle.accepting) throw new StopGateError('not accepting')
         throw new Error('Client is not started: start() resolved false')
       }
 
@@ -827,10 +851,7 @@ export class Client<
    * @returns Promise resolving to `true` if running here and aborted, `false` otherwise
    */
   async cancelJob(jobId: string) {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       let cancelled = false
       for (const manager of this.#actionManagers.values()) {
         cancelled = manager.cancelJob(jobId)
@@ -859,9 +880,7 @@ export class Client<
    * @returns Promise resolving to the new job ID, or `null` if retry failed
    */
   async retryJob(jobId: string): Promise<string | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.retryJob({ jobId })
     })
   }
@@ -877,9 +896,7 @@ export class Client<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   async timeTravelJob(jobId: string, stepId: string): Promise<boolean> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.timeTravelJob({ jobId, stepId })
     })
   }
@@ -892,9 +909,7 @@ export class Client<
    * @returns Promise resolving to `true` if deleted, `false` otherwise
    */
   async deleteJob(jobId: string): Promise<boolean> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.deleteJob({ jobId })
     })
   }
@@ -907,9 +922,7 @@ export class Client<
    * @returns Promise resolving to the number of jobs deleted
    */
   async deleteJobs(options?: GetJobsOptions): Promise<number> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.deleteJobs(options)
     })
   }
@@ -925,9 +938,7 @@ export class Client<
    * @returns Promise resolving to the job, or `null` if not found
    */
   async getJobById(jobId: string): Promise<Job | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobById(jobId)
     })
   }
@@ -941,9 +952,7 @@ export class Client<
    * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobSteps(options)
     })
   }
@@ -956,9 +965,7 @@ export class Client<
    * @returns Promise resolving to jobs result with pagination info
    */
   async getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobs(options)
     })
   }
@@ -970,9 +977,7 @@ export class Client<
    * @returns Promise resolving to the step, or `null` if not found
    */
   async getJobStepById(stepId: string): Promise<JobStep | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStepById(stepId)
     })
   }
@@ -984,9 +989,7 @@ export class Client<
    * @returns Promise resolving to job status result, or `null` if not found
    */
   async getJobStatus(jobId: string): Promise<JobStatusResult | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStatus(jobId)
     })
   }
@@ -998,9 +1001,7 @@ export class Client<
    * @returns Promise resolving to step status result, or `null` if not found
    */
   async getJobStepStatus(stepId: string): Promise<JobStepStatusResult | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStepStatus(stepId)
     })
   }
@@ -1037,9 +1038,7 @@ export class Client<
     jobId: string,
     options?: { timeout?: number; signal?: AbortSignal },
   ): Promise<WaitOutcome> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       if (!this.#lifecycle.accepting) return { reason: 'stop', result: null }
 
       // Set up the shared event listener if not already set up
@@ -1056,9 +1055,7 @@ export class Client<
    * @returns Promise resolving to action statistics
    */
   async getActions(): Promise<GetActionsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getActions()
     })
   }
@@ -1070,10 +1067,7 @@ export class Client<
    * @returns Promise resolving to action metadata
    */
   async getActionsMetadata(): Promise<Array<{ name: string; mockInput: any }>> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       if (!this.#actions) {
         return []
       }
@@ -1118,9 +1112,7 @@ export class Client<
    * @returns Promise resolving to archive statistics
    */
   async getArchiveStats(): Promise<ArchiveStats> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getArchiveStats()
     })
   }
@@ -1132,9 +1124,7 @@ export class Client<
    * @returns Promise resolving to number of deleted jobs
    */
   async pruneArchive(options: PruneArchiveOptions): Promise<number> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.pruneArchive(options)
     })
   }
@@ -1146,9 +1136,7 @@ export class Client<
    * @returns Promise resolving when complete
    */
   async truncateArchive(): Promise<void> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.truncateArchive()
     })
   }
@@ -1196,6 +1184,18 @@ export class Client<
     return started
   }
 
+  /**
+   * Run a public operation: admitted by the lifecycle (refused once stop began), after
+   * starting the Client, and refused if ordinary work drained meanwhile.
+   */
+  #op<T>(work: () => Promise<T>): Promise<T> {
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return work()
+    })
+  }
+
   /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */
   async stop(): Promise<boolean> {
     if (this.#stopping) {
@@ -1213,6 +1213,7 @@ export class Client<
   }
 
   #quiesce(): Promise<void> {
+    const beating = this.#heartbeatTimer !== null
     if (this.#heartbeatTimer) {
       clearTimeout(this.#heartbeatTimer)
       this.#heartbeatTimer = null
@@ -1229,9 +1230,54 @@ export class Client<
       this.#pushListenerSetup = false
     }
     this.#waits.stop()
-    return Promise.all([...this.#actionManagers.values()].map((manager) => manager.stop())).then(
-      () => undefined,
-    )
+    const stopped = Promise.all(
+      [...this.#actionManagers.values()].map((manager) => manager.stop()),
+    ).then(() => undefined)
+    if (!beating) return stopped
+    const stopBeating = this.#heartbeatWhileDraining()
+    return stopped.finally(stopBeating)
+  }
+
+  /**
+   * Keep this Client's liveness while stop() drains its jobs: until each job is completed,
+   * failed, cancelled or released. Other workers' recovery requeues the active jobs of a
+   * client whose last heartbeat is older than `heartbeatTimeout`, so without it a drain
+   * longer than that would let another worker run a job whose handler still runs here.
+   * The beats run in the quiesce hook's operation context, which the drain waits for. A beat
+   * is never issued once the drain phase ends (the lifecycle rejects it), so a job whose
+   * handler does not settle within `shutdownTimeout` is left to recovery once database
+   * cleanup removes the liveness record. Returns a function that stops the beats.
+   */
+  #heartbeatWhileDraining(): () => void {
+    const inQuiesce = AsyncLocalStorage.snapshot()
+    let timer: NodeJS.Timeout | null = null
+    let stopped = false
+    // The first beat keeps the cadence of the periodic heartbeat that quiesce cleared.
+    let delay = Math.max(0, this.#heartbeatDueAt - performance.now())
+    const schedule = () => {
+      if (stopped || !this.#lifecycle.ordinaryOpen) return
+      timer = setTimeout(() => {
+        timer = null
+        inQuiesce(() => {
+          if (stopped || !this.#lifecycle.ordinaryOpen) return
+          this.#database.heartbeat().then(schedule, (error: unknown) => {
+            if (this.#lifecycle.ordinaryOpen) {
+              this.#logger.error({ error }, '[Duron] Heartbeat during stop failed')
+            }
+            schedule()
+          })
+        })
+      }, delay)
+      delay = this.#options.heartbeatInterval
+      // The drain itself keeps the process alive while there is work to wait for.
+      timer.unref?.()
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer) clearTimeout(timer)
+      timer = null
+    }
   }
 
   // ============================================================================
@@ -1270,8 +1316,17 @@ export class Client<
       return suppressed
     }
 
-    if (!this.#actions || !this.#lifecycle.accepting) {
+    if (!this.#actions) {
       return Promise.resolve()
+    }
+    if (!this.#lifecycle.accepting) {
+      // Claimed, but stop began before dispatch: no handler starts, return it to the queue.
+      return this.#database.releaseJob({ jobId: job.id }).then(
+        () => undefined,
+        (error: unknown) => {
+          this.#logger.warn({ error, jobId: job.id }, `[Duron] Could not release job ${job.id}`)
+        },
+      )
     }
 
     const action = Object.values(this.#actions).find((a) => a.name === job.actionName)
@@ -1304,6 +1359,7 @@ export class Client<
         action,
         database: this.#database,
         tracer: this.#tracer,
+        tracerProvider: this.#tracerProvider,
         variables: this.#variables,
         logger: this.#logger,
         concurrencyLimit: this.#options.actionConcurrencyLimit,
@@ -1383,6 +1439,7 @@ export class Client<
       return
     }
 
+    this.#heartbeatDueAt = performance.now() + this.#options.heartbeatInterval
     this.#heartbeatTimer = setTimeout(() => {
       if (!this.#lifecycle.accepting) return
       // A root context: each beat schedules the next, so they must not link into a chain.

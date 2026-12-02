@@ -1,0 +1,32 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "3de32736-2926-4cd9-9a27-99ddbaac5da3",
+  "prevIds": ["c4593ee7-008a-498f-9118-be27682c978e"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "claim_lock"],
+      "writes": [
+        "s|tbl|duron.claim_lock",
+        "n|tbl|duron.claim_lock",
+        "e|tbl|duron.claim_lock",
+        "n|rel|duron.claim_lock",
+        "n|type|duron.claim_lock"
+      ],
+      "reads": ["n|sch|duron"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "name": "claim_lock",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    }
+  ]
+}

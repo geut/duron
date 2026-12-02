@@ -64,9 +64,16 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
       })
 
       it('should run migrations on start', async () => {
-        await adapter.start()
-        // If migrations run successfully, start should complete without error
-        expect(adapter).toBeDefined()
+        // The shared instance starts migrated; a fresh database makes start apply them.
+        const fresh = await adapterFactory.create({ fresh: true })
+        fresh.adapter.setId('test-adapter-fresh')
+        try {
+          // If migrations run successfully, start should complete without error
+          expect(await fresh.adapter.start()).toBe(true)
+        } finally {
+          await fresh.adapter.stop()
+          await fresh.deleteDb()
+        }
       })
 
       it('should handle multiple start calls', async () => {
@@ -624,6 +631,86 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         const retrievedStep = await adapter.getJobStepById(step!.id)
         expect(retrievedStep?.status).toBe(STEP_STATUS_CANCELLED)
       })
+
+      async function threeSteps() {
+        const ids: string[] = []
+        for (const name of ['cancel-me', 'fail-me', 'done']) {
+          const step = await adapter.createOrRecoverJobStep({
+            jobId,
+            parentStepId: null,
+            name,
+            timeoutMs: 3000,
+            retriesLimit: 0,
+          })
+          ids.push(step!.id)
+        }
+        await adapter.completeJobStep({ stepId: ids[2]!, output: {} })
+        const [cancelId, failId, doneId] = ids as [string, string, string]
+        return {
+          ids,
+          steps: [
+            { stepId: cancelId, status: STEP_STATUS_CANCELLED },
+            { stepId: failId, status: STEP_STATUS_FAILED, error: { message: 'step failed' } },
+            // No longer active: left unchanged.
+            { stepId: doneId, status: STEP_STATUS_CANCELLED },
+          ] as const,
+        }
+      }
+
+      for (const end of ['completeJob', 'failJob'] as const) {
+        const finish = (steps: readonly object[]) =>
+          end === 'completeJob'
+            ? adapter.completeJob({ jobId, output: {}, steps: steps as any })
+            : adapter.failJob({ jobId, error: { message: 'job failed' }, steps: steps as any })
+
+        it(`should write the step finalizations of ${end} with the job`, async () => {
+          const { ids, steps } = await threeSteps()
+          expect(await finish(steps)).toBe(true)
+          const stored = await Promise.all(ids.map((id) => adapter.getJobStepById(id)))
+          expect(stored.map((step) => step?.status)).toEqual([
+            STEP_STATUS_CANCELLED,
+            STEP_STATUS_FAILED,
+            STEP_STATUS_COMPLETED,
+          ])
+          expect(stored[1]?.error).toEqual({ message: 'step failed' })
+        })
+
+        it(`should write no step finalization when ${end} does not end the job`, async () => {
+          const { ids, steps } = await threeSteps()
+          const { db } = adapter as unknown as { db: { execute: (query: SQL) => Promise<unknown> } }
+          await db.execute(sql`UPDATE duron.jobs_active SET client_id = 'another-client'
+            WHERE id = ${jobId}`)
+          expect(await finish(steps)).toBe(false)
+          const stored = await Promise.all(ids.map((id) => adapter.getJobStepById(id)))
+          expect(stored.map((step) => step?.status)).toEqual([
+            STEP_STATUS_ACTIVE,
+            STEP_STATUS_ACTIVE,
+            STEP_STATUS_COMPLETED,
+          ])
+        })
+
+        it(`should write the step finalizations of ${end} first for an adapter without _finishesStepsWithJob`, async () => {
+          // A custom adapter that keeps the default: the steps are written one by one before
+          // the job write, which gets no `steps`.
+          const received: unknown[] = []
+          const own = adapter as unknown as Record<string, any>
+          const original = own[`_${end}`].bind(adapter)
+          Object.defineProperty(adapter, '_finishesStepsWithJob', { get: () => false })
+          own[`_${end}`] = async (options: { steps?: unknown }) => {
+            received.push(options.steps)
+            const stored = await Promise.all(ids.map((id) => adapter.getJobStepById(id)))
+            expect(stored.map((step) => step?.status)).toEqual([
+              STEP_STATUS_CANCELLED,
+              STEP_STATUS_FAILED,
+              STEP_STATUS_COMPLETED,
+            ])
+            return original(options)
+          }
+          const { ids, steps } = await threeSteps()
+          expect(await finish(steps)).toBe(true)
+          expect(received).toEqual([undefined])
+        })
+      }
     })
 
     // Native fixture seam for listing precision/order cases. All IDs come from public creation;

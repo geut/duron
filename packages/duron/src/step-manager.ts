@@ -8,6 +8,7 @@ import {
   type SpanOptions,
   SpanStatusCode,
   type Tracer,
+  type TracerProvider,
   trace,
 } from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
@@ -24,7 +25,7 @@ import {
   type StepOptionsInput,
   StepOptionsSchema,
 } from './action.js'
-import type { Adapter, CreateOrRecoverJobStepResult } from './adapters/adapter.js'
+import type { Adapter, CreateOrRecoverJobStepResult, StepFinalization } from './adapters/adapter.js'
 import {
   STEP_STATUS_CANCELLED,
   STEP_STATUS_COMPLETED,
@@ -166,15 +167,16 @@ function createContextAwareTracer(
 function createTelemetryContext(
   span: Span | null,
   tracer: Tracer,
+  getTracer: (name: string) => Tracer,
   ids: TelemetryIds,
 ): TelemetryContext {
   return {
     getActiveSpan(): Span | undefined {
       return span ?? undefined
     },
-    getTracer(_name: string): Tracer {
-      // Return a context-aware tracer that automatically links spans to the current trace
-      return createContextAwareTracer(tracer, span, ids)
+    getTracer(name: string): Tracer {
+      // The application's tracer `name`, context-aware: its spans join the current trace
+      return createContextAwareTracer(getTracer(name), span, ids)
     },
     startSpan(name: string, options?: { attributes?: Record<string, any> }): Span {
       // Create a child span linked to the current span (job or step)
@@ -321,6 +323,8 @@ export interface StepManagerOptions {
   actionName: string
   adapter: Adapter
   tracer: Tracer
+  /** The application's provider: `TelemetryContext.getTracer(name)` gets its tracer `name`. */
+  tracerProvider?: TracerProvider
   logger: Logger
   concurrencyLimit: number
 }
@@ -335,6 +339,7 @@ export class StepManager {
   #stepStore: StepStore
   #lifecycle: Lifecycle
   #tracer: Tracer
+  #getTracer: (name: string) => Tracer
   #queue: fastq.queueAsPromised<QueuedTask, any>
   #logger: Logger
   // each step name should be executed only once per parent (name + parentStepId)
@@ -343,6 +348,11 @@ export class StepManager {
   #stepSpans = new Map<string, Span>()
   // Store the job span for creating step spans
   #jobSpan!: Span
+  #releasing = false
+  // Final step statuses that a release skipped (see `release` and `takeSkipped`)
+  #skipped: StepFinalization[] = []
+  // Raw step callbacks that have not settled (an abort can settle their step first)
+  #callbacks = new Set<Promise<unknown>>()
   // Factory function to create run functions with the correct parent step ID and abort signal
   #runFnFactory:
     | ((parentStepId: string | null, abortSignal: AbortSignal) => StepHandlerContext['run'])
@@ -362,6 +372,8 @@ export class StepManager {
     this.#actionName = options.actionName
     this.#logger = options.logger
     this.#tracer = options.tracer
+    const provider = options.tracerProvider
+    this.#getTracer = provider ? (name) => provider.getTracer(name) : () => options.tracer
     this.#stepStore = new StepStore(options.adapter)
     this.#lifecycle = lifecycleFor(options.adapter)
     // fastq starts a queued task from the settlement of the task that finished, in that task's
@@ -392,6 +404,48 @@ export class StepManager {
         task.parallel,
       ),
     )
+  }
+
+  /**
+   * The job is being released to the queue (graceful stop): steps that end from now on keep
+   * their stored status (`active`, as recovery keeps them), so a new run of the job runs them
+   * again instead of failing on a step stored as cancelled or failed. Their final statuses are
+   * kept for `takeSkipped`.
+   */
+  release(): void {
+    this.#releasing = true
+  }
+
+  /**
+   * The released job ends anyway (its handler resolved, or it fails): the final statuses
+   * (cancelled or failed) that `release` skipped, to write with the job's completion or
+   * failure (`steps` of `completeJob`/`failJob`), so the finished job keeps no active step and
+   * a job that is not ended keeps its steps unchanged. Empties the list.
+   */
+  takeSkipped(): StepFinalization[] {
+    return this.#skipped.splice(0)
+  }
+
+  /**
+   * Resolves once no step callback of this job runs (`'settled'`), or once one is excluded
+   * from the drain because it awaits `stop()` (`'excluded'`). An aborted step settles before
+   * its callback when the callback ignores the abort: a released job must not run again
+   * elsewhere while that callback still runs here. Never rejects.
+   */
+  async callbacksSettled(): Promise<'settled' | 'excluded'> {
+    while (this.#callbacks.size > 0) {
+      const outcomes = [...this.#callbacks].map((callback) =>
+        this.#lifecycle.settledOrExcluded(callback),
+      )
+      const excluded = new Promise<'excluded'>((resolve) => {
+        for (const outcome of outcomes) {
+          void outcome.then((value) => value === 'excluded' && resolve('excluded'))
+        }
+      })
+      const settled = Promise.all(outcomes).then(() => 'settled' as const)
+      if ((await Promise.race([excluded, settled])) === 'excluded') return 'excluded'
+    }
+    return 'settled'
   }
 
   /**
@@ -440,7 +494,7 @@ export class StepManager {
     abortSignal: AbortSignal,
     logger: Logger,
   ): Promise<ActionHandlerContext<TInput, TVariables>> {
-    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, {
+    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
       jobId: job.id,
     })
     return ActionContext.create(this, job, action, variables, abortSignal, logger, telemetryContext)
@@ -452,10 +506,15 @@ export class StepManager {
   createStepTelemetryContext(stepId: string): TelemetryContext {
     const stepSpan = this.#stepSpans.get(stepId)
     if (stepSpan) {
-      return createTelemetryContext(stepSpan, this.#tracer, { jobId: this.#jobId, stepId })
+      return createTelemetryContext(stepSpan, this.#tracer, this.#getTracer, {
+        jobId: this.#jobId,
+        stepId,
+      })
     }
     // Fallback to job span if step span not found
-    return createTelemetryContext(this.#jobSpan, this.#tracer, { jobId: this.#jobId })
+    return createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
+      jobId: this.#jobId,
+    })
   }
 
   /**
@@ -734,6 +793,9 @@ export class StepManager {
           // User code: a stop() it awaits is excluded from the drain (see Lifecycle.stop).
           { userCode: true },
         )
+        this.#callbacks.add(callbackPromise)
+        const untrack = () => this.#callbacks.delete(callbackPromise)
+        callbackPromise.then(untrack, untrack)
 
         let result: any = null
         let aborted = false
@@ -925,11 +987,19 @@ export class StepManager {
           this.#stepSpans.delete(step.id)
         }
 
-        if (isCancelError(error)) {
-          await this.#stepStore.updateStatus(step.id, 'cancelled')
+        const stepId = step.id
+        if (this.#releasing) {
+          // Released job: the step keeps its stored status for the next run.
+          this.#skipped.push(
+            isCancelError(error)
+              ? { stepId, status: STEP_STATUS_CANCELLED }
+              : { stepId, status: STEP_STATUS_FAILED, error: serializeError(error) },
+          )
+        } else if (isCancelError(error)) {
+          await this.#stepStore.updateStatus(stepId, STEP_STATUS_CANCELLED)
         } else {
           await this.#stepStore.updateStatus(
-            step.id,
+            stepId,
             STEP_STATUS_FAILED,
             null,
             serializeError(error),

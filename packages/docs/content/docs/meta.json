@@ -12,6 +12,7 @@
     "retries",
     "error-handling",
     "multi-worker",
+    "how-it-works",
     "examples"
   ]
 }

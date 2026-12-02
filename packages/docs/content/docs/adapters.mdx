@@ -82,31 +82,7 @@ const adapter = postgresAdapter({
 })
 ```
 
-The scheduler attempts a pass immediately during startup, then at the configured interval. A tick skips if the previous acquisition, prune hook or unlock is still pending; skipped ticks are not queued. A contended lock also skips that pass. A prune error followed by a successful unlock is logged and permits the next normal tick. `lastPrunedAt` records successful scheduled hook completion, not successful unlock or proof of coordination.
-
-### PostgreSQL ownership and scope
-
-An opted-in adapter owns one additional, max-one postgres.js client for coordination. It first performs an ordinary read-only backend-identity query, then reserves that same ready backend once for the scheduler lifetime. Initial driver setup attempts are permitted only while that first bootstrap is pending. After bootstrap succeeds, coordination never reconnects that session; only a lost session is replaced by a new client (see below). Each pass acquires session-level advisory key `42` and must receive a true unlock; the reservation is not returned between passes.
-
-Key `42` coordinates **across schemas in the same database**, not just one Duron schema. Separate databases do not contend. Avoid using this advisory key for unrelated application locks. DELETEs still run on the adapter's original query pool, including when that pool has `max: 1`. Custom `_pruneArchive` overrides remain in the dispatch path and can delegate to `super._pruneArchive`.
-
-Observed session loss, uncertain/malformed coordination results, or false/rejected unlock retires scheduling for that adapter and attempts to close only its isolated lock client. It does not replay pruning or close the normal query/listener resources. While retired, each tick is skipped and logged as a warning. After the loss of an established session (a server restart or failover, `idle_session_timeout`, a pooler or load-balancer idle timeout, `pg_terminate_backend`), once the old client is confirmed closed and no pass is running, the next tick creates a new lock client and pruning continues; the server released the old session's lock when it ended, so key `42` keeps a single owner. Such a loss is logged as a warning, not an error. If that replacement client cannot start, later ticks try again after a backoff that doubles from the interval up to five minutes. The backoff counts from the failure, and the tick nearest to the due time retries, so a tick that fires slightly early does not add an interval. The replacement never requested the lock, and a new attempt starts only after its close is confirmed, so key `42` keeps a single owner. The fault decides the log level:
-
-- A connection or server startup fault (connection refused, reset or closed, a connect timeout, SQLSTATE class `08`, `57P01`, `57P02`, `57P03` or `57P05`, also a session that closes between the bootstrap and the reservation) is logged as a warning, as during a failover.
-- Another fault, such as rejected credentials (`28P01`) or a configuration error, is logged as an error on every attempt. The attempts continue, because the credentials can be restored.
-- A bootstrap result that does not prove the backend identity (malformed, or a reservation on another backend) retires scheduling, as on the first client.
-
-A retirement during a stop is reported as an error, also the loss of an established session or a failed replacement: no later tick replaces the client, and the fault can be the stop's own close of the client.
-
-A bootstrap failure of the first client, an uncertain or malformed coordination result, a false or rejected unlock, or a failed close keeps scheduling retired until the adapter restarts. Each replaced client is closed and released, so repeated losses do not accumulate clients. PGLite instead coordinates locally on its existing engine: a coordination fault retires scheduling without closing that shared engine until normal adapter shutdown. This is not an independent-engine or multiprocess isolation guarantee.
-
-### Manual pruning and failure limits
-
-`adapter.pruneArchive({ olderThan, batchSize, maxBatches })` remains outside scheduled coordination. Manual calls can overlap a scheduled pass or one another. `olderThan` accepts a duration string, a `Date`, or an absolute timestamp in milliseconds; rows with `finished_at` strictly before the cutoff are eligible. The returned count is the number of deleted jobs. Batches commit independently: a later failure does not roll back an earlier committed DELETE, and the library does not replay an issued DELETE. Future normal ticks can prune rows that remain eligible. Manual calls do not update the scheduled `lastPrunedAt` value.
-
-**Exclusion requires a healthy coordination session.** After its loss, another scheduler can acquire the lock while an already-issued DELETE continues on the old owner's query pool. Observed loss gates subsequent library-controlled scheduled SQL, but it does not cancel issued SQL or arbitrary override code. There is no fencing, rollback, instantaneous loss detection, or failure-proof mutual exclusion promise, and no ordinary prune SQL/pass deadline.
-
-Stop clears the timer immediately and uses the shared lifecycle's startup-settlement, admitted-work, database-cleanup and owned-close budgets. Healthy final cleanup returns the reservation once after settled work and confirmed unlock, then closes the isolated client. Uncertain ownership is not returned as reusable. A pending/rejected return cannot consume the independent close opportunity; a stop that joins an existing fault close does not restart its five-second observer. Observer expiry and fulfilled driver `end()` alone are not proof of physical release. Incomplete cleanup remains reported and tracked for later safe completion rather than being canceled or silently declared successful.
+The scheduler attempts a pass immediately during startup, then at the configured interval; adapters of one schema coordinate with an advisory lock, so one of them prunes at a time. `adapter.pruneArchive()` prunes directly, outside that coordination. See [How it works: archive retention](/docs/how-it-works#archive-retention) for the lock session, its key, failure handling and manual pruning.
 
 ## Database Schema
 
@@ -157,9 +133,15 @@ Stores step information.
 - `finished_at` - Timestamp (nullable)
 - `updated_at` - Timestamp
 
+### `claim_lock` Table
+
+An empty table without columns. Each claim transaction locks it (`LOCK TABLE ... IN EXCLUSIVE MODE`) so that the claims of all workers on the schema run one at a time; it never holds rows. See [Claim Admission and Group Capacity](/docs/multi-worker#claim-admission-and-group-capacity).
+
 ### Migrations
 
 Duron automatically runs migrations on startup if `migrateOnStart` is enabled. Migrations are located in the `migrations/postgres` directory.
+
+Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:duron', 0)`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
 
 To generate new migrations:
 
@@ -225,6 +207,35 @@ migration contains plain `CREATE INDEX` statements in your schema: the same lock
 you can pre-build the indexes the same way in your schema and add `IF NOT EXISTS` to your
 migration.
 
+#### Upgrading to the claim lock
+
+The migration `20261202120334_silent_thunderbolt` creates the empty `claim_lock` table. It
+touches no existing table and takes no lock on the job tables, so it applies at once on any
+table size and needs no preparation or maintenance window (no concurrent pre-build). Upgraded
+instances lock this table in every claim; instances of the previous version do not, so during
+a rolling upgrade their claims are protected only by `SERIALIZABLE` (claims of both versions can
+abort each other with `40001` and are retried) until every instance is upgraded. Running both
+versions is safe: group limits hold and every job is claimed once. Claims can be slower until the
+rollout ends: a claim of the previous version row-locks every eligible job until it commits,
+upgraded claims skip those jobs, and upgraded workers do not follow up a short claim at once, so
+they can wait for a job settlement or the next `pullInterval` to claim the rest.
+
+`LOCK TABLE ... IN EXCLUSIVE MODE` requires the `UPDATE`, `DELETE` or `TRUNCATE` privilege on
+`claim_lock` (or `MAINTAIN` on PostgreSQL 17 and later), or ownership of the table. If your workers
+connect with a different role than the one that runs the migrations, and you grant privileges per
+table (for example a one-time `GRANT ... ON ALL TABLES IN SCHEMA duron`, without default
+privileges), grant the new table to the worker role after the migration, before you start upgraded
+workers. Otherwise every claim fails with SQLSTATE `42501` (insufficient privilege), and no job is
+claimed:
+
+```sql
+GRANT UPDATE ON "duron"."claim_lock" TO <worker_role>;
+```
+
+If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from
+`createSchema()` too (see below) and generate a migration: the adapter locks the
+`claim_lock` table of its schema in every claim, so claims fail until that table exists.
+
 ## Integrating Duron Schema into Your Own Drizzle Schema
 
 If you're already using Drizzle ORM in your project and want to manage all migrations together, you can include Duron's schema in your own Drizzle schema instead of using Duron's automatic migrations.
@@ -237,10 +248,24 @@ In your Drizzle schema file (e.g., `schema.ts`), import `createSchema` from Duro
 import createSchema from 'duron/adapters/postgres/schema'
 
 // Create Duron's schema with your desired schema name
-const { jobsTable, jobStepsTable } = createSchema('public')
+const {
+  jobsActiveTable,
+  jobsArchiveTable,
+  jobStepsActiveTable,
+  jobStepsArchiveTable,
+  clientsTable,
+  claimLockTable,
+} = createSchema('public')
 
-// Export the tables so they can be used by Drizzle Kit
-export { jobsTable, jobStepsTable }
+// Export all of them so Drizzle Kit creates every table the adapter uses
+export {
+  jobsActiveTable,
+  jobsArchiveTable,
+  jobStepsActiveTable,
+  jobStepsArchiveTable,
+  clientsTable,
+  claimLockTable,
+}
 
 // Also export your other tables
 export const users = pgTable('users', {
@@ -348,7 +373,13 @@ See the [Adapter API Reference](/docs/adapters) for all required methods.
 
 `Adapter.fetch()` dispatches to your `_fetch` override, and so does `Client.fetch()` when the Client has actions configured. A custom `_fetch` is responsible for its own cross-worker capacity safety; it only receives the built-in `SERIALIZABLE` claim protection when it delegates to the built-in PostgreSQL/PGLite `_fetch` (see [Multi-Worker Setup](/docs/multi-worker#claim-admission-and-group-capacity)).
 
-Likewise, the built-in cancellation storage locking covers only `_cancelJob`, `_completeJob`, `_failJob` and `_createOrRecoverJobStep` as shipped. An override of any of them that does not delegate to the built-in method does not take part in that locking (see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps)). A custom `_recoverJobs` likewise does not take part in recovery's per-phase locking (see [Recovery and concurrent steps](/docs/multi-worker#recovery-and-concurrent-steps)). For its own recoveries, the Client tells the built-in `_recoverJobs` which jobs it holds locally, through an internal channel tied to the options object (not an option field): the built-in method leaves those jobs alone while it rescues the adapter's other own jobs. A custom `_recoverJobs` keeps its own behavior for the adapter's own jobs; one that calls the built-in method with the same options object keeps the Client's held jobs, and one that passes a new options object gets the default of a direct call. A direct `recoverJobs()` call on an adapter used by a Client skips the adapter's own id; on an adapter without a Client it includes the adapter's own id entirely, including jobs that adapter claimed and still runs.
+Likewise, the built-in cancellation storage locking covers only `_cancelJob`, `_completeJob`, `_failJob` and `_createOrRecoverJobStep` as shipped. An override of any of them that does not delegate to the built-in method does not take part in that locking (see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps)). A custom `_recoverJobs` likewise does not take part in recovery's per-phase locking (see [Recovery and concurrent steps](/docs/multi-worker#recovery-and-concurrent-steps)). For its own recoveries, the Client tells the built-in `_recoverJobs` which jobs it holds locally, through an internal channel tied to the options object (not an option field): the built-in method leaves those jobs alone while it rescues the adapter's other own jobs. A custom `_recoverJobs` keeps its own behavior for the adapter's own jobs; one that calls the built-in method with the same options object keeps the Client's held jobs, and one that passes a new options object gets the default of a direct call. A custom `_recoverJobs` that does not delegate can apply the same exclusion with the protected `_heldJobIds(options)`, passing the options object it received: an array means "include the adapter's own id, except these held jobs" (`[]` for a direct call on an adapter without a Client), and `null` means "skip the adapter's own id". A direct `recoverJobs()` call on an adapter used by a Client skips the adapter's own id; on an adapter without a Client it includes the adapter's own id entirely, including jobs that adapter claimed and still runs.
+
+A subclass of the PostgreSQL or PGLite adapter that opens its own transactions must use the protected `this._transaction(work, config?)`, as every built-in transaction does. It checks the adapter's stop gates before `BEGIN`, at the start of `work` and after `work`, so a transaction whose callback completes after `stop()` drained the adapter rolls back instead of committing. A direct `this.db.transaction()` does not get these checks. Nested `tx.transaction()` savepoints run inside the outer callback and are not checked separately.
+
+A graceful `Client.stop()` returns the jobs it did not finish to the queue through `releaseJob()`, which calls `_releaseJob({ jobId })`. The built-in adapters set the job back to `created` (start, expiry and owner cleared) when it is still `active`, owned by this adapter's id and not expired, and keep its steps. The default `_releaseJob` of the `Adapter` class releases nothing and returns `false`, and the Client logs a warning for each job it could not release. This changes the behavior of a custom adapter that does not override it: before releases existed, `stop()` cancelled the running jobs (`_cancelJob`), and only claimed jobs that had not started stayed `active`. Now neither kind is cancelled: both stay `active` with this adapter's id until recovery requeues them (another worker's recovery once this adapter's liveness row is deleted or stale, or a startup recovery with the same id). Override `_releaseJob` to return them to the queue at once.
+
+When a stopped job's handler still resolves (or its output fails validation), the steps that the abort ended are written with the job: `completeJob` and `failJob` take an optional `steps` list (`{ stepId, status: 'cancelled' | 'failed', error? }`). The built-in adapters return `true` from the protected getter `_finishesStepsWithJob`, and their `_completeJob` and `_failJob` write those steps in the transaction that ends the job, after the job row lock, so a job that does not end keeps its steps unchanged. The default of the `Adapter` class returns `false`, and then nothing changes for a custom adapter: `completeJob` and `failJob` first write each step with `_cancelJobStep` or `_failJobStep`, then call `_completeJob` or `_failJob` without `steps`. That is not atomic: if the job write then fails, the stop returns the job to the queue with those steps already `cancelled` or `failed`, and its next run fails on such a step (`Cannot recover a cancelled step`) unless the handler catches that. To make it atomic, apply `options.steps` in your `_completeJob` and `_failJob` (only to steps that are still `active`) and override `_finishesStepsWithJob` to return `true`. A subclass of the PostgreSQL or PGLite adapter inherits `_finishesStepsWithJob = true`: if it overrides `_completeJob` or `_failJob` without delegating to the built-in method, it must apply `options.steps` itself or override the getter to return `false`. Otherwise those steps are not written and stay `active` in the archived job.
 
 ## Best Practices
 

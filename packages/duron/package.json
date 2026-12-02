@@ -76,7 +76,8 @@
     "build": "rm -rf dist && tsc --project tsconfig.node.json",
     "dev": "tsc --watch --project tsconfig.node.json",
     "prepublishOnly": "bun run build",
-    "test": "bun test --timeout 10000",
+    "test": "bun run scripts/test-parallel.ts",
+    "test:serial": "bun test --timeout 10000",
     "generate:postgres": "bunx --bun drizzle-kit generate --config ./drizzle.config.ts",
     "typecheck": "bun check --no-script"
   },

@@ -31,11 +31,14 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
    */
   protected override async _start() {
     if (this.migrateOnStart) {
-      await migrate(this.db, {
-        migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-        migrationsTable: 'migrations',
-        migrationsSchema: 'duron',
-      })
+      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+      await this._migrateLocked('duron', (tx) =>
+        migrate(tx as unknown as typeof this.db, {
+          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
+          migrationsTable: 'migrations',
+          migrationsSchema: 'duron',
+        }),
+      )
     }
 
     await super._start()
@@ -50,6 +53,14 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
       // that error for this attempt, but discharge the released listener resources.
       if (this.db.$client.closed) await super._close()
     }
+  }
+
+  /**
+   * No idle timeout for claims: PGlite has one in-process session, so no other claim can wait
+   * for a stalled claim, and when the timeout fires, the engine stops answering.
+   */
+  protected override _claimIdleTimeout(): string | undefined {
+    return undefined
   }
 
   protected override _canCleanup(): boolean {

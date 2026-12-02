@@ -340,19 +340,25 @@ export abstract class PostgresBaseAdapter<
    * schema (`hashtextextended('duron:migrate:<schema>', 0)`). Concurrent cold starts then
    * migrate one at a time: each later one waits, then sees the migrations the first one
    * applied (READ COMMITTED: every statement after the lock sees them) and applies nothing.
-   * Without it, their `CREATE SCHEMA/TABLE IF NOT EXISTS` and migration DDL race and fail with
-   * duplicate-object errors. The lock is released at COMMIT or ROLLBACK.
+   * The transaction sets READ COMMITTED explicitly: with a default isolation of REPEATABLE READ
+   * or SERIALIZABLE, its snapshot would be taken at the lock statement, before the wait, and a
+   * later migrator would apply every migration again. Without the lock, their
+   * `CREATE SCHEMA/TABLE IF NOT EXISTS` and migration DDL race and fail with duplicate-object
+   * errors. The lock is released at COMMIT or ROLLBACK.
    */
   protected async _migrateLocked(
     migrationsSchema: string,
     migrate: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<unknown>,
   ): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`duron:migrate:${migrationsSchema}`}, 0))`,
-      )
-      await migrate(tx)
-    })
+    await this.db.transaction(
+      async (tx) => {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`duron:migrate:${migrationsSchema}`}, 0))`,
+        )
+        await migrate(tx)
+      },
+      { isolationLevel: 'read committed' },
+    )
   }
 
   /**

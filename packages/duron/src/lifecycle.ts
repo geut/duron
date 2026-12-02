@@ -35,29 +35,51 @@ const STOP_GATE_MESSAGES = {
 export type StopGate = keyof typeof STOP_GATE_MESSAGES
 
 /**
- * The brand of a {@link StopGateError}. A registered symbol, so `isStopFailure` also recognizes
- * the error of another loaded copy of duron (for example `dist` and `src`, or a duplicate
- * install), where `instanceof` fails.
+ * The brand of a {@link StopGateError}. A registered symbol, so `isStopFailure` and
+ * `instanceof StopGateError` also recognize the error of another loaded copy of duron (for
+ * example `dist` and `src`, or a duplicate install).
  */
 const STOP_GATE_BRAND = Symbol.for('duron.stopGate')
 
+function hasStopGateBrand(value: unknown): boolean {
+  return (
+    value instanceof Error && (value as { [STOP_GATE_BRAND]?: unknown })[STOP_GATE_BRAND] === true
+  )
+}
+
 /**
  * Internal: a refusal of the stop gate (work or SQL refused because stop began or drained).
- * One class, so `isStopFailure` recognizes it by its brand, not by its message. Its `name`
- * stays `Error`, so the messages users see are unchanged. The brand (on the prototype) and
- * `gate` are not enumerable, so a serialized error has no extra fields.
+ * `isStopFailure` recognizes it by its brand, not by its message.
+ *
+ * `new StopGateError(gate)` returns a plain `Error` (prototype `Error.prototype`, `name`
+ * `Error`, stack from the caller) with the gate message, so logs and serialized errors keep
+ * the shape they had before the brand: pino logs `type: 'Error'`. The brand and `gate` are
+ * non-enumerable own fields, so a serialized error has no extra fields. `instanceof
+ * StopGateError` checks the brand, so it also matches the error of another loaded copy of
+ * duron.
  */
-export class StopGateError extends Error {
-  declare readonly gate: StopGate
+export type StopGateError = Error & { readonly gate: StopGate }
 
+/** See {@link StopGateError}: the constructor returns the branded plain `Error`. */
+class PlainStopGateError {
   constructor(gate: StopGate) {
-    super(STOP_GATE_MESSAGES[gate])
-    Object.defineProperty(this, 'gate', { value: gate })
+    const error = new Error(STOP_GATE_MESSAGES[gate])
+    Error.captureStackTrace(error, PlainStopGateError)
+    Object.defineProperties(error, {
+      gate: { value: gate },
+      [STOP_GATE_BRAND]: { value: true },
+    })
+    return error
   }
 
-  get [STOP_GATE_BRAND](): true {
-    return true
+  static [Symbol.hasInstance](value: unknown): value is StopGateError {
+    return hasStopGateBrand(value)
   }
+}
+
+export const StopGateError = PlainStopGateError as unknown as {
+  new (gate: StopGate): StopGateError
+  [Symbol.hasInstance](value: unknown): value is StopGateError
 }
 
 /**
@@ -71,7 +93,7 @@ export function isStopFailure(error: unknown): boolean {
   let cause = error
   while (cause instanceof Error && !seen.has(cause)) {
     seen.add(cause)
-    if ((cause as { [STOP_GATE_BRAND]?: unknown })[STOP_GATE_BRAND] === true) return true
+    if (hasStopGateBrand(cause)) return true
     if ('code' in cause && cause.code === '40001') return true
     cause = cause.cause
   }

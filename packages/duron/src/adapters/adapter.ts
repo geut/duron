@@ -8,6 +8,7 @@ import {
   JOB_STATUS_COMPLETED,
   JOB_STATUS_FAILED,
   type JobStatus,
+  STEP_STATUS_CANCELLED,
 } from '../constants.js'
 import { StopGateError, isStopFailure, lifecycleFor } from '../lifecycle.js'
 import { heldJobIdsOf, scopeRecovery } from '../recovery-scope.js'
@@ -74,6 +75,7 @@ import type {
   RecoverJobsOptions,
   ReleaseJobOptions,
   RetryJobOptions,
+  StepFinalization,
   TimeTravelJobOptions,
 } from './schemas.js'
 
@@ -111,6 +113,7 @@ export type {
   ReleaseJobOptions,
   RetryJobOptions,
   SortOrder,
+  StepFinalization,
   TimeTravelJobOptions,
 } from './schemas.js'
 
@@ -275,14 +278,15 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   }
 
   /**
-   * Mark a job as completed.
+   * Mark a job as completed. `steps` (optional) are final statuses of its active steps,
+   * written with the completion (see `_finishesStepsWithJob`).
    *
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
   async completeJob(options: CompleteJobOptions): Promise<boolean> {
     return this.#op('completeJob', async () => {
       const parsedOptions = CompleteJobOptionsSchema.parse(options)
-      const result = await this._completeJob(parsedOptions)
+      const result = await this._completeJob(await this.#stepsWithJob(parsedOptions))
       const success = BooleanResultSchema.parse(result)
       if (success) {
         await this._notify('job-status-changed', {
@@ -296,14 +300,15 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   }
 
   /**
-   * Mark a job as failed.
+   * Mark a job as failed. `steps` (optional) are final statuses of its active steps, written
+   * with the failure (see `_finishesStepsWithJob`).
    *
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
   async failJob(options: FailJobOptions): Promise<boolean> {
     return this.#op('failJob', async () => {
       const parsedOptions = FailJobOptionsSchema.parse(options)
-      const result = await this._failJob(parsedOptions)
+      const result = await this._failJob(await this.#stepsWithJob(parsedOptions))
       const success = BooleanResultSchema.parse(result)
       if (success) {
         await this._notify('job-status-changed', {
@@ -567,9 +572,43 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   protected abstract _createJob(options: CreateJobOptions): Promise<string | null>
 
   /**
+   * Whether `_completeJob` and `_failJob` write `options.steps` (final statuses of active
+   * steps) in the transaction that ends the job, after its row lock, so that no step changes
+   * when the job does not end. The built-in adapters return `true`.
+   *
+   * The default, `false`, keeps custom adapters as they were: `completeJob` and `failJob`
+   * first write each step with `_cancelJobStep` or `_failJobStep`, then call `_completeJob` or
+   * `_failJob` without `steps`. That is not atomic: when the job write then fails (a graceful
+   * stop then returns the job to the queue), the steps keep the written status, and the job's
+   * next run fails on such a step ("Cannot recover a cancelled step"). Override it to return
+   * `true` once `_completeJob` and `_failJob` apply `steps`.
+   */
+  protected get _finishesStepsWithJob(): boolean {
+    return false
+  }
+
+  /** The options for `_completeJob`/`_failJob`: see `_finishesStepsWithJob`. */
+  async #stepsWithJob<T extends { steps?: StepFinalization[] | undefined }>(
+    options: T,
+  ): Promise<T> {
+    const { steps, ...rest } = options
+    if (!steps?.length) return rest as T
+    if (this._finishesStepsWithJob) return options
+    await Promise.all(
+      steps.map(({ stepId, status, error }) =>
+        status === STEP_STATUS_CANCELLED
+          ? this._cancelJobStep({ stepId })
+          : this._failJobStep({ stepId, error }),
+      ),
+    )
+    return rest as T
+  }
+
+  /**
    * Internal method to mark a job as completed.
    *
-   * @param options - Validated job completion options
+   * @param options - Validated job completion options. `steps` is set only when
+   *   `_finishesStepsWithJob` is `true`: write them in the same transaction.
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
   protected abstract _completeJob(options: CompleteJobOptions): Promise<boolean>
@@ -577,7 +616,8 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   /**
    * Internal method to mark a job as failed.
    *
-   * @param options - Validated job failure options
+   * @param options - Validated job failure options. `steps` is set only when
+   *   `_finishesStepsWithJob` is `true`: write them in the same transaction.
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
   protected abstract _failJob(options: FailJobOptions): Promise<boolean>

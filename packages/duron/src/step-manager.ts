@@ -25,7 +25,7 @@ import {
   type StepOptionsInput,
   StepOptionsSchema,
 } from './action.js'
-import type { Adapter, CreateOrRecoverJobStepResult } from './adapters/adapter.js'
+import type { Adapter, CreateOrRecoverJobStepResult, StepFinalization } from './adapters/adapter.js'
 import {
   STEP_STATUS_CANCELLED,
   STEP_STATUS_COMPLETED,
@@ -349,8 +349,8 @@ export class StepManager {
   // Store the job span for creating step spans
   #jobSpan!: Span
   #releasing = false
-  // Final step writes that a release skipped (see `release` and `writeSkipped`)
-  #skippedWrites: Array<() => Promise<boolean>> = []
+  // Final step statuses that a release skipped (see `release` and `takeSkipped`)
+  #skipped: StepFinalization[] = []
   // Raw step callbacks that have not settled (an abort can settle their step first)
   #callbacks = new Set<Promise<unknown>>()
   // Factory function to create run functions with the correct parent step ID and abort signal
@@ -409,19 +409,21 @@ export class StepManager {
   /**
    * The job is being released to the queue (graceful stop): steps that end from now on keep
    * their stored status (`active`, as recovery keeps them), so a new run of the job runs them
-   * again instead of failing on a step stored as cancelled or failed. Their final writes are
-   * kept for `writeSkipped`.
+   * again instead of failing on a step stored as cancelled or failed. Their final statuses are
+   * kept for `takeSkipped`.
    */
   release(): void {
     this.#releasing = true
   }
 
   /**
-   * The released job ends anyway (its handler resolved, or it fails): write the final status
-   * (cancelled or failed) that `release` skipped, so the finished job keeps no active step.
+   * The released job ends anyway (its handler resolved, or it fails): the final statuses
+   * (cancelled or failed) that `release` skipped, to write with the job's completion or
+   * failure (`steps` of `completeJob`/`failJob`), so the finished job keeps no active step and
+   * a job that is not ended keeps its steps unchanged. Empties the list.
    */
-  async writeSkipped(): Promise<void> {
-    await Promise.all(this.#skippedWrites.splice(0).map((write) => write()))
+  takeSkipped(): StepFinalization[] {
+    return this.#skipped.splice(0)
   }
 
   /**
@@ -986,15 +988,22 @@ export class StepManager {
         }
 
         const stepId = step.id
-        const write = isCancelError(error)
-          ? () => this.#stepStore.updateStatus(stepId, STEP_STATUS_CANCELLED)
-          : () =>
-              this.#stepStore.updateStatus(stepId, STEP_STATUS_FAILED, null, serializeError(error))
         if (this.#releasing) {
           // Released job: the step keeps its stored status for the next run.
-          this.#skippedWrites.push(write)
+          this.#skipped.push(
+            isCancelError(error)
+              ? { stepId, status: STEP_STATUS_CANCELLED }
+              : { stepId, status: STEP_STATUS_FAILED, error: serializeError(error) },
+          )
+        } else if (isCancelError(error)) {
+          await this.#stepStore.updateStatus(stepId, STEP_STATUS_CANCELLED)
         } else {
-          await write()
+          await this.#stepStore.updateStatus(
+            stepId,
+            STEP_STATUS_FAILED,
+            null,
+            serializeError(error),
+          )
         }
       }
       throw error

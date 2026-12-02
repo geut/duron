@@ -1,6 +1,11 @@
 import * as z from 'zod/mini'
 
-import { JOB_STATUSES, STEP_STATUSES } from '../constants.js'
+import {
+  JOB_STATUSES,
+  STEP_STATUS_CANCELLED,
+  STEP_STATUS_FAILED,
+  STEP_STATUSES,
+} from '../constants.js'
 
 // ============================================================================
 // Status Enums
@@ -180,11 +185,29 @@ export const FetchOptionsSchema = z.object({
   batch: z.number(),
 })
 
+/**
+ * The final status of an active step of the job, written with the job's completion or
+ * failure (see `CompleteJobOptions.steps`). A step that is no longer active is not changed.
+ */
+export const StepFinalizationSchema = z.object({
+  /** The ID of a step of the job */
+  stepId: z.string(),
+  /** The final status of the step */
+  status: z.enum([STEP_STATUS_CANCELLED, STEP_STATUS_FAILED]),
+  /** The error data of a failed step */
+  error: z.optional(z.any()),
+})
+
 export const CompleteJobOptionsSchema = z.object({
   /** The ID of the job to complete */
   jobId: z.string(),
   /** The job output data */
   output: z.any(),
+  /**
+   * Final statuses of active steps, written in the same transaction as the completion: when
+   * the job is not completed (the guard does not match, or a write fails), no step changes.
+   */
+  steps: z.optional(z.array(StepFinalizationSchema)),
 })
 
 export const FailJobOptionsSchema = z.object({
@@ -192,6 +215,8 @@ export const FailJobOptionsSchema = z.object({
   jobId: z.string(),
   /** The error data */
   error: z.any(),
+  /** Final statuses of active steps, written with the failure (see `CompleteJobOptions`) */
+  steps: z.optional(z.array(StepFinalizationSchema)),
 })
 
 export const CancelJobOptionsSchema = z.object({
@@ -370,6 +395,7 @@ export type JobStepStatusResult = z.infer<typeof JobStepStatusResultSchema>
 export type CreateJobOptions = z.infer<typeof CreateJobOptionsSchema>
 export type RecoverJobsOptions = z.infer<typeof RecoverJobsOptionsSchema>
 export type FetchOptions = z.infer<typeof FetchOptionsSchema>
+export type StepFinalization = z.infer<typeof StepFinalizationSchema>
 export type CompleteJobOptions = z.infer<typeof CompleteJobOptionsSchema>
 export type FailJobOptions = z.infer<typeof FailJobOptionsSchema>
 export type CancelJobOptions = z.infer<typeof CancelJobOptionsSchema>

@@ -10,7 +10,7 @@ import {
 import type { Logger } from 'pino'
 
 import type { Action } from './action.js'
-import type { Adapter } from './adapters/adapter.js'
+import type { Adapter, StepFinalization } from './adapters/adapter.js'
 import {
   ActionCancelError,
   ActionTimeoutError,
@@ -236,9 +236,8 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       }
 
       // A failing job keeps no active step: write the final step statuses that a release
-      // left unwritten (a step timeout that raced with the stop; a no-op otherwise).
-      await this.#stepManager.writeSkipped()
-      await this.#finishFailed(error)
+      // left unwritten (a step timeout that raced with the stop; none otherwise) with it.
+      await this.#finishFailed(error, this.#stepManager.takeSkipped())
       throw error
     } finally {
       this.#clear()
@@ -301,12 +300,13 @@ export class ActionJob<TAction extends Action<any, any, any>> {
   /**
    * End a job that a graceful stop aborted. Waits for its raw handler:
    * - A handler that resolves completes the job normally. The steps that ended after the
-   *   release are first written with the status they would have had without it (see
-   *   `StepManager.writeSkipped`), so no step of the finished job stays active. An output that
-   *   fails validation fails the job: a new run would produce the same result.
+   *   release are written with the status they would have had without it (see
+   *   `StepManager.takeSkipped`), in the completion's transaction, so no step of the finished
+   *   job stays active. An output that fails validation fails the job: a new run would produce
+   *   the same result.
    * - A handler that rejects, or a completion that fails, returns the job to the queue
    *   (`releaseJob`) once its step callbacks settled too. Its steps keep their stored status
-   *   (see `StepManager.release`).
+   *   (see `StepManager.release`): a failed completion wrote none of them.
    * - An explicit `cancel()` cancels the job, also while this waits for a handler or a step
    *   callback that does not settle. A handler or step that awaits `stop()` itself cannot
    *   settle before stop does: that job is cancelled, as before, so that it does not stop the
@@ -326,13 +326,12 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       try {
         if (this.#action.output) output = await validateSchema(this.#action.output, output)
       } catch (error) {
-        await this.#stepManager.writeSkipped()
-        await this.#finishFailed(error)
+        await this.#finishFailed(error, this.#stepManager.takeSkipped())
         throw error
       }
       try {
-        await this.#stepManager.writeSkipped()
-        if (await this.#database.completeJob({ jobId: this.#job.id, output })) {
+        const steps = this.#stepManager.takeSkipped()
+        if (await this.#database.completeJob({ jobId: this.#job.id, output, steps })) {
           this.#logger.debug(
             { jobId: this.#job.id, actionName: this.#action.name },
             '[ActionJob] Action finished executing during stop',
@@ -342,13 +341,11 @@ export class ActionJob<TAction extends Action<any, any, any>> {
           return
         }
       } catch (error) {
-        // Known limit: writeSkipped() may already have stored some steps' statuses (for
-        // example `cancelled`) when completeJob fails. The release below keeps them, so the
-        // job's next run fails on such a step ("Cannot recover a cancelled step") unless its
-        // handler catches that. It needs two faults (a failed completion, then a successful
-        // release); making both one transaction would need an adapter API change.
+        // The skipped step statuses are written in the completion's transaction: none is
+        // stored, so the released job's steps keep their status for the next run (a custom
+        // adapter without `_finishesStepsWithJob` writes them first, see Adapter).
         this.#logger.warn(
-          { error, jobId: this.#job.id, actionName: this.#action.name, stepsWritten: true },
+          { error, jobId: this.#job.id, actionName: this.#action.name },
           '[ActionJob] Job not completed during stop; releasing it',
         )
       }
@@ -402,10 +399,10 @@ export class ActionJob<TAction extends Action<any, any, any>> {
     this.#jobSpan.end()
   }
 
-  async #finishFailed(error: unknown): Promise<void> {
+  async #finishFailed(error: unknown, steps?: StepFinalization[]): Promise<void> {
     const message = isTimeoutError(error) ? '[ActionJob] Job timed out' : '[ActionJob] Job failed'
     this.#logger.error({ jobId: this.#job.id, actionName: this.#action.name }, message)
-    await this.#database.failJob({ jobId: this.#job.id, error: serializeError(error) })
+    await this.#database.failJob({ jobId: this.#job.id, error: serializeError(error), steps })
     this.#jobSpan.setStatus({
       code: SpanStatusCode.ERROR,
       message: error instanceof Error ? error.message : String(error),

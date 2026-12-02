@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 
 import type { PGlite } from '@electric-sql/pglite'
 import { type SQL, sql } from 'drizzle-orm'
+import pino from 'pino'
 import postgres from 'postgres'
 
 import { defineAction } from '../src/action.js'
@@ -1045,14 +1046,13 @@ import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
     })
 
     it('is recognized across two loaded copies of duron, and keeps a plain error shape', () => {
-      // A StopGateError of another module instance: another class with the shared brand.
-      class OtherCopyStopGateError extends Error {
-        get [Symbol.for('duron.stopGate')]() {
-          return true
-        }
-      }
-      const foreign = new OtherCopyStopGateError('Lifecycle is not accepting work')
-      expect(foreign).not.toBeInstanceOf(StopGateError)
+      // A StopGateError of another module instance: another error with the shared brand.
+      const foreign = Object.defineProperty(
+        new Error('Lifecycle is not accepting work'),
+        Symbol.for('duron.stopGate'),
+        { value: true },
+      )
+      expect(foreign).toBeInstanceOf(StopGateError)
       expect(isStopFailure(foreign)).toBe(true)
       expect(isStopFailure(new Error('wrapped', { cause: foreign }))).toBe(true)
       const local = new StopGateError('drained')
@@ -1060,6 +1060,19 @@ import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
       expect(local.gate).toBe('drained')
       // The brand and the gate are not own enumerable fields of a serialized (logged) error.
       expect(Object.keys(local)).toEqual([])
+      expect(new Error('Lifecycle is not accepting work')).not.toBeInstanceOf(StopGateError)
+    })
+
+    it('logs as a plain Error, as before the stop-gate brand', () => {
+      const error = new StopGateError('adapter not accepting')
+      expect(Object.getPrototypeOf(error)).toBe(Error.prototype)
+      expect(error.name).toBe('Error')
+      // The first stack frame is the caller, not the StopGateError constructor.
+      expect(error.stack?.split('\n')[1]).toContain('lifecycle.test.ts')
+      const logged = pino.stdSerializers.err(error)
+      expect(logged.type).toBe('Error')
+      expect(logged.message).toBe('Adapter is not accepting work')
+      expect(Object.keys(logged)).toEqual(['type', 'message', 'stack'])
     })
   })
 }

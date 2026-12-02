@@ -208,8 +208,15 @@ export async function waitForContainer(containerName: string, expectedMessage: s
   return promise
 }
 
+/**
+ * Set by scripts/test-parallel.ts for its test processes after it prepared the container
+ * (`prepareNativeTests`), so each process skips the `docker` checks and the settle sleep.
+ */
+export const CONTAINER_READY_ENV = 'DURON_TEST_CONTAINER_READY'
+
 /** Starts (or reuses) the native test container and waits until it accepts connections. */
 async function ensureContainer() {
+  if (process.env[CONTAINER_READY_ENV] === '1') return
   await createContainer({
     image: TEST_POSTGRES_IMAGE,
     containerName: TEST_POSTGRES_CONTAINER,
@@ -323,12 +330,49 @@ function ensureTemplate(kind: keyof typeof TEMPLATES): Promise<string> {
 }
 
 /**
- * Starts the container and builds both templates, then closes this process's admin
- * connection. The parallel runner calls it once before it starts the test processes.
+ * Drops the templates of other keys (older migrations). Best effort: a template that another
+ * run is building (its advisory lock is held) or copying from is skipped. A run of another key
+ * that loses its template rebuilds it (see `getPostgresConnection`).
+ */
+async function dropStaleTemplates() {
+  const current: string[] = Object.values(TEMPLATES)
+  const rows = await admin()<{ datname: string }[]>`
+    SELECT datname FROM pg_database WHERE starts_with(datname, 'duron_test_tpl_')
+  `
+  const stale = rows.map((row) => row.datname).filter((name) => !current.includes(name))
+  const dropped: string[] = []
+  for (const name of stale) {
+    const session = await admin().reserve()
+    try {
+      const [lock] = await session<{ locked: boolean }[]>`
+        SELECT pg_try_advisory_lock(hashtext(${name})) AS locked
+      `
+      if (!lock?.locked) continue
+      try {
+        await session.unsafe(`ALTER DATABASE "${name}" WITH IS_TEMPLATE false`)
+        await session.unsafe(`DROP DATABASE "${name}"`)
+        dropped.push(name)
+      } catch {
+        // In use by another run; a later run drops it.
+      } finally {
+        await session`SELECT pg_advisory_unlock(hashtext(${name}))`
+      }
+    } finally {
+      session.release()
+    }
+  }
+  if (dropped.length) console.log(`Dropped stale test templates: ${dropped.join(', ')}`)
+}
+
+/**
+ * Starts the container, builds both templates and drops stale ones, then closes this
+ * process's admin connection. The parallel runner calls it once before it starts the test
+ * processes, and sets `DURON_TEST_CONTAINER_READY=1` for them.
  */
 export async function prepareNativeTests() {
   await ensureContainer()
   await ensureTemplate('migrated')
+  await dropStaleTemplates()
   await adminSql?.end({ timeout: 5 })
   adminSql = undefined
 }
@@ -350,7 +394,7 @@ export const getPostgresConnection = async ({
   migrated = false,
 }: PostgresConnectionOptions = {}) => {
   await ensureContainer()
-  const template = await ensureTemplate(migrated ? 'migrated' : 'base')
+  const kind = migrated ? 'migrated' : 'base'
 
   // One name per provisioning call: retries reuse it, so a partly provisioned database is never
   // orphaned under a forgotten name. Nothing is dropped here; a final failure names the database.
@@ -358,11 +402,15 @@ export const getPostgresConnection = async ({
   let createIssued = false
   await pRetry(
     async () => {
+      const template = await ensureTemplate(kind)
       const retry = createIssued
       createIssued = true
       await admin()
         .unsafe(`CREATE DATABASE "${name}" TEMPLATE "${template}"`)
         .catch((error: { code?: string }) => {
+          // The template is gone (3D000 invalid_catalog_name): a run with other migrations
+          // dropped it as stale. Rebuild both templates on the next attempt.
+          if (error.code === '3D000') templatesReady.clear()
           // Only a retry may adopt the database its own earlier attempt created
           // (42P04 duplicate_database).
           if (!retry || error.code !== '42P04') throw error

@@ -1,7 +1,8 @@
 /**
  * Runs the test files of packages/duron in parallel processes.
  *
- *   bun run scripts/test-parallel.ts [--jobs N] [--timeout MS] [--verbose] [file filters...]
+ *   bun run scripts/test-parallel.ts [--jobs N] [--timeout MS] [--file-timeout MS] [--verbose]
+ *     [file filters...]
  *
  * - Each test file runs in its own `bun test --timeout <MS> <file>` process (default timeout
  *   10000 ms). Files without wall-clock budgets run in a pool of N processes (default: half
@@ -11,8 +12,10 @@
  *   output of every failed file is printed again after all files, then a per-file count table
  *   and the totals. Every file's complete output is also kept in the log directory
  *   (`DURON_TEST_LOG_DIR`, default a new temporary directory; its path is printed).
- * - Exit status 1 if a file failed: a non-zero `bun test` exit, a failed test, or no summary
- *   (a crashed process).
+ * - Exit status 1 if a file failed: a non-zero `bun test` exit, a failed test, no summary
+ *   (a crashed process), or the file ran longer than the file timeout (default 300000 ms,
+ *   `--file-timeout` or `DURON_TEST_FILE_TIMEOUT`); a timed-out file is killed and reported
+ *   with its name and its output so far, and the run continues.
  * - Filters select files whose path contains any of them, as with `bun test <filter>`.
  *
  * Environment such as POSTGRES_TEST is passed to every process. With POSTGRES_TEST=true the
@@ -43,6 +46,14 @@ const SERIAL = [
   /^step-abort-settlement/,
   /^wait-lifecycle/,
   /^wait-cadence/,
+  // E5: periodic recovery must have run 100 ms after its 1.5 s interval.
+  /^local-cancellation\.test/,
+  // A 350 ms shared read budget, with 100 ms held.
+  /^wait-context/,
+  // Timers armed within a 20 ms sleep; a 150 ms quiet window inside a ~300 ms cooldown.
+  /^worker-discovery/,
+  // Exact call counts after 30 ms sleeps.
+  /^wait-cohorts/,
 ]
 
 const isSerial = (file: string) => SERIAL.some((re) => re.test(file.replace(/^test\//, '')))
@@ -50,6 +61,7 @@ const isSerial = (file: string) => SERIAL.some((re) => re.test(file.replace(/^te
 interface Options {
   jobs: number
   timeout: number
+  fileTimeout: number
   verbose: boolean
   filters: string[]
 }
@@ -59,6 +71,7 @@ function parseArgs(argv: string[]): Options {
     jobs:
       Number(process.env['DURON_TEST_JOBS']) || Math.max(1, Math.floor(availableParallelism() / 2)),
     timeout: 10_000,
+    fileTimeout: Number(process.env['DURON_TEST_FILE_TIMEOUT']) || 300_000,
     verbose: false,
     filters: [],
   }
@@ -71,6 +84,8 @@ function parseArgs(argv: string[]): Options {
     }
     if (arg === '--jobs' || arg === '-j') options.jobs = value()
     else if (arg.startsWith('--jobs=')) options.jobs = Number(arg.slice(7))
+    else if (arg === '--file-timeout') options.fileTimeout = value()
+    else if (arg.startsWith('--file-timeout=')) options.fileTimeout = Number(arg.slice(15))
     else if (arg === '--timeout') options.timeout = value()
     else if (arg.startsWith('--timeout=')) options.timeout = Number(arg.slice(10))
     else if (arg === '--verbose') options.verbose = true
@@ -79,6 +94,9 @@ function parseArgs(argv: string[]): Options {
   }
   if (!Number.isInteger(options.jobs) || options.jobs < 1) throw new Error('--jobs must be >= 1')
   if (!Number.isInteger(options.timeout) || options.timeout < 1) throw new Error('bad --timeout')
+  if (!Number.isInteger(options.fileTimeout) || options.fileTimeout < 1) {
+    throw new Error('bad --file-timeout')
+  }
   return options
 }
 
@@ -89,6 +107,7 @@ interface Result {
   fail: number
   ms: number
   exitCode: number
+  timedOut: boolean
   ok: boolean
   logFile: string
   output: string
@@ -112,22 +131,62 @@ function loadDurations(): Record<string, number> {
   }
 }
 
-async function runFile(file: string, options: Options, logDir: string): Promise<Result> {
+/**
+ * Reads a stream into text as it arrives. `stop` returns what was read so far: a process that
+ * leaves a child holding the pipe open must not keep the runner waiting.
+ */
+function collect(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  const done = (async () => {
+    try {
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        text += decoder.decode(chunk.value, { stream: true })
+      }
+    } catch {
+      // Cancelled by `stop`.
+    }
+  })()
+  return {
+    async stop() {
+      // After the process exits, give the pipe a moment to drain, then stop reading.
+      await Promise.race([done, Bun.sleep(2_000)])
+      await reader.cancel().catch(() => undefined)
+      return text + decoder.decode()
+    },
+  }
+}
+
+async function runFile(
+  file: string,
+  options: Options,
+  logDir: string,
+  env: Record<string, string | undefined>,
+): Promise<Result> {
   const started = performance.now()
   const proc = Bun.spawn(['bun', 'test', '--timeout', String(options.timeout), `./${file}`], {
     cwd: ROOT,
-    env: { ...process.env, FORCE_COLOR: '0' },
+    env: { ...env, FORCE_COLOR: '0' },
     stdout: 'pipe',
     stderr: 'pipe',
   })
   // bun test reports results on stderr; keep both streams in order of arrival per stream.
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
+  const stdoutText = collect(proc.stdout)
+  const stderrText = collect(proc.stderr)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    proc.kill('SIGKILL')
+  }, options.fileTimeout)
+  const exitCode = await proc.exited
+  clearTimeout(timer)
+  const [stdout, stderr] = await Promise.all([stdoutText.stop(), stderrText.stop()])
   const ms = performance.now() - started
-  const output = stdout + (stdout && stderr ? '\n' : '') + stderr
+  let output = stdout + (stdout && stderr ? '\n' : '') + stderr
+  if (timedOut) {
+    output += `\n[test-parallel] ${file} killed after the file timeout of ${options.fileTimeout} ms`
+  }
   const logFile = join(logDir, `${file.replaceAll('/', '__')}.log`)
   writeFileSync(logFile, output)
   const pass = count(output, 'pass')
@@ -140,8 +199,9 @@ async function runFile(file: string, options: Options, logDir: string): Promise<
     fail: fail ?? 0,
     ms,
     exitCode,
+    timedOut,
     // No summary means the process did not finish its tests (crash, abort).
-    ok: exitCode === 0 && pass !== undefined && fail === 0,
+    ok: !timedOut && exitCode === 0 && pass !== undefined && fail === 0,
     logFile,
     output,
   }
@@ -152,18 +212,25 @@ function report(result: Result, options: Options) {
   console.log(
     `${status} ${result.file.padEnd(44)} ${String(result.pass).padStart(4)} pass ` +
       `${String(result.skip).padStart(3)} skip ${String(result.fail).padStart(3)} fail ` +
-      `${formatMs(result.ms).padStart(7)}${result.ok ? '' : ` (exit ${result.exitCode})`}`,
+      `${formatMs(result.ms).padStart(7)}` +
+      (result.timedOut ? ' (timed out, killed)' : result.ok ? '' : ` (exit ${result.exitCode})`),
   )
   if (options.verbose) console.log(result.output)
 }
 
-async function pool(files: string[], jobs: number, options: Options, logDir: string) {
+async function pool(
+  files: string[],
+  jobs: number,
+  options: Options,
+  logDir: string,
+  env: Record<string, string | undefined>,
+) {
   const queue = [...files]
   const results: Result[] = []
   await Promise.all(
     Array.from({ length: Math.min(jobs, queue.length) }, async () => {
       for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
-        const result = await runFile(file, options, logDir)
+        const result = await runFile(file, options, logDir, env)
         report(result, options)
         results.push(result)
       }
@@ -196,19 +263,21 @@ async function main() {
   const serial = files.filter(isSerial).toSorted((a, b) => weight(b) - weight(a))
 
   const started = performance.now()
+  const env: Record<string, string | undefined> = { ...process.env }
   if (process.env['POSTGRES_TEST'] === 'true') {
     // One container start and template build, instead of a race between the processes.
-    const { prepareNativeTests } = await import('../test/docker.js')
+    const { CONTAINER_READY_ENV, prepareNativeTests } = await import('../test/docker.js')
     await prepareNativeTests()
+    env[CONTAINER_READY_ENV] = '1'
   }
   console.log(
     `Running ${files.length} files: ${parallel.length} in ${options.jobs} parallel processes, ` +
       `then ${serial.length} serially. Logs: ${logDir}`,
   )
-  const results = await pool(parallel, options.jobs, options, logDir)
+  const results = await pool(parallel, options.jobs, options, logDir, env)
   if (serial.length) {
     console.log(`Parallel phase done in ${formatMs(performance.now() - started)}; serial files:`)
-    results.push(...(await pool(serial, 1, options, logDir)))
+    results.push(...(await pool(serial, 1, options, logDir, env)))
   }
   const wall = performance.now() - started
 
@@ -226,7 +295,8 @@ async function main() {
     .toSorted((a, b) => a.file.localeCompare(b.file))
   for (const result of failed) {
     console.log(
-      `\n${'='.repeat(30)} FAILED ${result.file} (exit ${result.exitCode}) ${'='.repeat(30)}`,
+      `\n${'='.repeat(30)} FAILED ${result.file} ` +
+        `(${result.timedOut ? 'timed out' : `exit ${result.exitCode}`}) ${'='.repeat(30)}`,
     )
     console.log(result.output.trimEnd())
   }

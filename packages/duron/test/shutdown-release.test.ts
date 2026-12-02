@@ -452,6 +452,92 @@ for (const { name, create: createStore } of stores) {
       }
     }, 30_000)
 
+    it(`writes no skipped step when the completion during the stop fails, so the released job runs again (${name})`, async () => {
+      const store = await createStore()
+      const inStep = Promise.withResolvers<void>()
+      let run = 0
+      const action = defineAction()({
+        name: 'complete-fails',
+        handler: async (ctx) => {
+          run++
+          await ctx.step('done', async () => ({}))
+          try {
+            await ctx.step('wait', async ({ signal }) => {
+              if (run > 1) return {}
+              inStep.resolve()
+              await new Promise((_, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+              })
+            })
+          } catch (error) {
+            // Only the first run (aborted by the stop) resolves anyway; a step stored as
+            // cancelled must not make the next run land here.
+            if (run > 1) throw error
+          }
+          return { run }
+        },
+      })
+      try {
+        // Inject a failure into the final job write: the archive insert of the completion.
+        const setup = store.adapter()
+        setup.setId('release-setup')
+        await setup.start()
+        await query(setup, sql`CREATE TABLE duron.inject_complete_failure (on_ boolean)`)
+        await query(setup, sql`INSERT INTO duron.inject_complete_failure VALUES (true)`)
+        await query(
+          setup,
+          sql.raw(`CREATE FUNCTION duron.inject_complete_failure() RETURNS trigger AS $$
+            BEGIN
+              IF EXISTS (SELECT 1 FROM duron.inject_complete_failure) THEN
+                RAISE EXCEPTION 'injected completion failure';
+              END IF;
+              RETURN NEW;
+            END $$ LANGUAGE plpgsql`),
+        )
+        await query(
+          setup,
+          sql`CREATE TRIGGER inject_complete_failure BEFORE INSERT ON duron.jobs_archive
+              FOR EACH ROW EXECUTE FUNCTION duron.inject_complete_failure()`,
+        )
+        await setup.stop()
+
+        const worker = client(store.adapter(), { action })
+        await worker.start()
+        const jobId = await worker.runAction('action', {})
+        await worker.fetch()
+        await inStep.promise
+        expect(await worker.stop()).toBe(true)
+        // The completion failed: the job is released and its steps keep their stored status.
+        expect(await inspect(store, jobId)).toEqual({
+          job: 'created',
+          steps: { done: 'completed', wait: 'active' },
+        })
+
+        const reset = store.adapter()
+        reset.setId('release-setup')
+        await reset.start()
+        await query(reset, sql`DELETE FROM duron.inject_complete_failure`)
+        await reset.stop()
+
+        const next = client(store.adapter(), { action })
+        await next.start()
+        try {
+          expect((await next.fetch()).map((job) => job.id)).toEqual([jobId])
+          const result = await next.waitForJob(jobId, { timeout: 5_000 })
+          expect(result?.status).toBe('completed')
+          expect(result?.output).toEqual({ run: 2 })
+        } finally {
+          await next.stop()
+        }
+        expect((await inspect(store, jobId)).steps).toEqual({
+          done: 'completed',
+          wait: 'completed',
+        })
+      } finally {
+        await store.close()
+      }
+    }, 30_000)
+
     it(`cancels a job that is cancelled during the stop while its handler never settles (${name})`, async () => {
       const store = await createStore()
       const started = { stuck: false, canceller: false }

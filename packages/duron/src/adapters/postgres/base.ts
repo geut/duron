@@ -60,6 +60,7 @@ import {
   type RecoverJobsOptions,
   type ReleaseJobOptions,
   type RetryJobOptions,
+  type StepFinalization,
   type TimeTravelJobOptions,
 } from '../adapter.js'
 
@@ -677,12 +678,43 @@ export abstract class PostgresBaseAdapter<
     `
   }
 
+  /** `_completeJob` and `_failJob` write `options.steps` in their transaction. */
+  protected override get _finishesStepsWithJob(): boolean {
+    return true
+  }
+
+  /**
+   * Write the final statuses of active steps of a job (see `StepFinalization`), inside the
+   * transaction that ends the job. Callers must already hold the job row lock (job row
+   * before steps, as elsewhere). A step that is no longer active is not changed.
+   */
+  async #finalizeSteps(
+    tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+    jobId: string,
+    steps: StepFinalization[] | undefined,
+  ): Promise<void> {
+    const table = this.tables.jobStepsActiveTable
+    for (const { stepId, status, error } of steps ?? []) {
+      await tx
+        .update(table)
+        .set({
+          status,
+          ...(status === STEP_STATUS_FAILED ? { error } : {}),
+          finished_at: sql`now()`,
+          updated_at: sql`now()`,
+        })
+        .where(
+          and(eq(table.id, stepId), eq(table.job_id, jobId), eq(table.status, STEP_STATUS_ACTIVE)),
+        )
+    }
+  }
+
   /**
    * Internal method to mark a job as completed.
    *
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
-  protected async _completeJob({ jobId, output }: CompleteJobOptions) {
+  protected async _completeJob({ jobId, output, steps }: CompleteJobOptions) {
     return this._transaction(async (tx) => {
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
@@ -702,13 +734,16 @@ export abstract class PostgresBaseAdapter<
         return false
       }
 
-      // 2. Insert job into archive FIRST (required for FK constraints)
+      // 2. Final statuses of active steps, in this transaction (after the job row lock)
+      await this.#finalizeSteps(tx, jobId, steps)
+
+      // 3. Insert job into archive FIRST (required for FK constraints)
       await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_COMPLETED, { output }))
 
-      // 3. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
+      // 4. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
       await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
-      // 4. Delete job from active (cascade deletes steps)
+      // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
 
       return true
@@ -720,7 +755,7 @@ export abstract class PostgresBaseAdapter<
    *
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
-  protected async _failJob({ jobId, error }: FailJobOptions) {
+  protected async _failJob({ jobId, error, steps }: FailJobOptions) {
     return this._transaction(async (tx) => {
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
@@ -739,13 +774,16 @@ export abstract class PostgresBaseAdapter<
         return false
       }
 
-      // 2. Insert job into archive FIRST (required for FK constraints)
+      // 2. Final statuses of active steps, in this transaction (after the job row lock)
+      await this.#finalizeSteps(tx, jobId, steps)
+
+      // 3. Insert job into archive FIRST (required for FK constraints)
       await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_FAILED, { error }))
 
-      // 3. Archive steps using INSERT ... SELECT
+      // 4. Archive steps using INSERT ... SELECT
       await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
-      // 4. Delete job from active (cascade deletes steps)
+      // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
 
       return true

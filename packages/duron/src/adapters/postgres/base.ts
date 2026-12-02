@@ -89,9 +89,25 @@ function jsonParam(value: unknown, column: PgColumn): SQL {
  * How long a claim waits for the claim lock (SQLSTATE 55P03 after it). A claim holds the lock
  * for one claim statement and its COMMIT: a few ms, about 60 ms at a 50,000-job backlog. So
  * 1 s covers a queue of more than 15 such claims ahead of it, while a holder that does not
- * finish (a stuck connection) costs a claim at most 1 s, well within the 5 s stop budgets.
+ * finish costs each waiting claim at most 1 s, well within the 5 s stop budgets. The holder
+ * itself is ended by {@link CLAIM_IDLE_TIMEOUT}.
  */
 const CLAIM_LOCK_TIMEOUT = '1s'
+
+/**
+ * How long the claim transaction may stay idle between its statements before the server ends
+ * its session (`idle_in_transaction_session_timeout`, SQLSTATE 25P03). The claim rolls back,
+ * so nothing is claimed, and the claim lock is free again. Without it, a worker that stops
+ * between LOCK and COMMIT (process paused, VM suspended, network lost) keeps the lock until
+ * TCP keepalive ends its session (about 2 h by default), and every claim on the schema returns
+ * no jobs until then. The timer runs only while the server waits for the client's next
+ * statement, not while a statement runs or waits for a lock. A normal claim is idle for three
+ * round trips (after SET, after LOCK, and before COMMIT) of well under 100 ms, so 5 s is
+ * never reached unless the client stalls for seconds (for example an event loop blocked by
+ * synchronous work in the same process). Such a claim fails with a connection error instead
+ * of claiming late. 5 s bounds a fleet-wide stall to the order of the stop budgets.
+ */
+const CLAIM_IDLE_TIMEOUT = '5s'
 
 /** Retries of a claim after a serialization failure (SQLSTATE 40001). */
 const CLAIM_CONFLICT_RETRIES = 5
@@ -1403,9 +1419,12 @@ export abstract class PostgresBaseAdapter<
    * claim committed and sees its jobs, so built-in claims do not conflict with each other
    * (concurrent claims used to abort each other with 40001). A claim waits at most
    * {@link CLAIM_LOCK_TIMEOUT} for any lock in its transaction (`SET LOCAL lock_timeout`);
-   * after it (SQLSTATE 55P03, for example while another claim's connection is stuck) the
-   * transaction rolls back and the fetch returns no jobs, logged at debug level, without a
-   * retry: an ordinary empty claim for the caller, not a failure.
+   * after it (SQLSTATE 55P03, for example while another claim's connection is stuck, or while
+   * DDL locks a job table) the transaction rolls back and the fetch returns no jobs, logged at
+   * debug level, without a retry: an ordinary empty claim for the caller, not a failure. The
+   * claim transaction also sets `idle_in_transaction_session_timeout`
+   * ({@link CLAIM_IDLE_TIMEOUT}), so the server ends a claim session that stalls with the
+   * claim lock held, and the other claims continue.
    *
    * A serialization failure (SQLSTATE 40001, from the claim statement or COMMIT) always
    * rolls the whole transaction back, so the claim is retried up to
@@ -1429,7 +1448,7 @@ export abstract class PostgresBaseAdapter<
         if (lockTimeout) {
           this.logger?.debug(
             { err: lockTimeout, timeout: CLAIM_LOCK_TIMEOUT },
-            'Claim lock not available (SQLSTATE 55P03): no jobs claimed',
+            'A lock of the claim transaction was not available in time (SQLSTATE 55P03): no jobs claimed',
           )
           return []
         }
@@ -1465,16 +1484,33 @@ export abstract class PostgresBaseAdapter<
     })
   }
 
+  /**
+   * The claim transaction's `idle_in_transaction_session_timeout` ({@link CLAIM_IDLE_TIMEOUT}),
+   * or `undefined` to not set it (PGlite: one in-process session, so no other claim can wait
+   * for a stalled one, and the timeout would end its only session).
+   */
+  protected _claimIdleTimeout(): string | undefined {
+    return CLAIM_IDLE_TIMEOUT
+  }
+
   /** One claim attempt in its own SERIALIZABLE transaction, after the claim lock. */
   private async _claim(batch: number): Promise<Job[]> {
     let claim: Promise<Job[]> | undefined
     try {
       return await this.db.transaction(
         (tx) => {
-          // Neither statement takes a snapshot: the claim statement's snapshot begins after
-          // the lock is granted.
+          // No statement before the claim statement takes a snapshot: its snapshot begins
+          // after the lock is granted. Both settings are LOCAL to this transaction.
+          const idleTimeout = this._claimIdleTimeout()
           claim = tx
             .execute(sql.raw(`SET LOCAL lock_timeout = '${CLAIM_LOCK_TIMEOUT}'`))
+            .then(() =>
+              idleTimeout
+                ? tx.execute(
+                    sql.raw(`SET LOCAL idle_in_transaction_session_timeout = '${idleTimeout}'`),
+                  )
+                : undefined,
+            )
             .then(() => tx.execute(sql`LOCK TABLE ${this.tables.claimLockTable} IN EXCLUSIVE MODE`))
             .then(() => tx.execute<Job>(this._claimQuery(batch)))
             .then((rows) => this._map(rows))

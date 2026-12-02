@@ -64,7 +64,7 @@ function driverOf(adapter: PostgresAdapter): postgres.Sql {
 async function withholdReplyFrom(
   relay: PruneRelay,
   adapter: PostgresAdapter,
-  command: 'BEGIN' | 'COMMIT' | 'ROLLBACK',
+  command: 'BEGIN' | 'COMMIT' | 'ROLLBACK' | 'LOCK TABLE',
 ): Promise<number> {
   const pid = Number((await driverOf(adapter)`SELECT pg_backend_pid() AS pid`)[0]!['pid'])
   let withholding = false
@@ -991,7 +991,9 @@ suite('Native PostgreSQL claim admission', () => {
       expect(waited).toBeLessThan(3_000)
       expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
       expect(entries.filter((entry) => /claim conflict/.test(entry['msg']))).toEqual([])
-      const timeouts = entries.filter((entry) => /Claim lock not available/.test(entry['msg']))
+      const timeouts = entries.filter((entry) =>
+        /lock of the claim transaction was not available/.test(entry['msg']),
+      )
       expect(timeouts.map((entry) => [entry['level'], entry['err']['code']])).toEqual([
         [20, '55P03'],
       ])
@@ -1006,6 +1008,64 @@ suite('Native PostgreSQL claim admission', () => {
       unlock.resolve()
       await holding?.catch(() => undefined)
       await holder.end({ timeout: 5 })
+      await db.cleanup()
+    }
+  }, 30_000)
+
+  it('ends a claim session that stalls with the claim lock held, so other claims continue', async () => {
+    const db = await claimDatabase()
+    const relay = new PruneRelay()
+    const stalledAdapter = db.adapter('claim-a', 1, relay.port)
+    // One session, so SHOW below reads the session that ran the claims.
+    const b = db.adapter('claim-b', 1)
+    let stalled: Promise<Settled<unknown>> | undefined
+    try {
+      await stalledAdapter.start()
+      await b.start()
+      const [id] = await createJobs(b, 1, 1)
+      // A stalled claimant (paused process, lost network): the server grants claim-a the
+      // claim lock, but claim-a never gets the reply, so it never sends its claim statement
+      // or COMMIT.
+      const pid = await withholdReplyFrom(relay, stalledAdapter, 'LOCK TABLE')
+      stalled = observe(stalledAdapter.fetch({ batch: 1 }))
+      await eventually(async () => {
+        const [row] = await db.admin`SELECT state FROM pg_stat_activity WHERE pid = ${pid}`
+        return row?.['state'] === 'idle in transaction'
+      })
+      const locked = performance.now()
+      // Each claim waits 1 s for the lock (lock_timeout) and returns empty, until the server
+      // ends the stalled session (idle_in_transaction_session_timeout 5 s) and frees the lock.
+      let empty = 0
+      let claimed: Array<{ id: string }> = []
+      while (claimed.length === 0) {
+        if (performance.now() - locked > 10_000) throw new Error('The claim lock stayed held')
+        claimed = await b.fetch({ batch: 1 })
+        if (claimed.length === 0) empty++
+      }
+      const waited = performance.now() - locked
+      expect(claimed.map((job) => job.id)).toEqual([id!])
+      expect(empty).toBeGreaterThanOrEqual(3)
+      expect(waited).toBeGreaterThanOrEqual(4_500)
+      expect(waited).toBeLessThan(7_000)
+      // The server ended the stalled session with SQLSTATE 25P03 (the frame never reached
+      // claim-a); its fetch fails with the closed connection and claimed nothing.
+      await eventually(() =>
+        relay.held.some(({ frame }) => frame[0] === 0x45 && frame.includes('25P03')),
+      )
+      expect(rejection(await stalled)).toBeDefined()
+      expect(await db.activeCount()).toBe(1)
+      // Both settings are LOCAL to the claim transactions: the session keeps its defaults.
+      const [settings] = await driverOf(b)`
+        SELECT current_setting('lock_timeout') AS lock,
+          current_setting('idle_in_transaction_session_timeout') AS idle`
+      expect(settings).toEqual({ lock: '0', idle: '0' })
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
+      relay.flush()
+      await relay.close()
+      await stalled
       await db.cleanup()
     }
   }, 30_000)

@@ -191,6 +191,8 @@ await new Promise(() => {})
       let deleteDb: () => Promise<void>
       let workerProcess: import('bun').Subprocess | null = null
       const clientsToStop: Client<any, any>[] = []
+      // Temp directories of the worker scripts; afterEach deletes them, also when a test fails.
+      const workerDirs: string[] = []
 
       beforeEach(
         async () => {
@@ -217,8 +219,13 @@ await new Promise(() => {})
       afterEach(async () => {
         // Kill worker if still running
         if (workerProcess) {
-          workerProcess.kill()
+          workerProcess.kill(9)
+          await workerProcess.exited
           workerProcess = null
+        }
+
+        for (const dir of workerDirs.splice(0)) {
+          await rm(dir, { recursive: true, force: true })
         }
 
         // Stop all clients
@@ -241,9 +248,10 @@ await new Promise(() => {})
        * Returns a promise that resolves when the worker is ready.
        */
       async function spawnWorker(workerId: string): Promise<import('bun').Subprocess> {
-        const timestamp = Date.now()
-        const tempScriptPath = `/tmp/duron-worker-${workerId}-${timestamp}.ts`
-        const readyFilePath = `/tmp/duron-worker-${workerId}-${timestamp}.ready`
+        const dir = await mkdtemp(join(tmpdir(), 'duron-worker-'))
+        workerDirs.push(dir)
+        const tempScriptPath = join(dir, `${workerId}.ts`)
+        const readyFilePath = join(dir, `${workerId}.ready`)
 
         const scriptContent = createWorkerScript(connectionUrl, workerId, readyFilePath)
 
@@ -263,27 +271,15 @@ await new Promise(() => {})
 
         while (Date.now() - startTime < timeout) {
           const readyFile = Bun.file(readyFilePath)
-          if (await readyFile.exists()) {
-            // Cleanup ready file
-            await Bun.$`rm -f ${readyFilePath}`.quiet()
-            break
-          }
+          if (await readyFile.exists()) break
           await new Promise((resolve) => setTimeout(resolve, 100))
         }
 
         if (Date.now() - startTime >= timeout) {
           proc.kill()
+          await proc.exited
           throw new Error('Worker startup timeout')
         }
-
-        // Schedule cleanup of temp script file
-        setTimeout(async () => {
-          try {
-            await Bun.$`rm -f ${tempScriptPath}`.quiet()
-          } catch {
-            // Ignore cleanup errors
-          }
-        }, 5000)
 
         return proc
       }

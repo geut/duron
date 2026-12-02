@@ -37,7 +37,8 @@ for (const factory of [
 ]) {
   describe(`Lifecycle SQL with ${factory.name}`, () => {
     it('gates imported migration continuations after startup settlement expires', async () => {
-      const instance = await factory.create()
+      // Fresh: holds a migration statement and checks that the tables do not exist yet.
+      const instance = await factory.create({ fresh: true })
       const adapter = instance.adapter as SqlProbe
       adapter.setId('migration-cutoff')
       // The phase waits its whole budget: a short one keeps the test fast.

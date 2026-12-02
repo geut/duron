@@ -27,6 +27,6 @@
     "isolatedModules": true,
     "types": ["bun"]
   },
-  "include": ["src/**/*", "test/**/*", "drizzle.config.ts"],
+  "include": ["src/**/*", "test/**/*", "scripts/**/*", "drizzle.config.ts"],
   "exclude": ["**/dist/**", "**/node_modules/**"]
 }

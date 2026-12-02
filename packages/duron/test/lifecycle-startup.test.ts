@@ -42,7 +42,8 @@ for (const factory of [
       'recovery',
     ] as const) {
       it(`automatically cleans ${stage} failure with native resource proof`, async () => {
-        const instance = await factory.create()
+        // Fresh: the migration stage observes migration SQL and the tables before they exist.
+        const instance = await factory.create({ fresh: true })
         const adapter = instance.adapter as StartupProbe
         const client = new Client({
           id: `failure-${stage}`,

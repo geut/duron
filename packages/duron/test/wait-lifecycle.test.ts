@@ -38,14 +38,17 @@ for (const factory of [
       }
     }, 20_000)
 
+    // A drain budget between the two read budgets: neither read budget bounds the drain.
+    const DRAIN = 500
     for (const waitReadTimeout of [40, 15_000]) {
-      it(`retains the shared five-second drain with a ${waitReadTimeout}ms read budget`, async () => {
+      it(`retains the shared drain budget (shutdownTimeout ${DRAIN} ms) with a ${waitReadTimeout}ms read budget`, async () => {
         const instance = await factory.create()
         const adapter = instance.adapter
         const client = new Client({
           database: adapter,
           syncPattern: false,
           waitReadTimeout,
+          shutdownTimeout: DRAIN,
           logger: 'silent',
         })
         const status = adapter.getJobStatus.bind(adapter)
@@ -77,9 +80,11 @@ for (const factory of [
           expect(error).toBeInstanceOf(Error)
           const messages =
             error instanceof AggregateError ? error.errors.map(String).join(' ') : String(error)
-          expect(messages).toContain('admitted-work drain exceeded five seconds')
-          expect(performance.now() - started).toBeGreaterThanOrEqual(4_900)
-          expect(performance.now() - started).toBeLessThan(7_000)
+          expect(messages).toContain(
+            `admitted-work drain exceeded the shutdown timeout (${DRAIN} ms)`,
+          )
+          expect(performance.now() - started).toBeGreaterThanOrEqual(DRAIN - 100)
+          expect(performance.now() - started).toBeLessThan(DRAIN + 2_000)
           release.resolve()
           await done.promise
           await Bun.sleep(10)

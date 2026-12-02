@@ -343,6 +343,7 @@ export class StepManager {
   #stepSpans = new Map<string, Span>()
   // Store the job span for creating step spans
   #jobSpan!: Span
+  #releasing = false
   // Factory function to create run functions with the correct parent step ID and abort signal
   #runFnFactory:
     | ((parentStepId: string | null, abortSignal: AbortSignal) => StepHandlerContext['run'])
@@ -398,6 +399,15 @@ export class StepManager {
    * Set the job span for this step manager.
    * Called from ActionJob after the job span is created.
    */
+  /**
+   * The job is being released to the queue (graceful stop): steps that end from now on keep
+   * their stored status (as recovery keeps them), so a new run of the job runs them again
+   * instead of failing on a step stored as cancelled or failed.
+   */
+  release(): void {
+    this.#releasing = true
+  }
+
   setJobSpan(span: Span): void {
     this.#jobSpan = span
   }
@@ -925,7 +935,9 @@ export class StepManager {
           this.#stepSpans.delete(step.id)
         }
 
-        if (isCancelError(error)) {
+        if (this.#releasing) {
+          // Released job: the step keeps its stored status for the next run.
+        } else if (isCancelError(error)) {
           await this.#stepStore.updateStatus(step.id, 'cancelled')
         } else {
           await this.#stepStore.updateStatus(

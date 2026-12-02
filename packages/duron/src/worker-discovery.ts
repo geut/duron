@@ -28,9 +28,12 @@ type DiscoveryRequest = AutomaticRequest | ManualRequest
 /** One actual Adapter.fetch result, bound to that call by the claim function. */
 export interface ClaimedBatch {
   jobs: Job[]
-  /** Queue a claimed job locally; resolves (never rejects) at its actual local settlement. */
+  /**
+   * Queue a claimed job locally; resolves (never rejects) at its actual local settlement.
+   * After the stop gate it starts no handler and returns the job to the queue instead.
+   */
   dispatch: (job: Job) => Promise<void>
-  /** Called once every returned job was dispatched or dropped after the gate. */
+  /** Called once every returned job was dispatched. */
   release: () => void
 }
 
@@ -335,8 +338,11 @@ export class WorkerDiscovery {
         this.#uncovered = got < request.demand && (got > 0 || Number.isFinite(request.demand))
       }
       try {
-        if (!this.#stopped && this.#options.lifecycle.accepting) {
-          for (const job of claimed.jobs) this.#track(claimed.dispatch(job), wake)
+        const open = !this.#stopped && this.#options.lifecycle.accepting
+        for (const job of claimed.jobs) {
+          // After the stop gate, dispatch starts no handler: it returns the job to the queue.
+          const settlement = claimed.dispatch(job)
+          if (open) this.#track(settlement, wake)
         }
       } finally {
         claimed.release()

@@ -3,8 +3,12 @@ import { describe, expect, it } from 'bun:test'
 import type { SQL } from 'drizzle-orm'
 
 import type { Job } from '../src/adapters/adapter.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
+
+/** Shutdown budget of the tests that wait for a phase to time out. */
+const BUDGET = 300
 
 type Row = Record<string, unknown>
 type SqlProbe = Adapter & {
@@ -36,6 +40,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as SqlProbe
       adapter.setId('migration-cutoff')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const close = adapter._close.bind(adapter)
@@ -98,6 +104,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as SqlProbe
       adapter.setId('sql-read-cutoff')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const close = adapter._close.bind(adapter)
@@ -148,6 +156,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as SqlProbe
       adapter.setId('sql-transaction-cutoff')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const close = adapter._close.bind(adapter)

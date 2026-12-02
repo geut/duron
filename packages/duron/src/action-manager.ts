@@ -73,7 +73,11 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       this.#unstarted.delete(entry)
       let settlement: (() => Promise<void>) | undefined
       try {
-        if (this.#stopped || !lifecycleFor(this.#database).accepting) return
+        if (this.#stopped || !lifecycleFor(this.#database).accepting) {
+          // Stop began before this claimed job started: return it to the queue.
+          settlement = () => this.#releaseUnstarted(entry.job.id)
+          return
+        }
         // A root context: the queue can start this job from another job's settlement.
         await lifecycleFor(this.#database).run(
           () =>
@@ -128,11 +132,12 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   }
 
   /**
-   * Cancel all active jobs.
+   * Graceful stop of all active jobs: abort their handlers and return the jobs that do not
+   * complete to the queue (see ActionJob.release).
    */
-  abortAll(): void {
+  releaseAll(): void {
     for (const actionJob of this.#activeJobs.values()) {
-      actionJob.cancel()
+      actionJob.release()
     }
   }
 
@@ -157,12 +162,13 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     }
 
     this.#stopped = true
-    this.abortAll()
+    this.releaseAll()
     const drained = this.#queue.killAndDrain()
-    // Killed queue entries never start a handler; their local accounting settles now, or once
-    // the cancellation writes of a suppressed entry settle. Killed push promises never settle.
+    // Killed queue entries never start a handler: they are returned to the queue. Their local
+    // accounting settles once that write and the cancellation writes of a suppressed entry
+    // settle. Killed push promises never settle.
     for (const entry of this.#unstarted) {
-      entry.settle(this.#cancellation.consumeQueued(entry.job.id))
+      entry.settle(this.#releaseUnstarted(entry.job.id))
     }
     this.#unstarted.clear()
     await drained
@@ -174,6 +180,22 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   // ============================================================================
   // Private Methods
   // ============================================================================
+
+  /**
+   * A claimed job that will not start because stop began: return it to the queue, and settle
+   * its queued state and any cancellation flag. A job with a pending explicit cancellation is
+   * left to that cancellation. Never rejects.
+   */
+  #releaseUnstarted(jobId: string): Promise<void> {
+    if (this.#cancellation.cancelling(jobId)) return this.#cancellation.consumeQueued(jobId)
+    const released = this.#database.releaseJob({ jobId }).then(
+      () => undefined,
+      (error: unknown) => {
+        this.#logger.warn({ error, jobId }, `[ActionManager] Could not release job ${jobId}`)
+      },
+    )
+    return Promise.all([released, this.#cancellation.consumeQueued(jobId)]).then(() => undefined)
+  }
 
   /**
    * Execute a job by creating an ActionJob and running it.

@@ -219,6 +219,16 @@ Recovery checks for:
 }
 ```
 
+### `shutdownTimeout`
+
+**Optional.** Budget in milliseconds of each phase of [`stop()`](#stop): settling a startup that is still running, draining admitted work (running handlers and steps, their final writes, and the release of the jobs that did not finish), database cleanup, and closing the adapter's connections. A phase that exceeds it makes `stop()` reject. It applies to this Client's adapter. An integer from `1` to `2147483647`; other values make the constructor throw. Defaults to `5000` (5 seconds).
+
+```ts
+{
+  shutdownTimeout: 10_000, // give running jobs up to 10 seconds to finish or release
+}
+```
+
 ### `logger`
 
 **Optional.** Logger instance or log level. Defaults to `'error'`.
@@ -269,13 +279,27 @@ await client.start()
 
 ### `stop()`
 
-Stop the Duron instance. Stops worker discovery, aborts all running jobs, waits for queues to drain, and stops the database.
+Stop the Duron instance. Stops worker discovery, aborts all running jobs, returns the jobs that did not finish to the queue, waits for that work to drain, and stops the database.
 
 ```ts
 await client.stop()
 ```
 
-`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. Like every running job, the calling job is aborted and ends `cancelled`. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it. The exclusion covers only the calling handler or step and the steps that enclose it. It never covers a sibling step, and it never crosses a job boundary: when job A enqueues job B and B calls `stop()`, the drain still waits for A's handler.
+A graceful stop releases unfinished jobs instead of cancelling them:
+
+- Each running handler is aborted: its steps' `signal` aborts with an `ActionCancelError`. Once the handler settles, a handler that still resolves completes its job normally (its output is validated). A handler that rejects, for example because a step honored the abort, returns its job to the queue.
+- Claimed jobs that have not started (queued behind `actionConcurrencyLimit`, or claimed while the stop began) are returned to the queue too.
+- A returned job is `created` again, without an owner, start or expiry, and a `job-available` notification is sent, so any worker can claim it. Its steps are kept, as [recovery](/docs/multi-worker#job-recovery) keeps them: the next run reuses completed steps and runs again the steps that were running or waiting for a retry, whose retry count starts again at 0. Jobs have no attempt counter, so a release does not count as a failed attempt.
+- An explicit `cancelJob()` still cancels: a job cancelled before or during the stop ends `cancelled`, not released.
+- The drain waits for the handlers within [`shutdownTimeout`](#shutdowntimeout). A handler that does not settle in time is not released: the stop rejects, the job stays `active`, and recovery requeues it once this Client's liveness is gone (another worker's periodic recovery, or this `id`'s next startup).
+
+<Callout type="warn">
+  Breaking change: before, `stop()` cancelled every running job, and its queued jobs stayed claimed
+  until recovery. Now they return to the queue and run again on a worker. Make handlers idempotent
+  across a restart, or call `cancelJob()` before `stop()` for jobs that must not run again.
+</Callout>
+
+`stop()` can also be called, and awaited, from inside a handler or a step (for example a job that shuts its worker down). The drain then does not wait for that handler or step, which is waiting for `stop()` itself; it still waits for everything else, including the calling job's own abort and cancellation write. The calling job is aborted and ends `cancelled`, not released, so it does not stop the next worker that would claim it. Code that runs in it after `stop()` resolves cannot issue database calls. The exclusion follows the handler's async context, not the `await`: a `stop()` started from a timer, callback or fire-and-forget task that a running handler or step created also excludes that handler or step from the drain, even if nothing awaits `stop()`. To stop and still wait for a handler, call `stop()` from outside it. The exclusion covers only the calling handler or step and the steps that enclose it. It never covers a sibling step, and it never crosses a job boundary: when job A enqueues job B and B calls `stop()`, the drain still waits for A's handler.
 
 ## Job Methods
 
@@ -302,7 +326,7 @@ const jobId = await client.runAction('sendEmail', {
 
 Manually fetch and process jobs from the database.
 
-Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`. If the Client did not start (`start()` resolved `false`, for example because a custom adapter's `start()` declined), the call rejects instead of waiting. Direct `client.database.fetch()` calls are outside this coordination.
+Each call keeps its own batch and returns the jobs it actually claimed, after its claim (not after the handlers finish). Calls are served one at a time together with automatic discovery, in arrival order, so a call can wait behind a running discovery, a due recovery (see `recoverJobsInterval`) or a failure cooldown. A failed call rejects with the original error and is not retried. Calls still waiting when `stop()` begins reject; a call whose claim was already issued returns its jobs, but no handler starts after `stop()`: those jobs are returned to the queue. If the Client did not start (`start()` resolved `false`, for example because a custom adapter's `start()` declined), the call rejects instead of waiting. Direct `client.database.fetch()` calls are outside this coordination.
 
 ```ts
 const jobs = await client.fetch({
@@ -679,7 +703,7 @@ controller.abort()
 - Each periodic pass considers at most ten IDs in round-robin order. Initial/hint checks share a four-actual-chain limit and one chain per ID. No waits means no periodic wait timer. These are work bounds, not completion or query-rate guarantees.
 - Expired results are discarded. Caller cancellation and read-observer expiry do **not** cancel SQL or release actual capacity. Four unresolved chains can block all further checks, including queued initial reads.
 - Retained results must remain readable long enough to be observed. Pruned output cannot be reconstructed; there is no stronger SQL snapshot or execution-generation guarantee.
-- Stop settles pending waits locally and drains actual reads/transaction cleanup under the existing shared five-second drain budget. `waitReadTimeout` does not extend or reset any lifecycle phase.
+- Stop settles pending waits locally and drains actual reads/transaction cleanup under the shared drain budget (`shutdownTimeout`, 5 seconds by default). `waitReadTimeout` does not extend or reset any lifecycle phase.
 
 ### `getActions()`
 

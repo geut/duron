@@ -4,8 +4,12 @@ import pino from 'pino'
 import postgres, { type ReservedSql, type Sql } from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { getPostgresConnection } from './docker.js'
+
+/** Shutdown budget of the tests that wait for a phase to time out. */
+const BUDGET = 300
 
 // postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
 // Promise, which is enough because PostgresPruneLock only awaits the reservation.
@@ -448,6 +452,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       pruneArchive: { olderThan: '1d', intervalMs: 20 },
     })
     adapter.setId('shared-fault-close-deadline')
+    // The early close budget runs out while stop waits: a short one keeps the test fast.
+    lifecycleFor(adapter).shutdownTimeout = 1_000
     adapter.instrument = (client) => {
       const reserve = client.reserve.bind(client)
       ;(client as ReserveStub).reserve = async () => {
@@ -477,14 +483,15 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(await adapter.start()).toBe(true)
       await eventually(async () => expect(endStarted).toBeGreaterThan(0))
       await adapter.heartbeat()
-      await Bun.sleep(2_000)
+      // Stop begins well inside the early close's budget, which it must not restart.
+      await Bun.sleep(400)
       const stopping = adapter.stop()
       const duplicate = adapter.stop()
       const outcomes = await Promise.allSettled([stopping, duplicate])
       expect(outcomes[0]?.status).toBe('rejected')
       expect(outcomes[1]?.status).toBe('rejected')
-      expect(performance.now() - endStarted).toBeGreaterThanOrEqual(4_900)
-      expect(performance.now() - endStarted).toBeLessThan(6_500)
+      expect(performance.now() - endStarted).toBeGreaterThanOrEqual(950)
+      expect(performance.now() - endStarted).toBeLessThan(1_350)
       expect(endCalls).toBe(1)
       expect(returnCalls).toBe(0)
       const sessions = await observer`
@@ -532,6 +539,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       pruneArchive: { olderThan: '1d', intervalMs: 60_000 },
     })
     adapter.setId('pending-return-ack')
+    // The phase waits its whole budget: a short one keeps the test fast.
+    lifecycleFor(adapter).shutdownTimeout = BUDGET
     adapter.instrument = (client) => {
       const end = client.end.bind(client)
       const reserve = client.reserve.bind(client)
@@ -558,7 +567,9 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await eventually(async () => {
         expect((await adapter.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date)
       })
-      await expect(adapter.stop()).rejects.toThrow('database cleanup exceeded five seconds')
+      await expect(adapter.stop()).rejects.toThrow(
+        `database cleanup exceeded the shutdown timeout (${BUDGET} ms)`,
+      )
       expect(returnCalls).toBe(1)
       expect(closeCalls).toBe(1)
       await eventually(async () => {

@@ -59,6 +59,7 @@ import {
   type JobStepStatusResult,
   type PruneArchiveOptions,
   type RecoverJobsOptions,
+  type ReleaseJobOptions,
   type RetryJobOptions,
   type TimeTravelJobOptions,
 } from '../adapter.js'
@@ -89,7 +90,7 @@ function jsonParam(value: unknown, column: PgColumn): SQL {
  * How long a claim waits for the claim lock (SQLSTATE 55P03 after it). A claim holds the lock
  * for one claim statement and its COMMIT: a few ms, about 60 ms at a 50,000-job backlog. So
  * 1 s covers a queue of more than 15 such claims ahead of it, while a holder that does not
- * finish costs each waiting claim at most 1 s, well within the 5 s stop budgets. The holder
+ * finish costs each waiting claim at most 1 s, well within the default 5 s stop budgets. The holder
  * itself is ended by {@link CLAIM_IDLE_TIMEOUT}.
  */
 const CLAIM_LOCK_TIMEOUT = '1s'
@@ -105,7 +106,7 @@ const CLAIM_LOCK_TIMEOUT = '1s'
  * round trips (after SET, after LOCK, and before COMMIT) of well under 100 ms, so 5 s is
  * never reached unless the client stalls for seconds (for example an event loop blocked by
  * synchronous work in the same process). Such a claim fails with a connection error instead
- * of claiming late. 5 s bounds a fleet-wide stall to the order of the stop budgets.
+ * of claiming late. 5 s bounds a fleet-wide stall to the order of the default stop budgets.
  */
 const CLAIM_IDLE_TIMEOUT = '5s'
 
@@ -1001,6 +1002,37 @@ export abstract class PostgresBaseAdapter<
 
       return true
     })
+  }
+
+  /**
+   * Internal method to return an active job of this client id to the queue: the requeue of
+   * recovery (status `created`; start, expiry, finish, output and error cleared), with the
+   * owner cleared too. Its steps are kept, so a new run reuses completed steps and runs
+   * active ones again, as after recovery. An expired job is left for recovery, which archives
+   * it as failed. One statement: the row lock orders it with cancel, complete and fail.
+   *
+   * @returns Promise resolving to `true` if released, `false` otherwise
+   */
+  protected override async _releaseJob({ jobId }: ReleaseJobOptions): Promise<boolean> {
+    const rows = this._map(
+      await this.db.execute<{ id: string }>(sql`
+        UPDATE ${this.tables.jobsActiveTable} j
+        SET status = ${JOB_STATUS_CREATED},
+            started_at = NULL,
+            expires_at = NULL,
+            finished_at = NULL,
+            output = NULL,
+            error = NULL,
+            client_id = NULL,
+            updated_at = now()
+        WHERE j.id = ${jobId}
+          AND j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id = ${this.id}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+        RETURNING j.id
+      `),
+    )
+    return rows.length > 0
   }
 
   /**

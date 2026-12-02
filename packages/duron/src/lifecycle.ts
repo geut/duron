@@ -59,11 +59,19 @@ function signal(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+/** Default budget of each shutdown phase (Client option `shutdownTimeout`). */
+export const DEFAULT_SHUTDOWN_TIMEOUT = 5_000
+
 // A deadline bounds observation, not execution. The losing promise remains observed.
 class ShutdownBudget {
-  readonly #deadline = performance.now() + 5_000
+  readonly #deadline: number
 
-  constructor(readonly phase: Phase) {}
+  constructor(
+    readonly phase: Phase,
+    readonly timeout: number,
+  ) {
+    this.#deadline = performance.now() + timeout
+  }
 
   async observe<T>(work: Promise<T>): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -72,7 +80,12 @@ class ShutdownBudget {
         work,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error(`Incomplete shutdown: ${this.phase} exceeded five seconds`)),
+            () =>
+              reject(
+                new Error(
+                  `Incomplete shutdown: ${this.phase} exceeded the shutdown timeout (${this.timeout} ms)`,
+                ),
+              ),
             Math.max(0, this.#deadline - performance.now()),
           )
         }),
@@ -102,7 +115,7 @@ class CleanupObligation {
   // An isolated resource can close before global shutdown. The raw attempt stays
   // in this same ledger; a later stop observes its original deadline, not a new one.
   observeEarlyClose(): Promise<void> {
-    this.#earlyCloseBudget ??= new ShutdownBudget(this.phase)
+    this.#earlyCloseBudget ??= new ShutdownBudget(this.phase, this.timeout())
     return this.observe()
   }
 
@@ -116,6 +129,7 @@ class CleanupObligation {
     readonly phase: 'database cleanup' | 'owned close',
     readonly execute: () => Promise<void>,
     readonly usable: () => boolean,
+    readonly timeout: () => number,
   ) {}
 
   attempt(): Promise<void> {
@@ -203,6 +217,16 @@ export class Lifecycle {
   #stopping: StopAttempt | null = null
   #lastStop: StopAttempt | null = null
   #phase: Phase | null = null
+  #timeout = DEFAULT_SHUTDOWN_TIMEOUT
+
+  /** The budget of each shutdown phase, in ms (the Client's `shutdownTimeout`). */
+  get shutdownTimeout(): number {
+    return this.#timeout
+  }
+  /** Read when a phase begins: a phase already running keeps its deadline. */
+  set shutdownTimeout(timeout: number) {
+    this.#timeout = timeout
+  }
 
   get accepting(): boolean {
     return !this.#terminal
@@ -248,7 +272,7 @@ export class Lifecycle {
     execute: () => Promise<void>,
     usable: () => boolean = () => true,
   ): CleanupObligation {
-    const obligation = new CleanupObligation(name, phase, execute, usable)
+    const obligation = new CleanupObligation(name, phase, execute, usable, () => this.#timeout)
     this.#obligations.add(obligation)
     return obligation
   }
@@ -335,6 +359,24 @@ export class Lifecycle {
       const changed = this.#drainExclusionChanged
       this.#drainExclusionChanged = signal()
       changed.resolve()
+    }
+  }
+
+  /**
+   * Resolves when `work` settles (`'settled'`) or once it is excluded from the drain
+   * (`'excluded'`: its user code awaits `stop()`, so it cannot settle before stop does).
+   * Never rejects.
+   */
+  async settledOrExcluded(work: Promise<unknown>): Promise<'settled' | 'excluded'> {
+    const settled = work.then(
+      () => 'settled' as const,
+      () => 'settled' as const,
+    )
+    for (;;) {
+      if (this.#drainExcluded.has(work)) return 'excluded'
+      const changed = this.#drainExclusionChanged.promise.then(() => null)
+      const outcome = await Promise.race([settled, changed])
+      if (outcome) return outcome
     }
   }
 
@@ -451,7 +493,7 @@ export class Lifecycle {
       )
       if (!obligations.length) continue
       this.#phase = phase
-      const budget = new ShutdownBudget(phase)
+      const budget = new ShutdownBudget(phase, this.#timeout)
       const work = obligations.map((task) =>
         this.#inContext('cleanup', () => task.observe()).catch((error: unknown) => {
           failures.push({ error, phase, obligation: task.name })
@@ -488,7 +530,7 @@ export class Lifecycle {
       }
     }
     try {
-      await new ShutdownBudget(phase).observe(settle())
+      await new ShutdownBudget(phase, this.#timeout).observe(settle())
       return true
     } catch (error) {
       failures.push({ error, phase })

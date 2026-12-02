@@ -31,6 +31,8 @@ for (const factory of [
         id: 'pending-close',
         database: adapter,
         syncPattern: false,
+        // Owned close waits its whole budget: a short one keeps the test fast.
+        shutdownTimeout: 300,
         logger: 'silent',
       })
       const cleanup = adapter._stop.bind(adapter)

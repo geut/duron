@@ -234,6 +234,19 @@ function countCalls(adapter: Adapter, name: 'failJob' | 'completeJob') {
   return calls
 }
 
+// Records each call of `name` with its job id and result.
+function recordResults(adapter: Adapter, name: 'releaseJob' | 'completeJob') {
+  const target = adapter as any
+  const real = target[name].bind(adapter)
+  const calls: Array<{ jobId: string; result: unknown }> = []
+  target[name] = async (options: { jobId: string }) => {
+    const result = await real(options)
+    calls.push({ jobId: options.jobId, result })
+    return result
+  }
+  return calls
+}
+
 function captureLogs() {
   const entries: Array<Record<string, any>> = []
   const logger = pino(
@@ -251,6 +264,7 @@ interface HarnessOptions {
   recoverJobsOnStart?: boolean
   recoverJobsInterval?: number
   logger?: pino.Logger
+  shutdownTimeout?: number
 }
 
 interface Harness {
@@ -336,6 +350,8 @@ async function harness(factory: AdapterFactory, options: HarnessOptions = {}): P
     recoverJobsOnStart: options.recoverJobsOnStart ?? false,
     recoverJobsInterval: options.recoverJobsInterval ?? 0,
     logger: options.logger ?? 'silent',
+    // Tests that wait for the drain budget to expire do not need five seconds of it.
+    shutdownTimeout: options.shutdownTimeout ?? 5_000,
   })
   expect(await client.start()).toBe(true)
   const c = client
@@ -775,12 +791,14 @@ for (const factory of factories) {
     )
 
     it(
-      'E2c: stop kills queued work without compensating writes and observes the pending write (held, inspected)',
+      'E2c: stop releases queued work, completes a finished handler and observes the pending write (held, inspected)',
       async () => {
         const h = await harness(factory, { actionConcurrencyLimit: 1 })
         try {
           const cancels = controlCancel(h.adapter)
           const fails = countCalls(h.adapter, 'failJob')
+          const releases = recordResults(h.adapter, 'releaseJob')
+          const completions = recordResults(h.adapter, 'completeJob')
           const blocker = await occupySlot(h)
           const target = await h.run()
           const other = await h.run()
@@ -797,7 +815,7 @@ for (const factory of factories) {
             stopped = true
             return result
           })
-          // The aborted blocker's raw handler settles; the pending write still holds the drain.
+          // The aborted blocker's raw handler resolves; the pending write still holds the drain.
           h.gate(blocker).resolve()
           await stateReached(
             h.client,
@@ -816,12 +834,13 @@ for (const factory of factories) {
           expect(await cancelling).toBe(false)
           expect(await stopping).toBe(true)
           expect(h.starts).toEqual([blocker])
-          // The pending write cancelled the killed job; the killed item without an intent was
-          // left claimed for recovery (no cancel/fail call for it): nothing compensates.
+          // The pending write cancelled the killed job; stop left it to that write and returned
+          // the other killed item to the queue. The blocker's handler resolved after the abort,
+          // so it completed instead of being released.
           expect(cancels.for(target)[0]!.result).toBe(true)
-          expect(cancels.calls.map((call) => call.jobId).toSorted()).toEqual(
-            [blocker, target].toSorted(),
-          )
+          expect(cancels.calls.map((call) => call.jobId)).toEqual([target])
+          expect(releases).toEqual([{ jobId: other, result: true }])
+          expect(completions).toEqual([{ jobId: blocker, result: true }])
           expect(fails).toEqual([])
           expectState(h.client, QUIESCENT)
         } finally {
@@ -1118,7 +1137,10 @@ for (const factory of factories) {
       it(
         `Q: a nested cancelJob during drain is admitted, starts no handler and its pending write is ${variant} (held, inspected)`,
         async () => {
-          const h = await harness(factory, { actionConcurrencyLimit: 1 })
+          const h = await harness(factory, {
+            actionConcurrencyLimit: 1,
+            shutdownTimeout: variant === 'incomplete' ? 300 : 5_000,
+          })
           try {
             const cancels = controlCancel(h.adapter)
             const runner = await h.run({ mode: 'nested-cancel' })

@@ -109,7 +109,9 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             : 'False or malformed scheduled prune unlock or changed backend',
         )
         for (const error of errors.slice(1))
-          expect(error.message).toBe('Incomplete shutdown: owned close exceeded five seconds')
+          expect(error.message).toBe(
+            'Incomplete shutdown: owned close exceeded the shutdown timeout (5000 ms)',
+          )
         expect(nativeLocks).toBe(phase === 'acquired' ? 1 : 0)
         await eventually(async () => expect(endSettled).toBe(true))
         expect(hooks).toBe(phase === 'acquired' ? 0 : 1)

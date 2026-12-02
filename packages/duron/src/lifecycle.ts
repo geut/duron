@@ -61,7 +61,6 @@ function hasStopGateBrand(value: unknown): boolean {
 export type StopGateError = Error & { readonly gate: StopGate }
 
 /** See {@link StopGateError}: the constructor returns the branded plain `Error`. */
-
 class PlainStopGateError {
   constructor(gate: StopGate) {
     const error = new Error(STOP_GATE_MESSAGES[gate])

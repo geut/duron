@@ -81,6 +81,26 @@ const fixtures: Array<{ name: string; batch: number; rows: Row[]; claimed: numbe
     claimed: [1, 2, 3],
   },
   {
+    name: 'older jobs of a full group do not block a younger job of a free group',
+    batch: 1,
+    rows: [
+      { id: 1, group: 'full', created: 1, limit: 1, status: 'active', expires: 'future' },
+      ...[2, 3, 4, 5, 6].map((n) => ({ id: n, group: 'full', created: n, limit: 1 })),
+      { id: 7, group: 'free', created: 7, limit: 1 },
+    ],
+    claimed: [7],
+  },
+  {
+    name: 'older jobs beyond their group slots do not take batch room from younger groups',
+    batch: 3,
+    rows: [
+      ...[1, 2, 3, 4, 5].map((n) => ({ id: n, group: 'g1', created: n, limit: 2 })),
+      { id: 6, group: 'g2', created: 6, limit: 2 },
+      { id: 7, group: 'g2', created: 7, limit: 2 },
+    ],
+    claimed: [1, 2, 6],
+  },
+  {
     name: 'null-expiry active jobs count toward capacity and expired active jobs do not',
     batch: 10,
     rows: [

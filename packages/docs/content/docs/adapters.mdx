@@ -157,6 +157,10 @@ Stores step information.
 - `finished_at` - Timestamp (nullable)
 - `updated_at` - Timestamp
 
+### `claim_lock` Table
+
+An empty table without columns. Each claim transaction locks it (`LOCK TABLE ... IN EXCLUSIVE MODE`) so that the claims of all workers on the schema run one at a time; it never holds rows. See [Claim Admission and Group Capacity](/docs/multi-worker#claim-admission-and-group-capacity).
+
 ### Migrations
 
 Duron automatically runs migrations on startup if `migrateOnStart` is enabled. Migrations are located in the `migrations/postgres` directory.
@@ -225,6 +229,19 @@ migration contains plain `CREATE INDEX` statements in your schema: the same lock
 you can pre-build the indexes the same way in your schema and add `IF NOT EXISTS` to your
 migration.
 
+#### Upgrading to the claim lock
+
+The migration `20261202120334_silent_thunderbolt` creates the empty `claim_lock` table. It
+touches no existing table and takes no lock on the job tables, so it applies at once on any
+table size and needs no preparation or maintenance window (no concurrent pre-build). Upgraded
+instances lock this table in every claim; instances of the previous version do not, so during
+a rolling upgrade their claims are protected only by `SERIALIZABLE` (claims of both versions can
+abort each other with `40001` and are retried) until every instance is upgraded.
+
+If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from
+`createSchema()` too (see below) and generate a migration: the adapter locks the
+`claim_lock` table of its schema in every claim, so claims fail until that table exists.
+
 ## Integrating Duron Schema into Your Own Drizzle Schema
 
 If you're already using Drizzle ORM in your project and want to manage all migrations together, you can include Duron's schema in your own Drizzle schema instead of using Duron's automatic migrations.
@@ -237,10 +254,24 @@ In your Drizzle schema file (e.g., `schema.ts`), import `createSchema` from Duro
 import createSchema from 'duron/adapters/postgres/schema'
 
 // Create Duron's schema with your desired schema name
-const { jobsTable, jobStepsTable } = createSchema('public')
+const {
+  jobsActiveTable,
+  jobsArchiveTable,
+  jobStepsActiveTable,
+  jobStepsArchiveTable,
+  clientsTable,
+  claimLockTable,
+} = createSchema('public')
 
-// Export the tables so they can be used by Drizzle Kit
-export { jobsTable, jobStepsTable }
+// Export all of them so Drizzle Kit creates every table the adapter uses
+export {
+  jobsActiveTable,
+  jobsArchiveTable,
+  jobStepsActiveTable,
+  jobStepsArchiveTable,
+  clientsTable,
+  claimLockTable,
+}
 
 // Also export your other tables
 export const users = pgTable('users', {

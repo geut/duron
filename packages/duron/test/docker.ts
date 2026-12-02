@@ -178,30 +178,41 @@ export async function createContainer({
   return promise
 }
 
-export async function waitForContainer(containerName: string, expectedMessage: string) {
+/**
+ * Waits until PostgreSQL in the container accepts TCP connections (`pg_isready` on
+ * 127.0.0.1 inside the container). During the image's first initialization its temporary
+ * server listens only on the Unix socket, so this waits for the final server. Unlike waiting
+ * for a log line, it works for a restarted container whose logs were rotated.
+ */
+export async function waitForContainer(containerName: string, timeoutMs = 60_000) {
   if (containersStarted.has(containerName)) {
     return containersStarted.get(containerName)!
   }
 
   const promise = (async () => {
-    const proc = spawn('docker', ['logs', '-f', containerName])
-
-    const textDecoder = new TextDecoder()
-
-    let done = false
-    for await (const chunk of proc.stdout!) {
-      const message = textDecoder.decode(chunk)
-      if (message.includes(expectedMessage)) {
-        done = true
-        containersStarted.set(containerName, Promise.resolve())
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-        proc.kill('SIGTERM')
-        break
+    const deadline = performance.now() + timeoutMs
+    for (;;) {
+      const ready = await execFile('docker', [
+        'exec',
+        containerName,
+        'pg_isready',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'duron',
+        '-d',
+        'duron',
+      ]).then(
+        () => true,
+        () => false,
+      )
+      if (ready) return
+      if (performance.now() >= deadline) {
+        throw new Error(
+          `❌ Failed to start container "${containerName}": PostgreSQL not ready after ${timeoutMs} ms`,
+        )
       }
-    }
-
-    if (!done) {
-      throw new Error(`❌ Failed to start container "${containerName}": ${expectedMessage}`)
+      await new Promise((resolve) => setTimeout(resolve, 200))
     }
   })()
   containersStarted.set(containerName, promise)
@@ -227,7 +238,7 @@ async function ensureContainer() {
       POSTGRES_DB: 'duron',
     },
   })
-  await waitForContainer(TEST_POSTGRES_CONTAINER, 'PostgreSQL init process complete')
+  await waitForContainer(TEST_POSTGRES_CONTAINER)
 }
 
 const databaseUrl = (name: string) =>

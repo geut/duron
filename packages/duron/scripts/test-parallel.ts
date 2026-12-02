@@ -37,23 +37,22 @@ const SERIAL = [
   /^lifecycle/,
   /^prune-/,
   /^discovery-throughput/,
-  /^stop-/,
+  // stop.test.ts (drain scope, stop inside a handler) and shutdown-release.test.ts.
+  /^stop/,
   /^shutdown-/,
   /^wait-native/,
   /^claim-isolation/,
-  /^claim-pglite/,
+  // claim.test.ts holds the PGlite claim-retry tests (backoff delays, stop during a retry).
+  /^claim\.test/,
   /^cross-mechanism/,
   /^step-abort-settlement/,
-  /^wait-lifecycle/,
-  /^wait-cadence/,
+  // wait-timing.test.ts: wait lifecycle and cadence, a 350 ms shared read budget with 100 ms
+  // held (context), exact call counts after 30 ms sleeps (cohorts).
+  /^wait-timing/,
   // E5: periodic recovery must have run 100 ms after its 1.5 s interval.
   /^local-cancellation\.test/,
-  // A 350 ms shared read budget, with 100 ms held.
-  /^wait-context/,
   // Timers armed within a 20 ms sleep; a 150 ms quiet window inside a ~300 ms cooldown.
   /^worker-discovery/,
-  // Exact call counts after 30 ms sleeps.
-  /^wait-cohorts/,
 ]
 
 const isSerial = (file: string) => SERIAL.some((re) => re.test(file.replace(/^test\//, '')))

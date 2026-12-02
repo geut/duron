@@ -35,13 +35,28 @@ const STOP_GATE_MESSAGES = {
 export type StopGate = keyof typeof STOP_GATE_MESSAGES
 
 /**
+ * The brand of a {@link StopGateError}. A registered symbol, so `isStopFailure` also recognizes
+ * the error of another loaded copy of duron (for example `dist` and `src`, or a duplicate
+ * install), where `instanceof` fails.
+ */
+const STOP_GATE_BRAND = Symbol.for('duron.stopGate')
+
+/**
  * Internal: a refusal of the stop gate (work or SQL refused because stop began or drained).
- * One class, so `isStopFailure` recognizes it by type, not by its message. Its `name` stays
- * `Error`, so the messages users see are unchanged.
+ * One class, so `isStopFailure` recognizes it by its brand, not by its message. Its `name`
+ * stays `Error`, so the messages users see are unchanged. The brand (on the prototype) and
+ * `gate` are not enumerable, so a serialized error has no extra fields.
  */
 export class StopGateError extends Error {
-  constructor(readonly gate: StopGate) {
+  declare readonly gate: StopGate
+
+  constructor(gate: StopGate) {
     super(STOP_GATE_MESSAGES[gate])
+    Object.defineProperty(this, 'gate', { value: gate })
+  }
+
+  get [STOP_GATE_BRAND](): true {
+    return true
   }
 }
 
@@ -56,7 +71,7 @@ export function isStopFailure(error: unknown): boolean {
   let cause = error
   while (cause instanceof Error && !seen.has(cause)) {
     seen.add(cause)
-    if (cause instanceof StopGateError) return true
+    if ((cause as { [STOP_GATE_BRAND]?: unknown })[STOP_GATE_BRAND] === true) return true
     if ('code' in cause && cause.code === '40001') return true
     cause = cause.cause
   }

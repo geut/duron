@@ -228,6 +228,7 @@ export abstract class PostgresBaseAdapter<
       prune: (pruneOptions) => this._pruneArchive(pruneOptions),
       close: () => this._closePruneLock(),
       replacement: () => this._pruneLockReplacement(),
+      retire: (error) => this._retirePruning(error),
       reset: () => this._resetPruneLock(),
     })
 
@@ -264,6 +265,11 @@ export abstract class PostgresBaseAdapter<
    * COMMIT/ROLLBACK outside Drizzle's statement logger, so a callback that completes after
    * the drain rejects here and rolls back instead of committing. Every built-in transaction
    * uses it.
+   *
+   * A subclass that opens its own transactions must use `this._transaction()` too: a direct
+   * `this.db.transaction()` does not get these gates, so it can commit after stop drained the
+   * adapter. Nested `tx.transaction()` savepoints run inside the outer callback and are not
+   * gated separately.
    */
   protected _transaction<T>(
     work: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<T>,

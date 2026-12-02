@@ -111,7 +111,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const owners = await observer<{ pid: number }[]>`
         SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON a.pid = l.pid
         WHERE a.datname = current_database() AND a.application_name = ${application}
-          AND l.locktype = 'advisory' AND l.classid = 0 AND l.objid = 42
+          AND l.locktype = 'advisory' AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('duron:prune:duron', 0)
           AND l.objsubid = 1 AND l.granted
       `
       expect(owners).toHaveLength(1)
@@ -125,8 +125,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       ).toHaveLength(1)
       await eventually(async () => expect(observedLoss).toBe(true))
       expect(
-        (await observer<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(42) AS acquired`)[0]
-          ?.acquired,
+        (
+          await observer<
+            { acquired: boolean }[]
+          >`SELECT pg_try_advisory_lock(hashtextextended('duron:prune:duron', 0)) AS acquired`
+        )[0]?.acquired,
       ).toBe(true)
       expect(
         await observer`

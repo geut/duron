@@ -126,7 +126,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         await eventually(async () => {
           const locks = await observer`
             SELECT pid FROM pg_locks WHERE pid = ${pid} AND locktype = 'advisory'
-              AND classid = 0 AND objid = 42 AND objsubid = 1 AND granted
+              AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('duron:prune:duron', 0) AND objsubid = 1 AND granted
           `
           expect(locks).toHaveLength(phase === 'acquire reply' ? 1 : 0)
           expect(

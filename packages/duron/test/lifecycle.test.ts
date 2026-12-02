@@ -5,7 +5,7 @@ import postgres from 'postgres'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
-import { lifecycleFor } from '../src/lifecycle.js'
+import { driverEndTimeout, lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
@@ -985,3 +985,19 @@ for (const factory of [
     }, 30_000)
   })
 }
+
+describe('driverEndTimeout', () => {
+  it('forces the owned close inside its budget, at most 5 seconds', () => {
+    const lifecycle = lifecycleFor({})
+    // seconds for postgres.js end(): 80% of shutdownTimeout, capped at 5 s
+    for (const [timeout, seconds] of [
+      [5_000, 4],
+      [300, 0.24],
+      [10_000, 5],
+      [60_000, 5],
+    ] as const) {
+      lifecycle.shutdownTimeout = timeout
+      expect(driverEndTimeout(lifecycle)).toBeCloseTo(seconds, 10)
+    }
+  })
+})

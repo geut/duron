@@ -199,8 +199,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(await adapter.start()).toBe(true)
       await eventually(async () => expect(relay.held.length).toBeGreaterThan(0))
       stopped = Promise.allSettled([adapter.stop()]).then((results) => results[0]!)
-      // Stop drains (5s) and cleans up (5s) before the owned close; the driver's five-second
-      // end timeout then destroys the stalled startup attempt.
+      // Stop drains and cleans up (one budget each) before the owned close; the driver's end
+      // timeout (80% of the budget) then destroys the stalled startup attempt.
       await eventually(async () => expect(endSettled).toBe(true), 25_000)
       expect(ends).toBe(1)
       // postgres.js 4 sends no close notice before ready; the owned close must still settle.
@@ -215,7 +215,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const stats = (lock!.client as unknown as { stats: { connections: number; opening: number } })
         .stats
       expect(stats).toMatchObject({ connections: 0, opening: 0 })
-      // Every stop phase waits on the stalled bootstrap: these are reported, never a false close.
+      // The drain and cleanup phases wait on the stalled bootstrap and are reported. The owned
+      // close ends within its budget: the end timeout destroys the attempt before it expires.
       const outcome = await stopped
       expect(outcome.status).toBe('rejected')
       const reason = (outcome as PromiseRejectedResult).reason
@@ -224,7 +225,6 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         `Incomplete shutdown: admitted-work drain exceeded the shutdown timeout (${BUDGET} ms)`,
         'Liveness release withheld because admitted work did not drain',
         `Incomplete shutdown: database cleanup exceeded the shutdown timeout (${BUDGET} ms)`,
-        `Incomplete shutdown: owned close exceeded the shutdown timeout (${BUDGET} ms)`,
       ])
       await eventually(async () => {
         expect(

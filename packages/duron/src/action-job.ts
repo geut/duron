@@ -4,6 +4,7 @@ import {
   SpanKind,
   SpanStatusCode,
   type Tracer,
+  type TracerProvider,
   trace,
 } from '@opentelemetry/api'
 import type { Logger } from 'pino'
@@ -27,6 +28,7 @@ export interface ActionJobOptions<TAction extends Action<any, any, any>> {
   action: TAction
   database: Adapter
   tracer: Tracer
+  tracerProvider?: TracerProvider
   variables: Record<string, unknown>
   logger: Logger
 }
@@ -84,6 +86,7 @@ export class ActionJob<TAction extends Action<any, any, any>> {
       actionName: options.job.actionName,
       adapter: options.database,
       tracer: options.tracer,
+      ...(options.tracerProvider ? { tracerProvider: options.tracerProvider } : {}),
       logger: options.logger,
       concurrencyLimit: options.action.steps.concurrency,
     })
@@ -339,8 +342,13 @@ export class ActionJob<TAction extends Action<any, any, any>> {
           return
         }
       } catch (error) {
+        // Known limit: writeSkipped() may already have stored some steps' statuses (for
+        // example `cancelled`) when completeJob fails. The release below keeps them, so the
+        // job's next run fails on such a step ("Cannot recover a cancelled step") unless its
+        // handler catches that. It needs two faults (a failed completion, then a successful
+        // release); making both one transaction would need an adapter API change.
         this.#logger.warn(
-          { error, jobId: this.#job.id, actionName: this.#action.name },
+          { error, jobId: this.#job.id, actionName: this.#action.name, stepsWritten: true },
           '[ActionJob] Job not completed during stop; releasing it',
         )
       }

@@ -8,6 +8,7 @@ import {
   type SpanOptions,
   SpanStatusCode,
   type Tracer,
+  type TracerProvider,
   trace,
 } from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
@@ -166,15 +167,16 @@ function createContextAwareTracer(
 function createTelemetryContext(
   span: Span | null,
   tracer: Tracer,
+  getTracer: (name: string) => Tracer,
   ids: TelemetryIds,
 ): TelemetryContext {
   return {
     getActiveSpan(): Span | undefined {
       return span ?? undefined
     },
-    getTracer(_name: string): Tracer {
-      // Return a context-aware tracer that automatically links spans to the current trace
-      return createContextAwareTracer(tracer, span, ids)
+    getTracer(name: string): Tracer {
+      // The application's tracer `name`, context-aware: its spans join the current trace
+      return createContextAwareTracer(getTracer(name), span, ids)
     },
     startSpan(name: string, options?: { attributes?: Record<string, any> }): Span {
       // Create a child span linked to the current span (job or step)
@@ -321,6 +323,8 @@ export interface StepManagerOptions {
   actionName: string
   adapter: Adapter
   tracer: Tracer
+  /** The application's provider: `TelemetryContext.getTracer(name)` gets its tracer `name`. */
+  tracerProvider?: TracerProvider
   logger: Logger
   concurrencyLimit: number
 }
@@ -335,6 +339,7 @@ export class StepManager {
   #stepStore: StepStore
   #lifecycle: Lifecycle
   #tracer: Tracer
+  #getTracer: (name: string) => Tracer
   #queue: fastq.queueAsPromised<QueuedTask, any>
   #logger: Logger
   // each step name should be executed only once per parent (name + parentStepId)
@@ -367,6 +372,8 @@ export class StepManager {
     this.#actionName = options.actionName
     this.#logger = options.logger
     this.#tracer = options.tracer
+    const provider = options.tracerProvider
+    this.#getTracer = provider ? (name) => provider.getTracer(name) : () => options.tracer
     this.#stepStore = new StepStore(options.adapter)
     this.#lifecycle = lifecycleFor(options.adapter)
     // fastq starts a queued task from the settlement of the task that finished, in that task's
@@ -485,7 +492,7 @@ export class StepManager {
     abortSignal: AbortSignal,
     logger: Logger,
   ): Promise<ActionHandlerContext<TInput, TVariables>> {
-    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, {
+    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
       jobId: job.id,
     })
     return ActionContext.create(this, job, action, variables, abortSignal, logger, telemetryContext)
@@ -497,10 +504,15 @@ export class StepManager {
   createStepTelemetryContext(stepId: string): TelemetryContext {
     const stepSpan = this.#stepSpans.get(stepId)
     if (stepSpan) {
-      return createTelemetryContext(stepSpan, this.#tracer, { jobId: this.#jobId, stepId })
+      return createTelemetryContext(stepSpan, this.#tracer, this.#getTracer, {
+        jobId: this.#jobId,
+        stepId,
+      })
     }
     // Fallback to job span if step span not found
-    return createTelemetryContext(this.#jobSpan, this.#tracer, { jobId: this.#jobId })
+    return createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
+      jobId: this.#jobId,
+    })
   }
 
   /**

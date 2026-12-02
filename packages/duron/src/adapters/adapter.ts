@@ -10,7 +10,7 @@ import {
   type JobStatus,
 } from '../constants.js'
 import { isStopFailure, lifecycleFor } from '../lifecycle.js'
-import { scopeRecovery } from '../recovery-scope.js'
+import { heldJobIdsOf, scopeRecovery } from '../recovery-scope.js'
 
 import {
   ArchiveStatsSchema,
@@ -758,6 +758,22 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to the number of jobs recovered
    */
   protected abstract _recoverJobs(options: RecoverJobsOptions): Promise<number>
+
+  /**
+   * The job ids that the recovery of `options` must leave alone, for a `_recoverJobs`
+   * implementation: pass it the options object `_recoverJobs` received.
+   *
+   * - An array: the adapter's own id counts as an unresponsive owner too (its jobs left by an
+   *   earlier process are rescued), except these jobs, which its Client holds locally
+   *   (claimed, queued, running or finalizing). A Client's own recovery passes them; a direct
+   *   `recoverJobs()` call on an adapter without a Client gets `[]`.
+   * - `null`: skip the adapter's own id entirely (a direct call on an adapter used by a
+   *   Client, which cannot know the held jobs, or a Client recovery while a claim reply is
+   *   pending).
+   */
+  protected _heldJobIds(options: RecoverJobsOptions): readonly string[] | null {
+    return heldJobIdsOf(this, options)
+  }
 
   // ============================================================================
   // Private Step Methods (to be implemented by adapters)

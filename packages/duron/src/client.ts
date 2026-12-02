@@ -427,6 +427,7 @@ export class Client<
   #actions: TActions | null
   #database: Adapter
   #tracer: Tracer
+  #tracerProvider: TracerProvider
   #variables: Record<string, unknown>
   #logger: Logger
   #lifecycle: Lifecycle
@@ -482,6 +483,7 @@ export class Client<
     // application passed in. Without one, a ProxyTracerProvider with no delegate
     // gives a no-op tracer. It never reads the global tracer provider.
     const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracerProvider = tracerProvider
     this.#tracer = tracerProvider.getTracer(TRACER_NAME)
 
     // Side effects from here on.
@@ -1379,6 +1381,7 @@ export class Client<
         action,
         database: this.#database,
         tracer: this.#tracer,
+        tracerProvider: this.#tracerProvider,
         variables: this.#variables,
         logger: this.#logger,
         concurrencyLimit: this.#options.actionConcurrencyLimit,

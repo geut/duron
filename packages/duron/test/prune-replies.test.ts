@@ -56,7 +56,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
                       if (!(phase in (rows[0] ?? {}))) return rows
                       const locks = await observer`
                       SELECT pid FROM pg_locks WHERE pid = ${rows[0]!.pid} AND locktype = 'advisory'
-                        AND classid = 0 AND objid = 42 AND objsubid = 1 AND granted
+                        AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('duron:prune:duron', 0) AND objsubid = 1 AND granted
                     `
                       nativeLocks = locks.length
                       // Only the observed result is corrupted after native SQL and

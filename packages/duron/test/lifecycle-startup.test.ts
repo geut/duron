@@ -17,6 +17,7 @@ type StartupProbe = Adapter & {
   ) => Promise<{ unlisten: () => void | Promise<void> }>
   db: {
     execute: (query: SQL) => Promise<unknown>
+    transaction: <T>(work: (tx: unknown) => Promise<T>, config?: unknown) => Promise<T>
     dialect: { sqlToQuery: (query: SQL) => { sql: string } }
     $client: {
       query?: (text: string) => Promise<{ rows: Row[] }>
@@ -55,6 +56,7 @@ for (const factory of [
         const observer =
           factory.name === 'postgres' ? postgres(instance.connectionUrl, { max: 1 }) : null
         const execute = adapter.db.execute.bind(adapter.db)
+        const transaction = adapter.db.transaction.bind(adapter.db)
         const listen = adapter._listen.bind(adapter)
         const close = adapter._close.bind(adapter)
         const native = async (statement: string): Promise<Row[]> =>
@@ -64,11 +66,11 @@ for (const factory of [
         let registrations = 0
         let closes = 0
         let remaining: unknown
-        const nativeFailure = async (): Promise<never> => {
+        const nativeFailure = async (run = execute): Promise<never> => {
           // Actual22012, or42P01 for an UNEXPECTED relation, at a labelled
           // substituted SQL boundary. Not an ACL/network/migration-content claim.
           try {
-            await execute(
+            await run(
               stage === 'startup-GC'
                 ? sql`SELECT * FROM duron.unexpected_missing_relation`
                 : sql`SELECT 1 / 0`,
@@ -81,16 +83,36 @@ for (const factory of [
         }
         adapter.db.execute = async (query) => {
           const text = adapter.db.dialect.sqlToQuery(query).sql
-          const selected =
-            stage === 'migration'
-              ? text.includes('CREATE SCHEMA IF NOT EXISTS')
-              : stage === 'startup-GC' && text.includes('DELETE FROM "duron"."clients"')
-          if (selected && !injected) {
+          if (
+            stage === 'startup-GC' &&
+            text.includes('DELETE FROM "duron"."clients"') &&
+            !injected
+          ) {
             injected = true
             return nativeFailure()
           }
           return execute(query)
         }
+        // Migrations run on the migration transaction (see _migrateLocked): fail its first
+        // migration statement there.
+        adapter.db.transaction = (work, config) =>
+          transaction((tx) => {
+            const probe = tx as { execute: (query: SQL) => Promise<unknown> }
+            const run = probe.execute.bind(tx)
+            probe.execute = async (query) => {
+              const text = adapter.db.dialect.sqlToQuery(query).sql
+              if (
+                stage === 'migration' &&
+                text.includes('CREATE SCHEMA IF NOT EXISTS') &&
+                !injected
+              ) {
+                injected = true
+                return nativeFailure(run)
+              }
+              return run(query)
+            }
+            return work(tx)
+          }, config)
         adapter._listen = async (event, callback) => {
           const handle = await listen(event, callback)
           registrations++

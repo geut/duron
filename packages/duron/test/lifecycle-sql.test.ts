@@ -46,22 +46,29 @@ for (const factory of [
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const close = adapter._close.bind(adapter)
-      const execute = adapter.db.execute.bind(adapter.db)
+      const transaction = adapter.db.transaction.bind(adapter.db)
       const closeFailure = new Error('injected before owned close')
       const driver = adapter.db.$client
       let held = false
-      adapter.db.execute = async (query) => {
-        const result = await execute(query)
-        if (
-          !held &&
-          adapter.db.dialect.sqlToQuery(query).sql.includes('CREATE SCHEMA IF NOT EXISTS')
-        ) {
-          held = true
-          entered.resolve()
-          await release.promise
-        }
-        return result
-      }
+      // Migrations run on the migration transaction (see _migrateLocked): hold its statements.
+      adapter.db.transaction = (work, config) =>
+        transaction((tx) => {
+          const probe = tx as { execute: (query: SQL) => Promise<unknown> }
+          const execute = probe.execute.bind(tx)
+          probe.execute = async (query) => {
+            const result = await execute(query)
+            if (
+              !held &&
+              adapter.db.dialect.sqlToQuery(query).sql.includes('CREATE SCHEMA IF NOT EXISTS')
+            ) {
+              held = true
+              entered.resolve()
+              await release.promise
+            }
+            return result
+          }
+          return work(tx)
+        }, config)
       adapter._close = async () => {
         throw closeFailure
       }
@@ -92,7 +99,7 @@ for (const factory of [
       } finally {
         release.resolve()
         await started.catch(() => undefined)
-        adapter.db.execute = execute
+        adapter.db.transaction = transaction
         adapter._close = close
         await adapter.stop().catch(() => undefined)
         if (driver.close && !driver.closed) await driver.close()

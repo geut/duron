@@ -86,7 +86,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const owners = await observer<{ pid: number }[]>`
         SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON a.pid = l.pid
         WHERE a.datname = current_database() AND l.locktype = 'advisory'
-          AND l.classid = 0 AND l.objid = 42 AND l.objsubid = 1 AND l.granted
+          AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('duron:prune:duron', 0) AND l.objsubid = 1 AND l.granted
       `
       expect(owners).toHaveLength(1)
       expect(
@@ -237,8 +237,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     const observer = postgres(CONNECTION_URL, { max: 1, onnotice: () => undefined })
     try {
       expect(
-        (await observer<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(42) AS acquired`)[0]
-          ?.acquired,
+        (
+          await observer<
+            { acquired: boolean }[]
+          >`SELECT pg_try_advisory_lock(hashtextextended('duron:prune:duron', 0)) AS acquired`
+        )[0]?.acquired,
       ).toBe(true)
       expect(await adapter.start()).toBe(true)
       await eventually(async () => expect(acquisitions.length).toBeGreaterThanOrEqual(3))
@@ -248,8 +251,11 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       expect(reserves).toBe(1)
       expect(returns).toBe(0)
       expect(
-        (await observer<{ released: boolean }[]>`SELECT pg_advisory_unlock(42) AS released`)[0]
-          ?.released,
+        (
+          await observer<
+            { released: boolean }[]
+          >`SELECT pg_advisory_unlock(hashtextextended('duron:prune:duron', 0)) AS released`
+        )[0]?.released,
       ).toBe(true)
       await eventually(async () => expect(pause).toBe(true))
       expect(hooks).toBe(3)
@@ -261,12 +267,18 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       // Pause before another acquisition, not after it: independent acquisition
       // here excludes residual native reentrant stacks on the still-live backend.
       expect(
-        (await observer<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(42) AS acquired`)[0]
-          ?.acquired,
+        (
+          await observer<
+            { acquired: boolean }[]
+          >`SELECT pg_try_advisory_lock(hashtextextended('duron:prune:duron', 0)) AS acquired`
+        )[0]?.acquired,
       ).toBe(true)
       expect(
-        (await observer<{ released: boolean }[]>`SELECT pg_advisory_unlock(42) AS released`)[0]
-          ?.released,
+        (
+          await observer<
+            { released: boolean }[]
+          >`SELECT pg_advisory_unlock(hashtextextended('duron:prune:duron', 0)) AS released`
+        )[0]?.released,
       ).toBe(true)
       const stopping = adapter.stop()
       permitNext.resolve()

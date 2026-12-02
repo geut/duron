@@ -10,6 +10,7 @@ import { driverEndTimeout, lifecycleFor } from '../../lifecycle.js'
 import type { WaitReadBudget } from '../../wait-read.js'
 
 import { type AdapterOptions, PostgresBaseAdapter, type PruneLockReplacement } from './base.js'
+import { pruneLockKeyText } from './prune-key.js'
 import { PostgresPruneLock } from './prune-lock.js'
 import type createSchema from './schema.js'
 
@@ -82,6 +83,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
       lifecycleFor(this),
       (error) => this._retirePruning(error),
       this.pruneLockReplaced,
+      pruneLockKeyText(this.schema),
     )
     return this.pruneLock.acquire()
   }
@@ -145,11 +147,14 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    */
   protected override async _start() {
     if (this.migrateOnStart) {
-      await migrate(this.db, {
-        migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-        migrationsTable: 'migrations',
-        migrationsSchema: 'duron',
-      })
+      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+      await this._migrateLocked('duron', (tx) =>
+        migrate(tx as unknown as typeof this.db, {
+          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
+          migrationsTable: 'migrations',
+          migrationsSchema: 'duron',
+        }),
+      )
     }
     await super._start()
   }

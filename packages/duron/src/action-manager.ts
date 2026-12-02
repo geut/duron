@@ -1,4 +1,4 @@
-import type { Tracer } from '@opentelemetry/api'
+import type { Tracer, TracerProvider } from '@opentelemetry/api'
 import fastq from 'fastq'
 import type { Logger } from 'pino'
 
@@ -24,6 +24,7 @@ export interface ActionManagerOptions<TAction extends Action<any, any, any>> {
   action: TAction
   database: Adapter
   tracer: Tracer
+  tracerProvider?: TracerProvider
   variables: Record<string, unknown>
   logger: Logger
   concurrencyLimit: number
@@ -41,6 +42,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
   #action: TAction
   #database: Adapter
   #tracer: Tracer
+  #tracerProvider: TracerProvider | undefined
   #variables: Record<string, unknown>
   #logger: Logger
   #queue: fastq.queueAsPromised<QueueEntry, void>
@@ -63,6 +65,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
     this.#action = options.action
     this.#database = options.database
     this.#tracer = options.tracer
+    this.#tracerProvider = options.tracerProvider
     this.#variables = options.variables
     this.#logger = options.logger
     this.#concurrencyLimit = options.concurrencyLimit
@@ -238,6 +241,7 @@ export class ActionManager<TAction extends Action<any, any, any>> {
       action: this.#action,
       database: this.#database,
       tracer: this.#tracer,
+      ...(this.#tracerProvider ? { tracerProvider: this.#tracerProvider } : {}),
       variables: this.#variables,
       logger: this.#logger,
     })

@@ -31,11 +31,14 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
    */
   protected override async _start() {
     if (this.migrateOnStart) {
-      await migrate(this.db, {
-        migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-        migrationsTable: 'migrations',
-        migrationsSchema: 'duron',
-      })
+      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+      await this._migrateLocked('duron', (tx) =>
+        migrate(tx as unknown as typeof this.db, {
+          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
+          migrationsTable: 'migrations',
+          migrationsSchema: 'duron',
+        }),
+      )
     }
 
     await super._start()

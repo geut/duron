@@ -244,7 +244,7 @@ const aiAction = defineAction()({
 })
 ```
 
-The tracer returned by `getTracer()` is context-aware and automatically injects the parent span, so external libraries don't need to manually handle context propagation.
+The tracer returned by `getTracer(name)` is context-aware and automatically injects the parent span, so external libraries don't need to manually handle context propagation. It is your provider's tracer `name` (`tracerProvider.getTracer(name)`), so its spans carry that instrumentation scope; `startSpan()` uses Duron's tracer (scope `duron`).
 
 ### Using startSpan
 

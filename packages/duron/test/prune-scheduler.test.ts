@@ -56,7 +56,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       // Native ownership evidence supplements the public start/override path.
       const locks = await observer<{ pid: number }[]>`
         SELECT pid FROM pg_locks
-        WHERE locktype = 'advisory' AND classid = 0 AND objid = 42 AND objsubid = 1
+        WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('duron:prune:duron', 0) AND objsubid = 1
           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
           AND granted
       `
@@ -222,7 +222,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const owners = await observer<{ pid: number }[]>`
         SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
         WHERE a.datname = current_database() AND a.application_name = ${application}
-          AND l.locktype = 'advisory' AND l.classid = 0 AND l.objid = 42
+          AND l.locktype = 'advisory' AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('duron:prune:duron', 0)
           AND l.objsubid = 1 AND l.granted
       `
       expect(owners).toHaveLength(1)

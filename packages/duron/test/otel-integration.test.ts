@@ -312,6 +312,11 @@ describe('OpenTelemetry with an application tracer provider', () => {
         expect(parentSpanId(actionOperation)).toBe(jobSpan.spanContext().spanId)
         expect(custom.attributes['custom.input']).toBe(7)
         expect(custom.attributes['custom.output']).toBe(28)
+        // getTracer(name) uses the application's provider with that name (instrumentation
+        // scope); startSpan uses Duron's tracer.
+        expect(library.instrumentationScope.name).toBe('app-library')
+        expect(libraryActive.instrumentationScope.name).toBe('app-library')
+        expect(custom.instrumentationScope.name).toBe('duron')
 
         // Handler spans carry the job and step ids of their parent.
         const jobId = jobSpan.attributes['duron.job.id']

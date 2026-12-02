@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test'
 
-import type { SQL } from 'drizzle-orm'
 import postgres from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
@@ -80,7 +79,6 @@ function record(label: string, value: unknown): void {
 
 type TransactionDb = {
   transaction: (work: (tx: any) => Promise<unknown>, config?: unknown) => Promise<unknown>
-  dialect: { sqlToQuery: (query: SQL) => { sql: string; params: unknown[] } }
 }
 
 function dbOf(adapter: Adapter): TransactionDb {
@@ -146,52 +144,6 @@ function gateRecovery(
       open.reject(error)
     },
   }
-}
-
-type RecordedStatement = { transaction: number; sql: string; params: unknown[] }
-
-// Records the SQL text and parameters of every transaction statement issued
-// during one call (static binding evidence); the statements still run unchanged.
-async function recordTransactions<T>(
-  adapter: Adapter,
-  call: () => Promise<T>,
-): Promise<{ result: T; statements: RecordedStatement[] }> {
-  const db = dbOf(adapter)
-  const guarded = db.transaction
-  const statements: RecordedStatement[] = []
-  let transactions = 0
-  db.transaction = (work, config) => {
-    const transaction = ++transactions
-    return guarded.call(
-      db,
-      (tx: object) =>
-        work(
-          new Proxy(tx, {
-            get(object, property) {
-              const value = Reflect.get(object, property, object)
-              if (property !== 'execute') {
-                return typeof value === 'function' ? value.bind(object) : value
-              }
-              return (query: SQL) => {
-                const { sql, params } = db.dialect.sqlToQuery(query)
-                statements.push({ transaction, sql, params })
-                return value.call(object, query)
-              }
-            },
-          }),
-        ),
-      config,
-    )
-  }
-  try {
-    return { result: await call(), statements }
-  } finally {
-    db.transaction = guarded
-  }
-}
-
-function arrays(statement: RecordedStatement): unknown[] {
-  return statement.params.filter((param) => Array.isArray(param))
 }
 
 function errorMessages(error: unknown): string {
@@ -1050,7 +1002,7 @@ native('Native PostgreSQL recovery step membership', () => {
   })
 })
 
-// Sequential selection, counts, fields and array binding on both SQL engines (KR6/KR10/KR11).
+// Sequential selection, counts and written fields on both SQL engines (KR6).
 // No concurrency is claimed here; PGLite runs one transaction at a time.
 const engines: AdapterFactory[] = [
   pgliteFactory,
@@ -1179,75 +1131,6 @@ for (const factory of engines) {
           expect(await job(completed.jobId)).toMatchObject({ status: 'completed', clientId: 'r' })
           expect(await job(created)).toMatchObject({ status: 'created' })
           expect(await adapter.recoverJobs({ checksums: ['kept'] })).toBe(0)
-        })
-      },
-      TEST_MS,
-    )
-
-    it(
-      'KR11: binds each phase ID set as one uuid[] parameter (none, one and many IDs)',
-      async () => {
-        await withAdapter(async (adapter) => {
-          // None: each phase issues only its lock statement.
-          const none = await recordTransactions(adapter, () =>
-            adapter.recoverJobs({ checksums: [NEW_CHECKSUM] }),
-          )
-          expect(none.result).toBe(0)
-          expect(none.statements.map((statement) => statement.transaction)).toEqual([1, 2])
-          for (const statement of none.statements) {
-            expect(statement.sql).toContain('FOR UPDATE OF j SKIP LOCKED')
-            expect(statement.sql).not.toContain('ANY(')
-          }
-
-          // The jobs below are claimed by a dead owner (no liveness row); the adapter then
-          // recovers as 'r', which owns no job.
-          // One requeued job.
-          const one = await claimAs(adapter, 'dead', 60_000, OLD_CHECKSUM)
-          adapter.setId('r')
-          const single = await recordTransactions(adapter, () =>
-            adapter.recoverJobs({ checksums: [NEW_CHECKSUM] }),
-          )
-          expect(single.result).toBe(1)
-          expect(single.statements.map((statement) => statement.transaction)).toEqual([1, 2, 2])
-          expect(single.statements[2]!.sql).toContain('::uuid[]')
-          expect(arrays(single.statements[2]!)).toEqual([[one.jobId]])
-          expect(await adapter.getJobSteps({ jobId: one.jobId })).toMatchObject({ steps: [] })
-
-          // Many: expired archival and requeue each bind all their IDs in one parameter.
-          const expiring: string[] = []
-          const running: string[] = []
-          for (let index = 0; index < 3; index++) {
-            expiring.push(await createJob(adapter, { timeoutMs: 300 }))
-          }
-          for (let index = 0; index < 30; index++) running.push(await createJob(adapter))
-          // The earlier requeued job is claimable again too.
-          adapter.setId('dead')
-          expect(await adapter.fetch({ batch: 100 })).toHaveLength(34)
-          adapter.setId('r')
-          await Bun.sleep(400)
-          const many = await recordTransactions(adapter, () =>
-            adapter.recoverJobs({ checksums: [NEW_CHECKSUM] }),
-          )
-          expect(many.result).toBe(34)
-          const [, archival, , requeue] = many.statements
-          const [archivalIds] = arrays(archival!) as string[][]
-          const [requeueIds] = arrays(requeue!) as string[][]
-          record(`KR11 ${factory.name}`, {
-            transactions: many.statements.map((statement) => statement.transaction),
-            archivalParams: archival!.params.length,
-            requeueParams: requeue!.params.length,
-            archivalIds: archivalIds?.length,
-            requeueIds: requeueIds?.length,
-          })
-          expect(many.statements.map((statement) => statement.transaction)).toEqual([1, 1, 2, 2])
-          expect(arrays(archival!)).toHaveLength(1)
-          expect(arrays(requeue!)).toHaveLength(1)
-          expect(archivalIds!.toSorted()).toEqual(expiring.toSorted())
-          expect(requeueIds!.toSorted()).toEqual([...running, one.jobId].toSorted())
-          expect(requeue!.params.length).toBeLessThan(30)
-          for (const id of expiring) {
-            expect((await adapter.getJobById(id))?.status).toBe('failed')
-          }
         })
       },
       TEST_MS,

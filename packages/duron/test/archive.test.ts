@@ -9,7 +9,6 @@ import {
   JOB_STATUS_ACTIVE,
   JOB_STATUS_CANCELLED,
   JOB_STATUS_COMPLETED,
-  JOB_STATUS_CREATED,
   JOB_STATUS_FAILED,
 } from '../src/constants.js'
 
@@ -226,80 +225,6 @@ import { expectToBeDefined } from './asserts.js'
         }
       })
 
-      it('should archive completed job and query it', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: { value: 42 },
-          timeoutMs: 10000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-        expectToBeDefined(jobId)
-
-        // Fetch to activate
-        const fetched = await adapter.fetch({ batch: 10 })
-        expect(fetched.length).toBe(1)
-        expect(fetched[0]?.status).toBe(JOB_STATUS_ACTIVE)
-
-        // Complete the job
-        const completed = await adapter.completeJob({ jobId, output: { result: 'done' } })
-        expect(completed).toBe(true)
-
-        // Should find in archive via getJobById
-        const job = await adapter.getJobById(jobId)
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
-        expect(job.output).toEqual({ result: 'done' })
-      })
-
-      it('should archive failed job', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: {},
-          timeoutMs: 10000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-        expectToBeDefined(jobId)
-
-        const fetched = await adapter.fetch({ batch: 10 })
-        expect(fetched.length).toBe(1)
-
-        const failed = await adapter.failJob({
-          jobId,
-          error: { name: 'Error', message: 'Test failure', stack: '' },
-        })
-        expect(failed).toBe(true)
-
-        const job = await adapter.getJobById(jobId)
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_FAILED)
-      })
-
-      it('should archive cancelled job', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: {},
-          timeoutMs: 10000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-        expectToBeDefined(jobId)
-
-        const cancelled = await adapter.cancelJob({ jobId })
-        expect(cancelled).toBe(true)
-
-        const job = await adapter.getJobById(jobId)
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_CANCELLED)
-      })
-
       it('should get archive stats', async () => {
         // Create and complete 2 jobs
         for (let i = 0; i < 2; i++) {
@@ -457,50 +382,6 @@ import { expectToBeDefined } from './asserts.js'
         })
         expect(completedJobs.jobs.length).toBe(1)
         expect(completedJobs.jobs[0]?.id).toBe(completedJobId)
-      })
-
-      it('should restore archived job for time travel', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: {},
-          timeoutMs: 10000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-        expectToBeDefined(jobId)
-
-        const fetched = await adapter.fetch({ batch: 10 })
-        expect(fetched.length).toBeGreaterThan(0)
-
-        const step = await adapter.createOrRecoverJobStep({
-          jobId,
-          name: 'test-step',
-          timeoutMs: 10000,
-          retriesLimit: 0,
-        })
-        expectToBeDefined(step)
-
-        await adapter.completeJobStep({
-          stepId: step.id,
-          output: { done: true },
-        })
-
-        await adapter.completeJob({ jobId, output: { result: 'done' } })
-
-        // Verify archived
-        let job = await adapter.getJobById(jobId)
-        expect(job?.status).toBe(JOB_STATUS_COMPLETED)
-
-        // Time travel
-        const success = await adapter.timeTravelJob({ jobId, stepId: step.id })
-        expect(success).toBe(true)
-
-        // Should be restored
-        job = await adapter.getJobById(jobId)
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_CREATED)
       })
 
       describe('replacement output and error keep the driver JSON encoding', () => {

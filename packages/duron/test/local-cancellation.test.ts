@@ -90,23 +90,17 @@ import {
 
   const QUIESCENT = { issuedFetches: 0, queued: [], intents: [] }
 
-  // Old-code controls set LOCAL_CANCELLATION_PUBLIC_ONLY=true so the internal inspection (absent
-  // on Base) does not mask the public outcome that decides red/green.
-  const PUBLIC_ONLY = process.env['LOCAL_CANCELLATION_PUBLIC_ONLY'] === 'true'
-
   function expectState(client: Client<any, any>, expected: unknown, part?: 'intents') {
-    if (PUBLIC_ONLY) return
     const snapshot = inspectLocalCancellation(client)
     expect(part ? snapshot?.[part] : snapshot).toEqual(expected as any)
   }
 
-  /** Bounded wait for an internal state; public-only controls wait a fixed 100 ms instead. */
+  /** Bounded wait for an internal state. */
   async function stateReached(
     client: Client<any, any>,
     check: (snapshot: LocalCancellationSnapshot | undefined) => boolean,
     message: string,
   ) {
-    if (PUBLIC_ONLY) return Bun.sleep(100)
     await eventually(() => check(inspectLocalCancellation(client)), message)
   }
 

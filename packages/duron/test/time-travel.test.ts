@@ -389,23 +389,6 @@ import { getPostgresConnection } from './docker.js'
           expectToBeDefined(resetJob)
           expect(resetJob?.status).toBe(JOB_STATUS_CREATED)
         })
-
-        it('should not time travel for active job', async () => {
-          // Run a job
-          const jobId = await client.runAction('linearAction', {})
-
-          // Don't wait for completion - job is still created/active
-          const job = await client.getJobById(jobId)
-          expectToBeDefined(job)
-          expect(job.status === JOB_STATUS_CREATED || job.status === JOB_STATUS_ACTIVE).toBe(true)
-
-          // There are no steps yet, so we can't time travel
-          const { steps } = await client.getJobSteps({ jobId })
-          if (steps.length > 0) {
-            const success = await client.timeTravelJob(jobId, steps[0]!.id)
-            expect(success).toBe(false)
-          }
-        })
       })
 
       // =========================================================================
@@ -716,30 +699,29 @@ import { getPostgresConnection } from './docker.js'
 
       describe('Re-execution After Time Travel', () => {
         it('should complete job after time travel and re-execution', async () => {
-          // Run a job that fails at step 2
-          const jobId = await client.runAction('linearAction', { failAtStep: 2 })
+          const jobId = await client.runAction('linearAction', {})
           await client.fetch({ batchSize: 1 })
           const job = await client.waitForJob(jobId, { timeout: 5000 })
-          expectToBeDefined(job)
-          expect(job?.status).toBe(JOB_STATUS_FAILED)
+          expect(job?.status).toBe(JOB_STATUS_COMPLETED)
+          expect(job?.output).toEqual({ steps: ['step-1', 'step-2', 'step-3'] })
 
-          // Get the failed step
           const { steps } = await client.getJobSteps({ jobId })
+          const step1 = steps.find((s) => s.name === 'step-1')
           const step2 = steps.find((s) => s.name === 'step-2')
+          expectToBeDefined(step1)
           expectToBeDefined(step2)
+          expect(await client.timeTravelJob(jobId, step2.id)).toBe(true)
 
-          // Time travel to step-2
-          const success = await client.timeTravelJob(jobId, step2!.id)
-          expect(success).toBe(true)
-
-          // Need to update the input to not fail (simulate fix)
-          // Since we can't update input, we just verify the job is re-runnable
-          const resetJob = await client.getJobById(jobId)
-          expectToBeDefined(resetJob)
-          expect(resetJob?.status).toBe(JOB_STATUS_CREATED)
-
-          // The job is ready to be fetched and executed again
-          // In a real scenario, you'd fix the input or the code before re-running
+          // The job runs again from step-2: the kept step-1 returns its stored output
+          // without running its handler.
+          await client.fetch({ batchSize: 1 })
+          const rerun = await client.waitForJob(jobId, { timeout: 5000 })
+          expect(rerun?.status).toBe(JOB_STATUS_COMPLETED)
+          expect(rerun?.output).toEqual({ steps: ['step-2', 'step-3'] })
+          const { steps: stepsAfter } = await client.getJobSteps({ jobId })
+          expect(stepsAfter.map((s) => s.name).toSorted()).toEqual(['step-1', 'step-2', 'step-3'])
+          expect(stepsAfter.find((s) => s.name === 'step-1')?.id).toBe(step1.id)
+          expect(stepsAfter.every((s) => s.status === STEP_STATUS_COMPLETED)).toBe(true)
         })
       })
     })
@@ -855,6 +837,25 @@ import { getPostgresConnection } from './docker.js'
           }
         },
       )
+
+      it('returns false for an active job and leaves the job and its steps unchanged', async () => {
+        const { adapter, deleteDb } = await factory.create({ logger: 'silent' })
+        try {
+          adapter.setId(crypto.randomUUID())
+          const jobId = await createActiveJob(adapter, 'active-target')
+          const stepId = await createCompletedStep(adapter, jobId, 'saved-step')
+          const jobBefore = await adapter.getJobById(jobId)
+          const stepBefore = await adapter.getJobStepById(stepId)
+          expect(jobBefore?.status).toBe(JOB_STATUS_ACTIVE)
+
+          expect(await adapter.timeTravelJob({ jobId, stepId })).toBe(false)
+          expect(await adapter.getJobById(jobId)).toEqual(jobBefore)
+          expect(await adapter.getJobStepById(stepId)).toEqual(stepBefore)
+        } finally {
+          await adapter.stop()
+          await deleteDb()
+        }
+      })
 
       it.each([JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED])(
         'keeps an archived %s job archived when time travel returns false for a missing target',

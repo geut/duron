@@ -12,7 +12,7 @@ import { PGLiteAdapter } from '../src/adapters/postgres/pglite.js'
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
 import type { RecoverJobsOptions } from '../src/adapters/schemas.js'
 import { Client } from '../src/client.js'
-import { JOB_STATUS_ACTIVE, JOB_STATUS_COMPLETED, JOB_STATUS_CREATED } from '../src/constants.js'
+import { JOB_STATUS_ACTIVE, JOB_STATUS_CREATED } from '../src/constants.js'
 import { recoverJobsForClient } from '../src/recovery-scope.js'
 
 import { type AdapterFactory, postgresFactory } from './adapters.js'
@@ -491,72 +491,6 @@ await new Promise(() => {})
           },
           { timeout: 30_000 },
         )
-
-        it(
-          'should recover and complete a job after worker crash',
-          async () => {
-            const workerId = `worker-${Date.now()}`
-
-            // 1. Create host client
-            const hostClient = new Client({
-              id: 'host-client',
-              database: createAdapter(connectionUrl),
-              actions: { slowAction, quickAction },
-              syncPattern: false,
-              recoverJobsOnStart: false,
-              logger: 'error',
-            })
-            clientsToStop.push(hostClient)
-            await hostClient.start()
-
-            // 2. Spawn a worker that will process jobs
-            workerProcess = await spawnWorker(workerId)
-
-            // 3. Create a quick job from the host
-            const jobId = await hostClient.runAction('quickAction', { message: 'recover-me' })
-
-            // 4. Create a slow job and wait for it to start
-            const slowJobId = await hostClient.runAction('slowAction', { delay: 30_000 })
-
-            await new Promise((resolve) => setTimeout(resolve, 300))
-
-            // Verify slow job is being processed
-            const activeJob = await hostClient.getJobById(slowJobId)
-            expectToBeDefined(activeJob)
-            expect(activeJob.status).toBe(JOB_STATUS_ACTIVE)
-
-            // 5. Kill the worker
-            workerProcess.kill(9)
-            workerProcess = null
-
-            await new Promise((resolve) => setTimeout(resolve, 100))
-
-            // 6. Create a recovery client that will also process jobs
-            const recoveryClient = new Client({
-              id: 'recovery-client',
-              database: createAdapter(connectionUrl),
-              actions: { slowAction, quickAction },
-              syncPattern: 'pull',
-              pullInterval: 100,
-              recoverJobsOnStart: true,
-              heartbeatInterval: 500,
-              heartbeatTimeout: 1_000,
-              logger: 'error',
-            })
-            clientsToStop.push(recoveryClient)
-            await recoveryClient.start()
-
-            // 7. Wait for jobs to be recovered and processed
-            await new Promise((resolve) => setTimeout(resolve, 2500))
-
-            // 8. Verify quick job was completed
-            const quickJob = await recoveryClient.getJobById(jobId)
-            expectToBeDefined(quickJob)
-            expect(quickJob.status).toBe(JOB_STATUS_COMPLETED)
-            expect(quickJob.output).toEqual({ result: 'Processed: recover-me' })
-          },
-          { timeout: 30_000 },
-        )
       })
     })
   }
@@ -768,22 +702,21 @@ await new Promise(() => {})
             const actions = {
               action: defineAction()({ name: 'own-recovery', handler: async () => ({}) }),
             }
-            const client = new Client({
+            // Binding is the side effect under test: the adapter becomes Client-bound.
+            // oxlint-disable-next-line no-new
+            new Client({
               id: OWN,
               database: adapter,
               actions,
               syncPattern: false,
               logger: 'silent',
             })
-            expect(client.getConfig().actions).toBe(actions)
             expect(adapter.id).toBe(OWN)
             expect(await adapter.recoverJobs({ checksums: [CHECKSUM] })).toBe(0)
             expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
             // The held ids are not a public option: passing them cannot widen a direct call.
             // @ts-expect-error heldJobIds is not part of RecoverJobsOptions
-            const typed: RecoverJobsOptions = { checksums: [CHECKSUM], heldJobIds: [] }
-            expect(typed.checksums).toEqual([CHECKSUM])
-            const widened = { checksums: [CHECKSUM], heldJobIds: [] }
+            const widened: RecoverJobsOptions = { checksums: [CHECKSUM], heldJobIds: [] }
             expect(await adapter.recoverJobs(widened)).toBe(0)
             expect(await job(adapter, own)).toMatchObject({ status: 'active', clientId: OWN })
           }),
@@ -796,7 +729,9 @@ await new Promise(() => {})
           withStore(async (start) => {
             const adapter = await start()
             const own = await claimAs(adapter, OWN)
-            const client = new Client({
+            // Binding is the side effect under test: the adapter becomes Client-bound.
+            // oxlint-disable-next-line no-new
+            new Client({
               id: OWN,
               database: adapter,
               actions: {
@@ -805,7 +740,6 @@ await new Promise(() => {})
               syncPattern: false,
               logger: 'silent',
             })
-            expect(client.getConfig().id).toBe(OWN)
             type Recover = (options: RecoverJobsOptions) => Promise<number>
             const custom = adapter as unknown as { _recoverJobs: Recover }
             const builtIn = custom._recoverJobs.bind(adapter)

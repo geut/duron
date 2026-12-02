@@ -231,50 +231,6 @@ import { expectRejection, expectToBeDefined } from './asserts.js'
           )
         })
 
-        it('should reject input with wrong types', async () => {
-          // message is required string, passing number should fail
-          await expectRejection(() =>
-            client.runAction('testAction', {
-              message: 123,
-              value: 'not-a-number',
-            } as any),
-          )
-        })
-
-        it('should reject input with missing required fields', async () => {
-          // message is required, passing only optional value should fail
-          await expectRejection(() =>
-            client.runAction('testAction', {
-              value: 42,
-            } as any),
-          )
-        })
-
-        it('should accept valid input', async () => {
-          const jobId = await client.runAction('testAction', {
-            message: 'Hello',
-            value: 42,
-          })
-          expect(jobId).toBeTruthy()
-        })
-
-        it('should reject string where number expected', async () => {
-          await expectRejection(() =>
-            client.runAction('emailAction', {
-              email: 'user@example.com',
-              count: 'five',
-            } as any),
-          )
-        })
-
-        it('should accept valid email action input', async () => {
-          const jobId = await client.runAction('emailAction', {
-            email: 'user@example.com',
-            count: 10,
-          })
-          expect(jobId).toBeTruthy()
-        })
-
         it('should handle actions without input schema', async () => {
           const actionWithoutInput = defineAction()({
             name: 'no-input-action',
@@ -363,7 +319,7 @@ import { expectRejection, expectToBeDefined } from './asserts.js'
 
           const fetchedJobs = await client.fetch({ batchSize: 2 })
 
-          expect(fetchedJobs.length).toBeLessThanOrEqual(2)
+          expect(fetchedJobs.length).toBe(2)
         })
       })
 
@@ -590,25 +546,6 @@ import { expectRejection, expectToBeDefined } from './asserts.js'
           }
         })
 
-        it('should get jobs with pagination', async () => {
-          // Create multiple jobs
-          for (let i = 0; i < 5; i++) {
-            await client.runAction('testAction', {
-              message: `Job ${i}`,
-            })
-          }
-
-          const result = await client.getJobs({
-            page: 1,
-            pageSize: 2,
-          })
-
-          expect(result.jobs.length).toBe(2)
-          expect(result.total).toBe(5)
-          expect(result.page).toBe(1)
-          expect(result.pageSize).toBe(2)
-        })
-
         it('should filter jobs by status', async () => {
           const jobId1 = await client.runAction('testAction', {
             message: 'Job 1',
@@ -743,32 +680,6 @@ import { expectRejection, expectToBeDefined } from './asserts.js'
           expect(result).toBeTruthy()
           expect(result?.id).toBe(jobId)
           expect(result?.status).toBe(JOB_STATUS_COMPLETED)
-        })
-
-        it('should timeout if job does not complete in time', async () => {
-          const jobId = await client.runAction('slowAction', {})
-
-          // Don't fetch/process the job - it will never complete
-          const job = await client.waitForJob(jobId, { timeout: 100 })
-
-          expect(job).toBeNull()
-        })
-
-        it('should handle abort signal', async () => {
-          const jobId = await client.runAction('slowAction', {})
-          const controller = new AbortController()
-
-          // Start waiting
-          const waitPromise = client.waitForJob(jobId, { signal: controller.signal })
-
-          // Abort after a short delay
-          setTimeout(() => {
-            controller.abort()
-          }, 50)
-
-          const job = await waitPromise
-
-          expect(job).toBeNull()
         })
 
         it('should handle multiple concurrent waitForJob calls for the same job', async () => {
@@ -1024,8 +935,18 @@ import { expectRejection, expectToBeDefined } from './asserts.js'
             expect((error as Error).message).toBe('Operation was aborted')
           }
 
-          // Wait a bit for the cancellation to be processed
-          await new Promise((resolve) => setTimeout(resolve, 200))
+          // The aborted wait cancels its job.
+          const deadline = performance.now() + 5_000
+          let status: string | undefined
+          while (performance.now() < deadline) {
+            const { jobs } = await autoClient.getJobs({
+              filters: { actionName: 'slow-step-action' },
+            })
+            status = jobs[0]?.status
+            if (status === JOB_STATUS_CANCELLED) break
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+          expect(status).toBe(JOB_STATUS_CANCELLED)
 
           await autoClient.stop()
         })

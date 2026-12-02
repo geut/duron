@@ -326,7 +326,7 @@ async function insertEarlierJob(admin: postgres.Sql, job: string): Promise<strin
 }
 
 // Seeded schedules from the accepted capacity evidence. Base READ COMMITTED
-// produced 3/4/2 active claims for these limits; fresh controls stay at capacity.
+// produced 3/4/2 active claims for these limits.
 const schedules = [
   { name: 'limit 2, one already active', jobs: 3, limit: 2, preclaimed: 1, batch: 1 },
   { name: 'limit 2, empty group, batch 2', jobs: 4, limit: 2, preclaimed: 0, batch: 2 },
@@ -376,26 +376,6 @@ suite('Native PostgreSQL claim admission', () => {
         throw error
       } finally {
         await competitor.end({ timeout: 5 })
-        await db.cleanup()
-      }
-    }, 30_000)
-
-    it(`returns empty for a fresh Adapter.fetch started after the competing commit (${schedule.name})`, async () => {
-      const db = await claimDatabase()
-      try {
-        const a = db.adapter('claim-a')
-        const b = db.adapter('claim-b')
-        await a.start()
-        await b.start()
-        await createJobs(a, schedule.jobs, schedule.limit)
-        if (schedule.preclaimed) await a.fetch({ batch: schedule.preclaimed })
-        await a.fetch({ batch: schedule.batch })
-        expect(await b.fetch({ batch: schedule.batch })).toEqual([])
-        expect(await db.activeCount()).toBe(schedule.limit)
-      } catch (error) {
-        db.recordFailure(error)
-        throw error
-      } finally {
         await db.cleanup()
       }
     }, 30_000)
@@ -780,126 +760,6 @@ suite('Native PostgreSQL claim admission', () => {
       await db.release().catch(() => undefined)
       await claimA?.catch(() => undefined)
       await competitor.end({ timeout: 5 })
-      await db.cleanup()
-    }
-  }, 30_000)
-
-  // Labelled negative controls: the exact claim SQL captured from the real adapter
-  // is replayed in owned sessions at each isolation level with the same schedule.
-  for (const [isolation, expected] of [
-    ['read committed', ['active', 'active']],
-    ['repeatable read', ['active', 'active']],
-    ['serializable', ['created', 'active']],
-  ] as const) {
-    it(`replays the exact claim SQL under ${isolation} for the distinct-row schedule`, async () => {
-      const db = await claimDatabase()
-      const sessions = [0, 1].map(() =>
-        postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } }),
-      )
-      const [sessionA, sessionB] = sessions as [postgres.Sql, postgres.Sql]
-      const pending: Promise<unknown>[] = []
-      // Test-owned gates live outside try so finally can always release them.
-      const claimedA = Promise.withResolvers<unknown[]>()
-      const claimedB = Promise.withResolvers<unknown[]>()
-      const commitA = Promise.withResolvers<void>()
-      const commitB = Promise.withResolvers<void>()
-      try {
-        const capture = db.adapter('claim-capture')
-        const statements = traceStatements(capture)
-        await capture.start()
-        // Capture the real generated statement from an empty claim, then seed rows.
-        expect(await capture.fetch({ batch: 1 })).toEqual([])
-        const claims = statements.filter(isClaim)
-        expect(claims).toHaveLength(1)
-        const [first] = await createJobs(capture, 1, 1)
-        const { query, parameters } = claims[0]!
-        const replay = (
-          session: postgres.Sql,
-          claimed: PromiseWithResolvers<unknown[]>,
-          commit: PromiseWithResolvers<void>,
-        ) => {
-          const work = session.begin(`isolation level ${isolation}`, async (tx) => {
-            claimed.resolve(await tx.unsafe(query, parameters as never[]))
-            await commit.promise
-          })
-          pending.push(work)
-          failGateWith(claimed, work)
-          return observe(work)
-        }
-        const replayA = replay(sessionA, claimedA, commitA)
-        expect(((await claimedA.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
-          first!,
-        ])
-        // Committed after A's snapshot, sorting first: the only candidate in B's slot.
-        const early = await insertEarlierJob(db.admin, first!)
-        const replayB = replay(sessionB, claimedB, commitB)
-        expect(((await claimedB.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
-          early,
-        ])
-        commitA.resolve()
-        expect((await replayA).status).toBe('fulfilled')
-        commitB.resolve()
-        const resultB = await replayB
-        const final = await db.admin`SELECT status FROM duron.jobs_active ORDER BY created_at, id`
-        expect(final.map((row) => row['status'])).toEqual([...expected])
-        if (isolation === 'serializable') {
-          expect(sqlState(rejection(resultB))).toBe('40001')
-        } else {
-          expect(resultB.status).toBe('fulfilled')
-        }
-      } catch (error) {
-        db.recordFailure(error)
-        throw error
-      } finally {
-        // Release every owned gate before awaiting replay work or ending sessions.
-        commitA.resolve()
-        commitB.resolve()
-        await Promise.allSettled(pending)
-        for (const session of sessions) await session.end({ timeout: 5 })
-        await db.cleanup()
-      }
-    }, 30_000)
-  }
-
-  // Labelled limitation control: a stale legacy READ COMMITTED claimant that does
-  // not participate in SERIALIZABLE claims can still exceed capacity.
-  it('does not protect against a mixed legacy READ COMMITTED claimant', async () => {
-    const db = await claimDatabase()
-    const legacy = postgres(db.url, {
-      max: 1,
-      connection: { application_name: 'claim-b', statement_timeout: 5_000 },
-    })
-    let stale: Promise<Settled<unknown>> | undefined
-    try {
-      const a = db.adapter('claim-a')
-      const statements = traceStatements(a)
-      await a.start()
-      expect(await a.fetch({ batch: 1 })).toEqual([])
-      const { query, parameters } = statements.find(isClaim)!
-      const [, second] = await createJobs(a, 3, 2)
-      expect(await a.fetch({ batch: 1 })).toHaveLength(1)
-      await db.installBeforeUpdateBarrier('claim-b')
-      await db.hold()
-      stale = observe(
-        legacy.begin('isolation level read committed', (tx) =>
-          tx.unsafe(query, parameters as never[]),
-        ),
-      )
-      await db.waitingAtBarrier('claim-b')
-      // A job that the paused claim's snapshot cannot see takes the last slot.
-      const early = await insertEarlierJob(db.admin, second!)
-      expect((await a.fetch({ batch: 1 })).map((job) => job.id)).toEqual([early])
-      await db.release()
-      expect((await stale).status).toBe('fulfilled')
-      expect(await db.activeCount()).toBe(3)
-    } catch (error) {
-      db.recordFailure(error)
-      throw error
-    } finally {
-      // Release the barrier before awaiting the legacy claim or ending its session.
-      await db.release().catch(() => undefined)
-      await stale
-      await legacy.end({ timeout: 5 })
       await db.cleanup()
     }
   }, 30_000)

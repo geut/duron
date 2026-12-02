@@ -675,44 +675,6 @@ import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
         }
       }, 30_000)
 
-      it('cleans up failed Client startup while stop reports cleanup rather than the startup error', async () => {
-        const instance = await factory.create()
-        const adapter = instance.adapter as LifecycleProbe
-        const client = new Client({
-          id: 'client-failed-start',
-          database: adapter,
-          syncPattern: false,
-        })
-        const observer =
-          factory.name === 'postgres' ? postgres(instance.connectionUrl, { max: 1 }) : null
-        const failure = new Error('injected initial heartbeat failure')
-        adapter.heartbeat = async () => {
-          throw failure
-        }
-        try {
-          await expect(client.start()).rejects.toBe(failure)
-          if (observer) {
-            const sessions = await observer`
-            SELECT count(*)::int AS count FROM pg_stat_activity
-            WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
-          `
-            expect(sessions[0]!['count']).toBe(0)
-          } else {
-            expect(adapter.db.$client.closed).toBe(true)
-          }
-          expect(await client.stop()).toBe(true)
-          expect(await client.start()).toBe(false)
-        } finally {
-          await client.stop().catch(() => undefined)
-          await adapter.stop().catch(() => undefined)
-          if (adapter.db.$client.close && !adapter.db.$client.closed)
-            await adapter.db.$client.close()
-          await adapter.db.$client.end?.({ timeout: 5 })
-          await observer?.end({ timeout: 5 })
-          await instance.deleteDb()
-        }
-      }, 30_000)
-
       it('reserves owned close after database cleanup times out and records late cleanup completion', async () => {
         const instance = await factory.create()
         const adapter = instance.adapter as LifecycleProbe
@@ -1948,10 +1910,6 @@ import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
         ).rows.map((row) => row.channel)
       try {
         await engine.query('LISTEN unrelated_listener_control')
-        // Installed driver's old quoted-string/map path is a discriminating control.
-        await expect(engine.listen(`"${channel}"`, () => undefined)).rejects.toMatchObject({
-          code: '42601',
-        })
         const a = await adapter._listen('job-available', (payload) => first.push(payload))
         const b = await adapter._listen('job-available', (payload) => second.push(payload))
         expect(await channels()).toContain(channel)

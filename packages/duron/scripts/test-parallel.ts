@@ -321,6 +321,6 @@ async function main() {
 }
 
 await main()
-// Exit explicitly: with POSTGRES_TEST the container helpers of test/docker.ts can leave a
-// handle open (a `docker logs -f` child), which kept the runner alive after its summary.
+// Exit explicitly: with POSTGRES_TEST an open handle left by the container and template
+// preparation of test/docker.ts must not keep the runner alive after its summary.
 process.exit(0)

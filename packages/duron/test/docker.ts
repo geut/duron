@@ -192,17 +192,22 @@ export async function waitForContainer(containerName: string, timeoutMs = 60_000
   const promise = (async () => {
     const deadline = performance.now() + timeoutMs
     for (;;) {
-      const ready = await execFile('docker', [
-        'exec',
-        containerName,
-        'pg_isready',
-        '-h',
-        '127.0.0.1',
-        '-U',
-        'duron',
-        '-d',
-        'duron',
-      ]).then(
+      const ready = await execFile(
+        'docker',
+        [
+          'exec',
+          containerName,
+          'pg_isready',
+          '-h',
+          '127.0.0.1',
+          '-U',
+          'duron',
+          '-d',
+          'duron',
+          // A docker exec that hangs counts as not ready, so the deadline still applies.
+        ],
+        { timeout: 5_000 },
+      ).then(
         () => true,
         () => false,
       )
@@ -221,7 +226,7 @@ export async function waitForContainer(containerName: string, timeoutMs = 60_000
 
 /**
  * Set by scripts/test-parallel.ts for its test processes after it prepared the container
- * (`prepareNativeTests`), so each process skips the `docker` checks and the settle sleep.
+ * (`prepareNativeTests`), so each process skips the `docker` checks and the readiness poll.
  */
 export const CONTAINER_READY_ENV = 'DURON_TEST_CONTAINER_READY'
 

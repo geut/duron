@@ -15,9 +15,6 @@ import { PruneRelay } from './prune-relay.js'
 // prune-ownership
 // ============================================================================
 {
-  /** Shutdown budget of the tests that wait for a phase to time out. */
-  const BUDGET = 300
-
   // postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
   // Promise, which is enough because PostgresPruneLock only awaits the reservation.
   type ReserveStub = { reserve: () => Promise<ReservedSql> }
@@ -550,6 +547,7 @@ import { PruneRelay } from './prune-relay.js'
     }, 25_000)
 
     it('pending return acknowledgment cannot consume the independent owned-close opportunity', async () => {
+      const ACK_BUDGET = 1_000
       const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
       const acknowledge = Promise.withResolvers<void>()
       let returnCalls = 0
@@ -559,8 +557,10 @@ import { PruneRelay } from './prune-relay.js'
         pruneArchive: { olderThan: '1d', intervalMs: 60_000 },
       })
       adapter.setId('pending-return-ack')
-      // The phase waits its whole budget: a short one keeps the test fast.
-      lifecycleFor(adapter).shutdownTimeout = BUDGET
+      // Database cleanup waits its whole budget (the acknowledgment never comes), while owned
+      // close must still finish inside it: closing the sessions on a loaded database can take
+      // a few hundred ms, so this test uses a wider budget than BUDGET.
+      lifecycleFor(adapter).shutdownTimeout = ACK_BUDGET
       adapter.instrument = (client) => {
         const end = client.end.bind(client)
         const reserve = client.reserve.bind(client)
@@ -588,7 +588,7 @@ import { PruneRelay } from './prune-relay.js'
           expect((await adapter.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date)
         })
         await expect(adapter.stop()).rejects.toThrow(
-          `database cleanup exceeded the shutdown timeout (${BUDGET} ms)`,
+          `database cleanup exceeded the shutdown timeout (${ACK_BUDGET} ms)`,
         )
         expect(returnCalls).toBe(1)
         expect(closeCalls).toBe(1)

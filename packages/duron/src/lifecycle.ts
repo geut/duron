@@ -24,26 +24,54 @@ export function lifecycleFor(adapter: object): Lifecycle {
   return lifecycle
 }
 
-// Refusals of the stop gate (lifecycle and adapter admission, SQL continuation).
-const STOP_GATE_MESSAGES = new Set([
-  'Lifecycle is not accepting work',
-  'Lifecycle ordinary work has drained',
-  'Lifecycle SQL resources are unavailable',
-  'Adapter is not accepting work',
-])
+/** The refusals of the stop gate: lifecycle and adapter admission, and SQL continuation. */
+const STOP_GATE_MESSAGES = {
+  'not accepting': 'Lifecycle is not accepting work',
+  drained: 'Lifecycle ordinary work has drained',
+  'sql unavailable': 'Lifecycle SQL resources are unavailable',
+  'adapter not accepting': 'Adapter is not accepting work',
+} as const
+
+export type StopGate = keyof typeof STOP_GATE_MESSAGES
+
+/**
+ * The brand of a {@link StopGateError}. A registered symbol, so `isStopFailure` also recognizes
+ * the error of another loaded copy of duron (for example `dist` and `src`, or a duplicate
+ * install), where `instanceof` fails.
+ */
+const STOP_GATE_BRAND = Symbol.for('duron.stopGate')
+
+/**
+ * Internal: a refusal of the stop gate (work or SQL refused because stop began or drained).
+ * One class, so `isStopFailure` recognizes it by its brand, not by its message. Its `name`
+ * stays `Error`, so the messages users see are unchanged. The brand (on the prototype) and
+ * `gate` are not enumerable, so a serialized error has no extra fields.
+ */
+export class StopGateError extends Error {
+  declare readonly gate: StopGate
+
+  constructor(gate: StopGate) {
+    super(STOP_GATE_MESSAGES[gate])
+    Object.defineProperty(this, 'gate', { value: gate })
+  }
+
+  get [STOP_GATE_BRAND](): true {
+    return true
+  }
+}
 
 /**
  * Internal: true when `error`, or one of its causes, is a failure that stopping causes or
- * explains: a stop-gate refusal, or a claim serialization failure (SQLSTATE 40001) that is
- * no longer retried once stop began. Callers log these at debug level after stop began;
- * every other error keeps its error level.
+ * explains: a stop-gate refusal ({@link StopGateError}), or a claim serialization failure
+ * (SQLSTATE 40001) that is no longer retried once stop began. Callers log these at debug level
+ * after stop began; every other error keeps its error level.
  */
 export function isStopFailure(error: unknown): boolean {
   const seen = new Set<unknown>()
   let cause = error
   while (cause instanceof Error && !seen.has(cause)) {
     seen.add(cause)
-    if (STOP_GATE_MESSAGES.has(cause.message)) return true
+    if ((cause as { [STOP_GATE_BRAND]?: unknown })[STOP_GATE_BRAND] === true) return true
     if ('code' in cause && cause.code === '40001') return true
     cause = cause.cause
   }
@@ -412,7 +440,7 @@ export class Lifecycle {
       (this.#terminal &&
         !(caller?.lifecycle === this && caller.active && caller.kind === 'operation'))
     ) {
-      return Promise.reject(new Error('Lifecycle is not accepting work'))
+      return Promise.reject(new StopGateError('not accepting'))
     }
     const promise = this.#inContext('operation', work, options?.userCode, options?.root)
     this.#observe(promise, this.#work)
@@ -429,7 +457,7 @@ export class Lifecycle {
       !this.closing
     )
       return
-    if (!this.#ordinaryOpen) throw new Error('Lifecycle ordinary work has drained')
+    if (!this.#ordinaryOpen) throw new StopGateError('drained')
   }
 
   quiesce(): void {

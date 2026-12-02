@@ -169,8 +169,10 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         // Passes of the re-established coordination (after the loss) do not prune, so the
         // direct pruneArchive below finds the job.
         const scheduled = (
-          this as unknown as { scheduledPrune: { getStore(): boolean | undefined } }
-        ).scheduledPrune.getStore()
+          this as unknown as {
+            pruneScheduler: { scheduled: { getStore(): boolean | undefined } }
+          }
+        ).pruneScheduler.scheduled.getStore()
         if (entered && scheduled) return 0
         if (entered) return super._pruneArchive(options)
         entered = true

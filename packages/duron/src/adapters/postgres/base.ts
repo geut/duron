@@ -28,7 +28,7 @@ import {
   STEP_STATUS_COMPLETED,
   STEP_STATUS_FAILED,
 } from '../../constants.js'
-import { lifecycleFor, throwLifecycleErrors } from '../../lifecycle.js'
+import { StopGateError, lifecycleFor } from '../../lifecycle.js'
 import { type WaitReadBudget, registerWaitReadExecutor } from '../../wait-read.js'
 import {
   Adapter,
@@ -63,7 +63,13 @@ import {
   type TimeTravelJobOptions,
 } from '../adapter.js'
 
+import { JOB_COLUMNS, STEP_COLUMNS, columnNames, copiedColumns } from './columns.js'
 import { pruneLockKeyText } from './prune-key.js'
+import {
+  type PruneLockReplacement,
+  PruneScheduler,
+  type PruneSchedulerConfig,
+} from './prune-scheduler.js'
 import createSchema from './schema.js'
 
 export type Schema = ReturnType<typeof createSchema>
@@ -164,22 +170,7 @@ function sqlStateError(error: unknown, code: string): Error | undefined {
   return undefined
 }
 
-export interface PruneSchedulerConfig {
-  olderThan: string | Date | number
-  intervalMs: number
-  batchSize?: number
-  maxBatches?: number
-}
-
-/**
- * How a retired isolated prune lock may be replaced:
- * - `none`: scheduling stays retired until the adapter restarts;
- * - `lost`: its established session was lost; the next tick replaces it;
- * - `unreachable`: a replacement lock could not connect; a later tick retries after a backoff;
- * - `failed`: a replacement lock failed with another fault that is not a single-owner risk
- *   (rejected credentials, configuration); a later tick retries after a backoff.
- */
-export type PruneLockReplacement = 'none' | 'lost' | 'unreachable' | 'failed'
+export type { PruneLockReplacement, PruneSchedulerConfig }
 
 export interface AdapterOptions<Connection> {
   connection: Connection
@@ -199,24 +190,8 @@ export abstract class PostgresBaseAdapter<
   protected schema: string = 'duron'
   protected migrateOnStart: boolean = true
 
-  // Scheduler state
-  private pruneTimer: ReturnType<typeof setInterval> | null = null
-  private pruneRunning = false
-  private pruneRetired = false
-  private pruneCoordinationErrors: unknown[] = []
-  private pruneFaultClose: Promise<void> | undefined
-  /** Set once the isolated lock client of a retirement closed successfully. */
-  private pruneFaultClosed = false
-  /** Consecutive replacement locks that failed to start, and the next attempt time. */
-  private pruneReplaceFailures = 0
-  private pruneReplaceAt = 0
-  /** When the current retirement started: a replacement backoff counts from the failure. */
-  private pruneRetiredAt = 0
-  /** Monotonic clock of the prune scheduler. */
-  private pruneClock = () => performance.now()
-  private readonly scheduledPrune = new AsyncLocalStorage<boolean>()
-  private pruneConfig: PruneSchedulerConfig | null = null
-  private lastPrunedAt: Date | null = null
+  /** The scheduled archive prune (see prune-scheduler.ts). */
+  private readonly pruneScheduler: PruneScheduler
   private initialized = false
   protected ownedClosed = false
   private readonly claimRetryWakers = new Set<() => void>()
@@ -245,15 +220,24 @@ export abstract class PostgresBaseAdapter<
     this.connection = options.connection
     this.schema = options.schema ?? 'duron'
     this.migrateOnStart = options.migrateOnStart ?? true
-    this.pruneConfig = options.pruneArchive ?? null
+    this.pruneScheduler = new PruneScheduler(options.pruneArchive ?? null, {
+      lifecycle: lifecycleFor(this),
+      logger: () => this.logger,
+      acquire: () => this._acquirePruneLock(),
+      release: () => this._releasePruneLock(),
+      prune: (pruneOptions) => this._pruneArchive(pruneOptions),
+      close: () => this._closePruneLock(),
+      replacement: () => this._pruneLockReplacement(),
+      retire: (error) => this._retirePruning(error),
+      reset: () => this._resetPruneLock(),
+    })
 
     this.tables = createSchema(this.schema)
 
     this._initDb()
-    this._guardTransactions()
     registerWaitReadExecutor(this, (budget, work) => this._executeWaitRead(budget, work))
     lifecycleFor(this).onQuiesce(() => {
-      this._stopScheduler()
+      this.pruneScheduler.stop()
       // Stop ends pending claim-retry delays at once; their claims then surface the conflict.
       // Each waker deletes itself; deleting the current entry is safe during Set iteration.
       for (const wake of this.claimRetryWakers) wake()
@@ -268,26 +252,36 @@ export abstract class PostgresBaseAdapter<
   protected _assertSql(): void {
     const waitRead = this.waitReadContext.getStore()
     if (waitRead?.active) waitRead.budget.remaining(waitRead.budget.stage)
-    if (this.scheduledPrune.getStore() && this.pruneRetired) {
+    if (this.pruneScheduler.scheduledSqlRetired) {
       throw new Error('Scheduled prune coordination is retired')
     }
     lifecycleFor(this).assertContinuation()
-    if (!this._canCleanup()) throw new Error('Lifecycle SQL resources are unavailable')
+    if (!this._canCleanup()) throw new StopGateError('sql unavailable')
   }
 
-  private _guardTransactions(): void {
-    const transaction = this.db.transaction.bind(this.db)
-    this.db.transaction = (work, config) => {
+  /**
+   * Run `work` in a transaction of the adapter's database, with the SQL gates of
+   * `_assertSql` before BEGIN, at the start of the callback and after it: the driver owns
+   * COMMIT/ROLLBACK outside Drizzle's statement logger, so a callback that completes after
+   * the drain rejects here and rolls back instead of committing. Every built-in transaction
+   * uses it.
+   *
+   * A subclass that opens its own transactions must use `this._transaction()` too: a direct
+   * `this.db.transaction()` does not get these gates, so it can commit after stop drained the
+   * adapter. Nested `tx.transaction()` savepoints run inside the outer callback and are not
+   * gated separately.
+   */
+  protected _transaction<T>(
+    work: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<T>,
+    config?: Parameters<Database['transaction']>[1],
+  ): Promise<T> {
+    this._assertSql()
+    return this.db.transaction(async (tx) => {
       this._assertSql()
-      return transaction(async (tx) => {
-        this._assertSql()
-        const result = await work(tx)
-        // The driver owns COMMIT/ROLLBACK outside Drizzle's statement logger.
-        // Reject here so it can roll back instead of committing a late callback.
-        this._assertSql()
-        return result
-      }, config)
-    }
+      const result = await work(tx)
+      this._assertSql()
+      return result
+    }, config) as Promise<T>
   }
 
   // Wait-only context; public reads and protected overrides remain real calls.
@@ -350,7 +344,7 @@ export abstract class PostgresBaseAdapter<
     migrationsSchema: string,
     migrate: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<unknown>,
   ): Promise<void> {
-    await this.db.transaction(
+    await this._transaction(
       async (tx) => {
         await tx.execute(
           sql`SELECT pg_advisory_xact_lock(hashtextextended(${`duron:migrate:${migrationsSchema}`}, 0))`,
@@ -404,7 +398,7 @@ export abstract class PostgresBaseAdapter<
 
     // Start archive prune scheduler if configured
     if (!lifecycleFor(this).accepting) return
-    this._startScheduler()
+    this.pruneScheduler.start()
     this.initialized = true
   }
 
@@ -479,7 +473,7 @@ export abstract class PostgresBaseAdapter<
   }
 
   protected async _stop() {
-    this._stopScheduler()
+    this.pruneScheduler.stop()
     // A constructed adapter without an identity could never register liveness.
     if (this.id === undefined) return
     if (!lifecycleFor(this).drained) {
@@ -572,79 +566,13 @@ export abstract class PostgresBaseAdapter<
     }
   }
 
+  /** Retire scheduled pruning after a coordination fault (see PruneScheduler.retire). */
   protected _retirePruning(error: unknown): void {
-    this.pruneCoordinationErrors.push(error)
-    if (!this.pruneRetired) this.pruneRetiredAt = this.pruneClock()
-    this.pruneRetired = true
-    // The timer keeps ticking: a later tick re-establishes coordination once the isolated
-    // lock client is confirmed closed (see `_reestablishPruning`), or reports the retired state.
-    if (!lifecycleFor(this).accepting) return
-    // The hook uses the other query pool and may remain pending indefinitely.
-    // Start isolated cleanup now; retain this observer's outcome for the pass's
-    // ordered error report instead of replacing it with a later cached success.
-    const closing = (this.pruneFaultClose ??= this._observePruneLockClose())
-    if (this.pruneRunning) {
-      void closing.catch(() => undefined)
-    } else {
-      void closing
-        .catch((closeError) => {
-          throw new AggregateError(
-            [error, closeError],
-            'Prune coordination and isolated close failed',
-          )
-        })
-        .then(
-          () => {
-            if (!this._logReplaceableRetirement(error)) {
-              this.logger?.error(error, 'Scheduled prune coordination retired')
-            }
-          },
-          (failure) => this.logger?.error(failure, 'Scheduled prune coordination retired'),
-        )
-    }
+    this.pruneScheduler.retire(error)
   }
 
   protected async _closePruneLock(): Promise<void> {
     // PGLite has no isolated resource: its engine stays available until normal stop.
-  }
-
-  /**
-   * Logs a retirement whose lock a later tick replaces, and returns true. Returns false for a
-   * retirement that is final. A lost established session and a replacement that could not
-   * connect are benign and self-healing (idle timeouts, failovers): warn. A replacement that
-   * failed with another fault (rejected credentials) is retried too, but each attempt is an
-   * error.
-   */
-  private _logReplaceableRetirement(err: unknown): boolean {
-    // During a stop no later tick runs. The fault can also be the stop's own close of the lock
-    // client (postgres.js CONNECTION_DESTROYED): the caller reports it as an error.
-    if (!lifecycleFor(this).accepting) return false
-    switch (this._pruneLockReplacement()) {
-      case 'lost':
-        this.logger?.warn(
-          { err },
-          'Scheduled prune coordination session lost; a later tick re-establishes it',
-        )
-        return true
-      case 'unreachable':
-        this.logger?.warn(
-          { err },
-          'Scheduled prune replacement lock could not connect; a later tick retries it',
-        )
-        return true
-      case 'failed':
-        this.logger?.error(err, 'Scheduled prune replacement lock failed; a later tick retries it')
-        return true
-      case 'none':
-        return false
-    }
-  }
-
-  /** The retirement's isolated close; records its success for re-establishment. */
-  private _observePruneLockClose(): Promise<void> {
-    return this._closePruneLock().then(() => {
-      this.pruneFaultClosed = true
-    })
   }
 
   /**
@@ -662,156 +590,6 @@ export abstract class PostgresBaseAdapter<
 
   /** Drop the closed isolated lock so the next acquisition builds a new one. */
   protected _resetPruneLock(): void {}
-
-  /**
-   * Called by a tick while retired and no pass runs. Re-establishes coordination when the
-   * old lock client is confirmed closed; otherwise reports that the tick is skipped.
-   */
-  private _reestablishPruning(interval: number): boolean {
-    const replacement = this.pruneFaultClosed ? this._pruneLockReplacement() : 'none'
-    if (replacement !== 'none') {
-      if (replacement !== 'lost') {
-        // A replacement could not start: retry with a bounded backoff of the interval doubled
-        // per consecutive failure, at most five minutes, counted from the failure.
-        const now = this.pruneClock()
-        if (this.pruneReplaceAt === 0) {
-          this.pruneReplaceFailures++
-          const delay = Math.max(
-            interval,
-            Math.min(interval * 2 ** (this.pruneReplaceFailures - 1), 300_000),
-          )
-          this.pruneReplaceAt = this.pruneRetiredAt + delay
-          const details = { failures: this.pruneReplaceFailures, delay }
-          const message =
-            'Scheduled prune replacement lock failed to start; retrying after a backoff'
-          if (replacement === 'failed') this.logger?.error(details, message)
-          else this.logger?.warn(details, message)
-        }
-        // Ticks are one interval apart and can fire slightly early. The tick nearest to the due
-        // time retries: waiting for the tick after it would add a whole interval.
-        if (now + interval / 2 < this.pruneReplaceAt) return false
-      }
-      this.pruneReplaceAt = 0
-      this._resetPruneLock()
-      this.pruneRetired = false
-      this.pruneFaultClose = undefined
-      this.pruneFaultClosed = false
-      // The old retirement's errors were already reported (logged); keep the list bounded.
-      this.pruneCoordinationErrors = []
-      this.logger?.info('Scheduled prune coordination re-established on a new lock session')
-      return true
-    }
-    this.logger?.warn('Scheduled prune skipped: coordination is retired')
-    return false
-  }
-
-  /**
-   * Start the archive prune scheduler.
-   */
-  private _startScheduler(): void {
-    const config = this.pruneConfig
-    const lifecycle = lifecycleFor(this)
-    if (!config || !lifecycle.accepting) return
-
-    // Run immediately on start, then on interval
-    this._pruneTick(config).catch((err) => this.logger?.error(err, 'Initial prune run failed'))
-    this.pruneTimer = setInterval(() => this._pruneTick(config), config.intervalMs)
-  }
-
-  /** One scheduler tick: re-establish a retired coordination if possible, then run a pass. */
-  private _pruneTick(config: PruneSchedulerConfig): Promise<void> {
-    const lifecycle = lifecycleFor(this)
-    if (!lifecycle.accepting || this.pruneRunning) return Promise.resolve()
-    if (this.pruneRetired && !this._reestablishPruning(config.intervalMs)) {
-      return Promise.resolve()
-    }
-    this.pruneRunning = true
-    const coordinationStart = this.pruneCoordinationErrors.length
-    return lifecycle
-      .run(async () => {
-        const pruneErrors: unknown[] = []
-        let acquired = false
-        try {
-          acquired = await this._acquirePruneLock()
-          // The lock session works again: a later failed replacement starts a new backoff. An
-          // acquisition that resolves false after its lock retired (its bootstrap session
-          // closed while reserve() was pending) is a failed replacement.
-          if (acquired || !this.pruneRetired) this.pruneReplaceFailures = 0
-        } catch (error) {
-          this._retirePruning(error)
-        }
-        if (acquired) {
-          try {
-            // A late acquisition must not start a hook after stop or loss.
-            if (lifecycle.accepting && !this.pruneRetired) {
-              const deleted = await this.scheduledPrune.run(true, () =>
-                this._pruneArchive({
-                  olderThan: config.olderThan,
-                  batchSize: config.batchSize,
-                  maxBatches: config.maxBatches,
-                }),
-              )
-              this.lastPrunedAt = new Date()
-              this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
-            }
-          } catch (error) {
-            pruneErrors.push(error)
-          } finally {
-            try {
-              await this._releasePruneLock()
-            } catch (error) {
-              this._retirePruning(error)
-            }
-          }
-        }
-        const closeErrors: unknown[] = []
-        // Observe a started fault close even if stop has since quiesced the
-        // adapter. Positive resource release does not erase its earlier error.
-        if (this.pruneFaultClose || (this.pruneRetired && lifecycle.accepting)) {
-          try {
-            await (this.pruneFaultClose ??= this._observePruneLockClose())
-          } catch (error) {
-            closeErrors.push(error)
-          }
-        }
-        const coordinationErrors = this.pruneCoordinationErrors.slice(coordinationStart)
-        // Only a retirement whose lock a later tick replaces is logged here; see
-        // `_logReplaceableRetirement` for its level.
-        if (
-          !pruneErrors.length &&
-          !closeErrors.length &&
-          coordinationErrors.length &&
-          this.pruneRetired &&
-          this._logReplaceableRetirement(
-            coordinationErrors.length === 1
-              ? coordinationErrors[0]
-              : new AggregateError(coordinationErrors, 'Scheduled prune coordination failed'),
-          )
-        ) {
-          return
-        }
-        throwLifecycleErrors(
-          [...pruneErrors, ...coordinationErrors, ...closeErrors],
-          'Scheduled prune failed: prune first, then coordination/release/close failures',
-        )
-      })
-      .catch((error) => this.logger?.error(error, 'Error in prune scheduler'))
-      .finally(() => {
-        // This pass reported its coordination errors; do not retain them.
-        this.pruneCoordinationErrors.splice(coordinationStart)
-        this.pruneRunning = false
-      })
-  }
-
-  /**
-   * Stop the archive prune scheduler.
-   */
-  private _stopScheduler(): void {
-    if (this.pruneTimer) {
-      clearInterval(this.pruneTimer)
-      this.pruneTimer = null
-    }
-  }
 
   // ============================================================================
   // Job Methods
@@ -871,19 +649,31 @@ export abstract class PostgresBaseAdapter<
   ): SQL {
     const archive = this.tables.jobsArchiveTable
     return sql`
-      INSERT INTO ${archive} (
-        id, action_name, group_key, description, status, checksum, input, output, error,
-        timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
-        concurrency_step_limit, created_at, updated_at
-      )
-      SELECT
-        id, action_name, group_key, description, ${status}, checksum, input,
-        ${'output' in replace ? jsonParam(replace.output, archive.output) : sql`output`},
-        ${'error' in replace ? jsonParam(replace.error, archive.error) : sql`error`},
-        timeout_ms, expires_at, started_at, now(), client_id, concurrency_limit,
-        concurrency_step_limit, created_at, now()
+      INSERT INTO ${archive} (${columnNames(JOB_COLUMNS)})
+      SELECT ${copiedColumns(JOB_COLUMNS, {
+        status: sql`${status}`,
+        ...('output' in replace ? { output: jsonParam(replace.output, archive.output) } : {}),
+        ...('error' in replace ? { error: jsonParam(replace.error, archive.error) } : {}),
+        finished_at: sql`now()`,
+        updated_at: sql`now()`,
+      })}
       FROM ${this.tables.jobsActiveTable}
       WHERE id = ${jobId}
+    `
+  }
+
+  /**
+   * Build the statement that copies the active steps matching `where` into the archive,
+   * with `job_finished_at` set to the database time (`now()`).
+   */
+  #archiveSteps(where: SQL): SQL {
+    return sql`
+      INSERT INTO ${this.tables.jobStepsArchiveTable} (
+        ${columnNames(STEP_COLUMNS)}, job_finished_at
+      )
+      SELECT ${copiedColumns(STEP_COLUMNS)}, now()
+      FROM ${this.tables.jobStepsActiveTable}
+      WHERE ${where}
     `
   }
 
@@ -893,7 +683,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
   protected async _completeJob({ jobId, output }: CompleteJobOptions) {
-    return this.db.transaction(async (tx) => {
+    return this._transaction(async (tx) => {
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
         .select({ id: this.tables.jobsActiveTable.id })
@@ -916,21 +706,7 @@ export abstract class PostgresBaseAdapter<
       await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_COMPLETED, { output }))
 
       // 3. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, now()
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
       // 4. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
@@ -945,7 +721,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
   protected async _failJob({ jobId, error }: FailJobOptions) {
-    return this.db.transaction(async (tx) => {
+    return this._transaction(async (tx) => {
       // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
         .select({ id: this.tables.jobsActiveTable.id })
@@ -967,21 +743,7 @@ export abstract class PostgresBaseAdapter<
       await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_FAILED, { error }))
 
       // 3. Archive steps using INSERT ... SELECT
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, now()
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
       // 4. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
@@ -1006,7 +768,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   protected async _cancelJob({ jobId }: CancelJobOptions) {
-    return this.db.transaction(async (tx) => {
+    return this._transaction(async (tx) => {
       // 1. Lock the job row first, with the unchanged guard
       const [job] = await tx
         .select({ id: this.tables.jobsActiveTable.id })
@@ -1040,21 +802,7 @@ export abstract class PostgresBaseAdapter<
       await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_CANCELLED))
 
       // 4. Archive steps using INSERT ... SELECT
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, now()
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
       // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
@@ -1223,7 +971,7 @@ export abstract class PostgresBaseAdapter<
     stepId: string,
     rejected: symbol,
   ): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
+    return this._transaction(async (tx) => {
       // Lock the archived job first (a no-op when it is not archived): a concurrent prune
       // cannot delete it between the job copy and the step copy below.
       await tx.execute(sql`
@@ -1235,29 +983,15 @@ export abstract class PostgresBaseAdapter<
       // created in the same millisecond. Each statement is a no-op for a job that is not
       // archived. ON CONFLICT DO NOTHING handles concurrent time travel of the same job.
       await tx.execute(sql`
-        INSERT INTO ${this.tables.jobsActiveTable} (
-          id, action_name, group_key, description, status, checksum, input, output, error,
-          timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
-          concurrency_step_limit, created_at, updated_at
-        )
-        SELECT
-          id, action_name, group_key, description, status, checksum, input, output, error,
-          timeout_ms, expires_at, started_at, finished_at, client_id, concurrency_limit,
-          concurrency_step_limit, created_at, updated_at
+        INSERT INTO ${this.tables.jobsActiveTable} (${columnNames(JOB_COLUMNS)})
+        SELECT ${copiedColumns(JOB_COLUMNS)}
         FROM ${this.tables.jobsArchiveTable}
         WHERE id = ${jobId}
         ON CONFLICT DO NOTHING
       `)
       await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsActiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at, updated_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at, updated_at
+        INSERT INTO ${this.tables.jobStepsActiveTable} (${columnNames(STEP_COLUMNS)})
+        SELECT ${copiedColumns(STEP_COLUMNS)}
         FROM ${this.tables.jobStepsArchiveTable}
         WHERE job_id = ${jobId}
         ON CONFLICT DO NOTHING
@@ -1628,7 +1362,7 @@ export abstract class PostgresBaseAdapter<
     const timeouts = await this._claimTimeouts()
     let claim: Promise<Job[]> | undefined
     try {
-      return await this.db.transaction(
+      return await this._transaction(
         (tx) => {
           // No statement before the claim statement takes a snapshot: its snapshot begins
           // after the lock is granted. Both settings are LOCAL to this transaction.
@@ -1837,34 +1571,18 @@ export abstract class PostgresBaseAdapter<
           FOR UPDATE OF j SKIP LOCKED
         ),
         archived_jobs AS (
-          INSERT INTO ${this.tables.jobsArchiveTable} (
-            id, action_name, group_key, description, checksum, input, output, error,
-            status, timeout_ms, expires_at, started_at, finished_at, client_id,
-            concurrency_limit, concurrency_step_limit, created_at, updated_at
-          )
-          SELECT
-            id, action_name, group_key, description, checksum, input, output,
-            jsonb_build_object('message', 'Job expired after exceeding timeout'),
-            ${JOB_STATUS_FAILED},
-            timeout_ms, expires_at, started_at, now(), client_id,
-            concurrency_limit, concurrency_step_limit, created_at, now()
+          INSERT INTO ${this.tables.jobsArchiveTable} (${columnNames(JOB_COLUMNS)})
+          SELECT ${copiedColumns(JOB_COLUMNS, {
+            status: sql`${JOB_STATUS_FAILED}`,
+            error: sql`jsonb_build_object('message', 'Job expired after exceeding timeout')`,
+            finished_at: sql`now()`,
+            updated_at: sql`now()`,
+          })}
           FROM locked_expired_jobs
           RETURNING id, checksum
         ),
         archived_steps AS (
-          INSERT INTO ${this.tables.jobStepsArchiveTable} (
-            id, job_id, parent_step_id, parallel, name, status, output, error,
-            started_at, finished_at, timeout_ms, expires_at, retries_limit,
-            retries_count, delayed_ms, history_failed_attempts, created_at,
-            updated_at, job_finished_at
-          )
-          SELECT
-            id, job_id, parent_step_id, parallel, name, status, output, error,
-            started_at, finished_at, timeout_ms, expires_at, retries_limit,
-            retries_count, delayed_ms, history_failed_attempts, created_at,
-            updated_at, now()
-          FROM ${this.tables.jobStepsActiveTable}
-          WHERE job_id IN (SELECT id FROM archived_jobs)
+          ${this.#archiveSteps(sql`job_id IN (SELECT id FROM archived_jobs)`)}
         ),
         deleted_jobs AS (
           DELETE FROM ${this.tables.jobsActiveTable} j
@@ -1938,7 +1656,7 @@ export abstract class PostgresBaseAdapter<
   ): Promise<number> {
     let phase: Promise<number> | undefined
     try {
-      return await this.db.transaction((tx) => {
+      return await this._transaction((tx) => {
         phase = (async () => {
           const locked: { id: string }[] = this._map(await tx.execute<{ id: string }>(lockJobs))
           if (locked.length === 0) return 0
@@ -3099,7 +2817,7 @@ export abstract class PostgresBaseAdapter<
       stepsCount: Number(stepsResult[0]?.count ?? 0),
       oldestJobDate: oldestDate,
       totalSizeBytes: null,
-      lastPrunedAt: this.lastPrunedAt,
+      lastPrunedAt: this.pruneScheduler.lastPrunedAt,
     }
   }
 }

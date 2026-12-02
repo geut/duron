@@ -5,7 +5,7 @@ import postgres from 'postgres'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
-import { driverEndTimeout, lifecycleFor } from '../src/lifecycle.js'
+import { StopGateError, driverEndTimeout, isStopFailure, lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
@@ -999,5 +999,41 @@ describe('driverEndTimeout', () => {
       lifecycle.shutdownTimeout = timeout
       expect(driverEndTimeout(lifecycle)).toBeCloseTo(seconds, 10)
     }
+  })
+})
+
+describe('StopGateError', () => {
+  it('keeps the gate messages and is recognized by type, also as a cause', async () => {
+    const lifecycle = lifecycleFor({})
+    lifecycle.quiesce()
+    const refused = await lifecycle.run(async () => undefined).catch((error: unknown) => error)
+    expect(refused).toBeInstanceOf(StopGateError)
+    expect(String(refused)).toBe('Error: Lifecycle is not accepting work')
+    expect(isStopFailure(refused)).toBe(true)
+    expect(isStopFailure(new Error('wrapped', { cause: refused }))).toBe(true)
+    expect(new StopGateError('drained').message).toBe('Lifecycle ordinary work has drained')
+    expect(new StopGateError('sql unavailable').message).toBe(
+      'Lifecycle SQL resources are unavailable',
+    )
+    expect(new StopGateError('adapter not accepting').message).toBe('Adapter is not accepting work')
+    expect(isStopFailure(new Error('another failure'))).toBe(false)
+  })
+
+  it('is recognized across two loaded copies of duron, and keeps a plain error shape', () => {
+    // A StopGateError of another module instance: another class with the shared brand.
+    class OtherCopyStopGateError extends Error {
+      get [Symbol.for('duron.stopGate')]() {
+        return true
+      }
+    }
+    const foreign = new OtherCopyStopGateError('Lifecycle is not accepting work')
+    expect(foreign).not.toBeInstanceOf(StopGateError)
+    expect(isStopFailure(foreign)).toBe(true)
+    expect(isStopFailure(new Error('wrapped', { cause: foreign }))).toBe(true)
+    const local = new StopGateError('drained')
+    expect(local).toBeInstanceOf(StopGateError)
+    expect(local.gate).toBe('drained')
+    // The brand and the gate are not own enumerable fields of a serialized (logged) error.
+    expect(Object.keys(local)).toEqual([])
   })
 })

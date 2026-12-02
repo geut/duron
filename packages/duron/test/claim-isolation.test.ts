@@ -527,11 +527,14 @@ suite('Native PostgreSQL claim admission', () => {
       expect(settled).toBe(false)
       expect(stopped).toBe(false)
       relay.flush()
-      // The admitted manual fetch returns its actual claim, but no handler starts after stop.
+      // The admitted manual fetch returns its actual claim, but no handler starts after stop:
+      // the stop returns the job to the queue.
       expect((await fetched).map((job) => job.id)).toEqual([id])
       expect(await stopping).toBe(true)
       expect(started).toEqual([])
-      expect(await db.activeCount()).toBe(1)
+      expect(await db.activeCount()).toBe(0)
+      const [row] = await db.admin`SELECT status, client_id FROM duron.jobs_active WHERE id = ${id}`
+      expect([row!['status'], row!['client_id']]).toEqual(['created', null])
       expect(relay.errors).toEqual([])
     } catch (error) {
       db.recordFailure(error)
@@ -600,6 +603,8 @@ suite('Native PostgreSQL claim admission', () => {
     const db = await claimDatabase()
     try {
       const a = db.adapter('claim-a')
+      // The drain waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(a).shutdownTimeout = 300
       const statements = traceStatements(a)
       await a.start()
       await createJobs(a, 2, 2)
@@ -608,8 +613,8 @@ suite('Native PostgreSQL claim admission', () => {
       const claim = observe(a.fetch({ batch: 1 }))
       await db.waitingAtBarrier('claim-a')
       const stopping = observe(a.stop())
-      // Hold the admitted claim past the unchanged five-second drain budget.
-      await eventually(() => !lifecycleFor(a).ordinaryOpen, 7_000)
+      // Hold the admitted claim past the drain budget.
+      await eventually(() => !lifecycleFor(a).ordinaryOpen, 3_000)
       await db.release()
       expect((rejection(await claim) as Error).message).toBe('Lifecycle ordinary work has drained')
       expect(statements.filter(isClaim)).toHaveLength(1)
@@ -627,6 +632,8 @@ suite('Native PostgreSQL claim admission', () => {
     const db = await claimDatabase()
     const relay = new PruneRelay()
     const a = db.adapter('claim-a', 1, relay.port)
+    // The drain waits its whole budget: a short one keeps the test fast.
+    lifecycleFor(a).shutdownTimeout = 300
     try {
       const statements = traceStatements(a)
       await a.start()
@@ -640,7 +647,7 @@ suite('Native PostgreSQL claim admission', () => {
       await eventually(() => relay.held.length > 0)
       const stopping = observe(a.stop())
       // Hold the acquired-but-unacknowledged transaction past the drain budget.
-      await eventually(() => !lifecycleFor(a).ordinaryOpen, 7_000)
+      await eventually(() => !lifecycleFor(a).ordinaryOpen, 3_000)
       relay.flush()
       // The existing statement gate rejects SET TRANSACTION; the driver rolls back.
       expect((rejection(await claim) as Error).message).toBe('Lifecycle ordinary work has drained')

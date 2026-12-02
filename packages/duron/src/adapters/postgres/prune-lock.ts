@@ -1,6 +1,6 @@
 import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 
-import type { Lifecycle } from '../../lifecycle.js'
+import { driverEndTimeout, type Lifecycle } from '../../lifecycle.js'
 
 /**
  * Errors of a statement on an established session that this lock lost: its server session
@@ -204,7 +204,8 @@ export class PostgresPruneLock {
    * ran a statement and never requested key 42, and this lock never uses its client again
    * (`#uncertain` is set and the setup is not repeated). Give the connection back so that the
    * fault close's `end()` closes it at once: a reserved connection would stay open until the
-   * end timeout destroys it, and the close would fail its five-second budget. The client is
+   * end timeout destroys it, and the close would fail its budget (`shutdownTimeout`, 5 s by
+   * default; the end timeout is at most that budget, see `driverEndTimeout`). The client is
    * ending, so postgres.js does not lease the connection again.
    * `#physicallyClosed` stays true from the bootstrap session's close, although a new
    * connection can be open here. The close is still confirmed only after that connection
@@ -363,7 +364,7 @@ export class PostgresPruneLock {
       // Independent of the database-cleanup return obligation: even its rejected
       // or still-pending acknowledgment cannot consume the owned-close opportunity.
       try {
-        await this.client.end({ timeout: 5 })
+        await this.client.end({ timeout: driverEndTimeout(this.lifecycle) })
         if (!this.#physicallyClosed) await Promise.race([this.#closed, this.#driverDrained()])
         this.#obligation.done = true
       } finally {

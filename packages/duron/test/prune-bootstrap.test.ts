@@ -4,9 +4,13 @@ import pino from 'pino'
 import postgres, { type ReservedSql, type Sql } from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { getPostgresConnection } from './docker.js'
 import { PruneRelay } from './prune-relay.js'
+
+/** Shutdown budget of the tests that wait for a phase to time out. */
+const BUDGET = 300
 
 // postgres 4.2 types reserve() as a cancellable Leasing. These stubs return a plain
 // Promise, which is enough because PostgresPruneLock only awaits the reservation.
@@ -83,6 +87,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         pruneArchive: { olderThan: '1d', intervalMs: 20 },
       })
       adapter.setId(`pending-bootstrap-${mode}`)
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const observer = postgres(CONNECTION_URL, { max: 1 })
       let stopped: Promise<PromiseSettledResult<boolean>> | undefined
       try {
@@ -115,7 +121,9 @@ if (process.env['POSTGRES_TEST'] === 'true') {
             outcome.reason instanceof AggregateError ? outcome.reason.errors : [outcome.reason]
           expect(
             errors.some((error) =>
-              error.message.includes('admitted-work drain exceeded five seconds'),
+              error.message.includes(
+                `admitted-work drain exceeded the shutdown timeout (${BUDGET} ms)`,
+              ),
             ),
           ).toBe(true)
         }
@@ -183,6 +191,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       pruneArchive: { olderThan: '1d', intervalMs: 20 },
     })
     adapter.setId('stalled-bootstrap-end-timeout')
+    // The phase waits its whole budget: a short one keeps the test fast.
+    lifecycleFor(adapter).shutdownTimeout = BUDGET
     const observer = postgres(CONNECTION_URL, { max: 1 })
     let stopped: Promise<PromiseSettledResult<boolean>> | undefined
     try {
@@ -211,10 +221,10 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const reason = (outcome as PromiseRejectedResult).reason
       const errors: Error[] = reason instanceof AggregateError ? reason.errors : [reason]
       expect(errors.map((error) => error.message)).toEqual([
-        'Incomplete shutdown: admitted-work drain exceeded five seconds',
+        `Incomplete shutdown: admitted-work drain exceeded the shutdown timeout (${BUDGET} ms)`,
         'Liveness release withheld because admitted work did not drain',
-        'Incomplete shutdown: database cleanup exceeded five seconds',
-        'Incomplete shutdown: owned close exceeded five seconds',
+        `Incomplete shutdown: database cleanup exceeded the shutdown timeout (${BUDGET} ms)`,
+        `Incomplete shutdown: owned close exceeded the shutdown timeout (${BUDGET} ms)`,
       ])
       await eventually(async () => {
         expect(

@@ -27,6 +27,8 @@ type BudgetProbe = Adapter & {
   }
 }
 
+const BUDGET = 300
+
 for (const factory of [
   pgliteFactory,
   ...(process.env['POSTGRES_TEST'] === 'true' ? [postgresFactory] : []),
@@ -39,6 +41,8 @@ for (const factory of [
         id: 'four-budgets',
         database: adapter,
         syncPattern: false,
+        // Each of the four phases waits its whole budget: a short one keeps the test fast.
+        shutdownTimeout: BUDGET,
         logger: 'silent',
       })
       const observer =
@@ -106,7 +110,7 @@ for (const factory of [
         const result = await Promise.race([
           first,
           new Promise<string>((resolve) => {
-            timer = setTimeout(() => resolve('observer deadline'), 23_000)
+            timer = setTimeout(() => resolve('observer deadline'), 4 * BUDGET + 3_000)
           }),
         ])
         // An observation threshold in this controlled test, not a wall-clock SLA.
@@ -121,7 +125,9 @@ for (const factory of [
           'owned close',
         ]) {
           expect(
-            failures.some((error) => String(error).includes(`${phase} exceeded five seconds`)),
+            failures.some((error) =>
+              String(error).includes(`${phase} exceeded the shutdown timeout (${BUDGET} ms)`),
+            ),
           ).toBe(true)
         }
         const withheld = failures.find((error) =>
@@ -167,6 +173,6 @@ for (const factory of [
         await observer?.end({ timeout: 5 })
         await instance.deleteDb()
       }
-    }, 40_000)
+    }, 15_000)
   })
 }

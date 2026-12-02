@@ -42,6 +42,7 @@ import {
   NumberResultSchema,
   PruneArchiveOptionsSchema,
   RecoverJobsOptionsSchema,
+  ReleaseJobOptionsSchema,
   RetryJobOptionsSchema,
   TimeTravelJobOptionsSchema,
 } from './schemas.js'
@@ -71,6 +72,7 @@ import type {
   JobStepStatusResult,
   PruneArchiveOptions,
   RecoverJobsOptions,
+  ReleaseJobOptions,
   RetryJobOptions,
   TimeTravelJobOptions,
 } from './schemas.js'
@@ -106,6 +108,7 @@ export type {
   JobStepStatusResult,
   PruneArchiveOptions,
   RecoverJobsOptions,
+  ReleaseJobOptions,
   RetryJobOptions,
   SortOrder,
   TimeTravelJobOptions,
@@ -337,6 +340,35 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
         return success
       } catch (error) {
         this.#logger?.error(error, 'Error in Adapter.cancelJob()')
+        throw error
+      }
+    })
+  }
+
+  /**
+   * Return an active job of this adapter's client id to the queue (status `created`, its
+   * start, expiry and owner cleared), so any worker can claim it again. Its steps are kept,
+   * as recovery keeps them: completed steps are reused and active steps run again. A graceful
+   * `Client.stop()` releases the jobs it did not finish. An expired job is not released
+   * (recovery archives it as failed).
+   *
+   * @returns Promise resolving to `true` if released, `false` otherwise
+   */
+  async releaseJob(options: ReleaseJobOptions): Promise<boolean> {
+    return this.#lifecycle.run(async () => {
+      try {
+        if (!(await this.start()) && !this.#lifecycle.isStarted(this)) {
+          throw new Error('Adapter is not accepting work')
+        }
+        const parsedOptions = ReleaseJobOptionsSchema.parse(options)
+        const result = await this._releaseJob(parsedOptions)
+        const success = BooleanResultSchema.parse(result)
+        if (success) {
+          await this._notify('job-available', { jobId: parsedOptions.jobId })
+        }
+        return success
+      } catch (error) {
+        this.#logger?.error(error, 'Error in Adapter.releaseJob()')
         throw error
       }
     })
@@ -661,6 +693,18 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   protected abstract _cancelJob(options: CancelJobOptions): Promise<boolean>
+
+  /**
+   * Internal method to return an active job of this adapter's client id to the queue (see
+   * `releaseJob`). The default releases nothing and returns `false`: the job stays active and
+   * recovery requeues it once this client's liveness is gone. Override it in a custom adapter.
+   *
+   * @param options - Validated job release options
+   * @returns Promise resolving to `true` if released, `false` otherwise
+   */
+  protected async _releaseJob(_options: ReleaseJobOptions): Promise<boolean> {
+    return false
+  }
 
   /**
    * Internal method to retry a failed job by creating a copy of it with status 'created' and cleared output/error.

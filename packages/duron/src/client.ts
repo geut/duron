@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   ProxyTracerProvider,
   type Span,
@@ -25,7 +27,7 @@ import type {
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
-import { type Lifecycle, lifecycleFor } from './lifecycle.js'
+import { DEFAULT_SHUTDOWN_TIMEOUT, type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
 import { markClientAdapter, recoverJobsForClient, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
@@ -306,6 +308,17 @@ export interface BaseOptionsInput {
    * @default 60000
    */
   recoverJobsInterval?: number
+
+  /**
+   * Budget in milliseconds of each phase of `stop()`: startup settlement, the drain of
+   * admitted work (running handlers and steps, their final writes and the release of jobs
+   * that did not finish), database cleanup and the close of owned connections. A phase that
+   * exceeds it makes `stop()` reject. It applies to this Client's adapter. An integer from 1
+   * to 2147483647.
+   *
+   * @default 5000
+   */
+  shutdownTimeout?: number
 }
 
 const BaseOptionsSchema = z.object({
@@ -327,6 +340,10 @@ const BaseOptionsSchema = z.object({
   heartbeatInterval: z._default(z.number(), 5000),
   heartbeatTimeout: z._default(z.number(), 15000),
   recoverJobsInterval: z._default(z.number(), 60_000),
+  shutdownTimeout: z._default(
+    z.number().check(z.int(), z.minimum(1), z.maximum(2_147_483_647)),
+    DEFAULT_SHUTDOWN_TIMEOUT,
+  ),
 })
 
 // Compile-time check: ensure BaseOptionsInput is assignable to the Zod schema's input type
@@ -415,6 +432,8 @@ export class Client<
   #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
+  /** performance.now() of the next scheduled heartbeat (see #heartbeatWhileDraining). */
+  #heartbeatDueAt = 0
   #discovery: WorkerDiscovery | null = null
   #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
@@ -468,6 +487,7 @@ export class Client<
     // Side effects from here on.
     this.#database = options.database
     this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.shutdownTimeout = this.#options.shutdownTimeout
     this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#database.setId(this.#id)
     markClientAdapter(this.#database)
@@ -1213,6 +1233,7 @@ export class Client<
   }
 
   #quiesce(): Promise<void> {
+    const beating = this.#heartbeatTimer !== null
     if (this.#heartbeatTimer) {
       clearTimeout(this.#heartbeatTimer)
       this.#heartbeatTimer = null
@@ -1229,9 +1250,54 @@ export class Client<
       this.#pushListenerSetup = false
     }
     this.#waits.stop()
-    return Promise.all([...this.#actionManagers.values()].map((manager) => manager.stop())).then(
-      () => undefined,
-    )
+    const stopped = Promise.all(
+      [...this.#actionManagers.values()].map((manager) => manager.stop()),
+    ).then(() => undefined)
+    if (!beating) return stopped
+    const stopBeating = this.#heartbeatWhileDraining()
+    return stopped.finally(stopBeating)
+  }
+
+  /**
+   * Keep this Client's liveness while stop() drains its jobs: until each job is completed,
+   * failed, cancelled or released. Other workers' recovery requeues the active jobs of a
+   * client whose last heartbeat is older than `heartbeatTimeout`, so without it a drain
+   * longer than that would let another worker run a job whose handler still runs here.
+   * The beats run in the quiesce hook's operation context, which the drain waits for. A beat
+   * is never issued once the drain phase ends (the lifecycle rejects it), so a job whose
+   * handler does not settle within `shutdownTimeout` is left to recovery once database
+   * cleanup removes the liveness record. Returns a function that stops the beats.
+   */
+  #heartbeatWhileDraining(): () => void {
+    const inQuiesce = AsyncLocalStorage.snapshot()
+    let timer: NodeJS.Timeout | null = null
+    let stopped = false
+    // The first beat keeps the cadence of the periodic heartbeat that quiesce cleared.
+    let delay = Math.max(0, this.#heartbeatDueAt - performance.now())
+    const schedule = () => {
+      if (stopped || !this.#lifecycle.ordinaryOpen) return
+      timer = setTimeout(() => {
+        timer = null
+        inQuiesce(() => {
+          if (stopped || !this.#lifecycle.ordinaryOpen) return
+          this.#database.heartbeat().then(schedule, (error: unknown) => {
+            if (this.#lifecycle.ordinaryOpen) {
+              this.#logger.error({ error }, '[Duron] Heartbeat during stop failed')
+            }
+            schedule()
+          })
+        })
+      }, delay)
+      delay = this.#options.heartbeatInterval
+      // The drain itself keeps the process alive while there is work to wait for.
+      timer.unref?.()
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer) clearTimeout(timer)
+      timer = null
+    }
   }
 
   // ============================================================================
@@ -1270,8 +1336,17 @@ export class Client<
       return suppressed
     }
 
-    if (!this.#actions || !this.#lifecycle.accepting) {
+    if (!this.#actions) {
       return Promise.resolve()
+    }
+    if (!this.#lifecycle.accepting) {
+      // Claimed, but stop began before dispatch: no handler starts, return it to the queue.
+      return this.#database.releaseJob({ jobId: job.id }).then(
+        () => undefined,
+        (error: unknown) => {
+          this.#logger.warn({ error, jobId: job.id }, `[Duron] Could not release job ${job.id}`)
+        },
+      )
     }
 
     const action = Object.values(this.#actions).find((a) => a.name === job.actionName)
@@ -1383,6 +1458,7 @@ export class Client<
       return
     }
 
+    this.#heartbeatDueAt = performance.now() + this.#options.heartbeatInterval
     this.#heartbeatTimer = setTimeout(() => {
       if (!this.#lifecycle.accepting) return
       // A root context: each beat schedules the next, so they must not link into a chain.

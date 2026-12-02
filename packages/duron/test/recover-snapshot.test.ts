@@ -4,6 +4,7 @@ import type { SQL } from 'drizzle-orm'
 import postgres from 'postgres'
 
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, type AdapterFactory, pgliteFactory } from './adapters.js'
 import { getPostgresConnection } from './docker.js'
@@ -934,6 +935,8 @@ native('Native PostgreSQL recovery step membership', () => {
       await withDatabase(async (db) => {
         const w = await db.adapter('w')
         const r = await db.adapter('r')
+        // The drain waits its whole budget: a short one keeps the test fast.
+        lifecycleFor(r).shutdownTimeout = 300
         const { jobId, s1 } = await claimedJobWithStep(w, 300)
         await db.untilExpired(jobId)
         const probe = r as unknown as { _close: () => Promise<void> }

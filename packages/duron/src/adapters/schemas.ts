@@ -199,6 +199,11 @@ export const CancelJobOptionsSchema = z.object({
   jobId: z.string(),
 })
 
+export const ReleaseJobOptionsSchema = z.object({
+  /** The ID of the active job (owned by this adapter's client id) to return to the queue */
+  jobId: z.string(),
+})
+
 export const RetryJobOptionsSchema = z.object({
   /** The ID of the job to retry */
   jobId: z.string(),
@@ -368,6 +373,7 @@ export type FetchOptions = z.infer<typeof FetchOptionsSchema>
 export type CompleteJobOptions = z.infer<typeof CompleteJobOptionsSchema>
 export type FailJobOptions = z.infer<typeof FailJobOptionsSchema>
 export type CancelJobOptions = z.infer<typeof CancelJobOptionsSchema>
+export type ReleaseJobOptions = z.infer<typeof ReleaseJobOptionsSchema>
 export type RetryJobOptions = z.infer<typeof RetryJobOptionsSchema>
 export type DeleteJobOptions = z.infer<typeof DeleteJobOptionsSchema>
 export type DeleteJobsOptions = z.infer<typeof DeleteJobsOptionsSchema>

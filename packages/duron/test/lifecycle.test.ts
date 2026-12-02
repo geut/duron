@@ -5,8 +5,12 @@ import postgres from 'postgres'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
+import { lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
+
+/** Shutdown budget of the tests that wait for a phase to time out. */
+const BUDGET = 300
 
 // Fault-injected public lifecycle tests. Native observations prove resource release;
 // a rejected start/fulfilled stop alone is not evidence of physical closure.
@@ -410,6 +414,8 @@ for (const factory of [
         id: 'incomplete-drain',
         database: adapter,
         syncPattern: false,
+        // The drain waits its whole budget: a short one keeps the test fast.
+        shutdownTimeout: BUDGET,
         logger: 'silent',
       })
       const reports: unknown[] = []
@@ -691,6 +697,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as LifecycleProbe
       adapter.setId('held-cleanup')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const cleanup = adapter._stop.bind(adapter)
       const release = Promise.withResolvers<void>()
       let attempts = 0
@@ -728,6 +736,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as LifecycleProbe
       adapter.setId('held-close')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const driver = adapter.db.$client
       const close = driver.close?.bind(driver)
       const end = driver.end?.bind(driver)
@@ -881,6 +891,8 @@ for (const factory of [
       const instance = await factory.create()
       const adapter = instance.adapter as LifecycleProbe
       adapter.setId('held-start')
+      // The phase waits its whole budget: a short one keeps the test fast.
+      lifecycleFor(adapter).shutdownTimeout = BUDGET
       const observer =
         factory.name === 'postgres' ? postgres(instance.connectionUrl, { max: 1 }) : null
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined

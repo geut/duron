@@ -708,7 +708,8 @@ import { getPostgresConnection } from './docker.js'
   }
 
   // Start applies every pending migration: the claim lock migration and any later one.
-  const allMigrations = async () => (await readdir(MIGRATIONS)).length
+  const allMigrations = async () =>
+    (await readdir(MIGRATIONS)).filter((name) => /^\d{14}_/.test(name)).length
 
   const insertJob = sql`
   INSERT INTO duron.jobs_active (action_name, group_key, checksum, timeout_ms,

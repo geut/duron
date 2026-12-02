@@ -1002,6 +1002,35 @@ native('Native PostgreSQL recovery step membership', () => {
   })
 })
 
+// Each recovery phase binds its locked IDs as one uuid[] parameter (KR11). A PostgreSQL statement
+// takes at most 65535 parameters, so binding one parameter per ID would fail this recovery.
+native('Native PostgreSQL recovery of a phase with more than 65535 jobs (KR11)', () => {
+  const JOBS = 70_000
+
+  it(
+    `requeues all ${JOBS} active jobs of a dead worker`,
+    async () => {
+      await withDatabase(async (db) => {
+        const r = await db.adapter('r')
+        // Seeded SQL: jobs claimed by a worker without a liveness row (dead), not expired.
+        await db.admin`
+          INSERT INTO duron.jobs_active (action_name, group_key, checksum, timeout_ms,
+            concurrency_limit, concurrency_step_limit, status, client_id, started_at, expires_at)
+          SELECT 'recover-large', 'recover-large-' || i, ${OLD_CHECKSUM}, 3600000, 1, 1,
+            'active', 'dead-worker', now(), now() + interval '1 hour'
+          FROM generate_series(1, ${JOBS}) AS i`
+        const started = performance.now()
+        expect(await r.recoverJobs({ checksums: [OLD_CHECKSUM] })).toBe(JOBS)
+        record('KR11', { jobs: JOBS, recoveryMs: Math.round(performance.now() - started) })
+        const rows = await db.admin`
+          SELECT status, count(*)::int AS count FROM duron.jobs_active GROUP BY status`
+        expect(rows.map((row) => [row['status'], row['count']])).toEqual([['created', JOBS]])
+      })
+    },
+    TEST_MS,
+  )
+})
+
 // Sequential selection, counts and written fields on both SQL engines (KR6).
 // No concurrency is claimed here; PGLite runs one transaction at a time.
 const engines: AdapterFactory[] = [

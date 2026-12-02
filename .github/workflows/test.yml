@@ -2,8 +2,8 @@ name: Tests
 on:
   push:
     branches: [main]
+  # Every pull request, including stacked PRs that target another branch.
   pull_request:
-    branches: [main]
 
 # Bun 1.4.5 is the first stable release used here with `bun check` (the typecheck script).
 # Keep it pinned so a new Bun release cannot change CI results on its own.

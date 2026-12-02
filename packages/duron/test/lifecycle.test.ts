@@ -1043,6 +1043,24 @@ import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
       )
       expect(isStopFailure(new Error('another failure'))).toBe(false)
     })
+
+    it('is recognized across two loaded copies of duron, and keeps a plain error shape', () => {
+      // A StopGateError of another module instance: another class with the shared brand.
+      class OtherCopyStopGateError extends Error {
+        get [Symbol.for('duron.stopGate')]() {
+          return true
+        }
+      }
+      const foreign = new OtherCopyStopGateError('Lifecycle is not accepting work')
+      expect(foreign).not.toBeInstanceOf(StopGateError)
+      expect(isStopFailure(foreign)).toBe(true)
+      expect(isStopFailure(new Error('wrapped', { cause: foreign }))).toBe(true)
+      const local = new StopGateError('drained')
+      expect(local).toBeInstanceOf(StopGateError)
+      expect(local.gate).toBe('drained')
+      // The brand and the gate are not own enumerable fields of a serialized (logged) error.
+      expect(Object.keys(local)).toEqual([])
+    })
   })
 }
 

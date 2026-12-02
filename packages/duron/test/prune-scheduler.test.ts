@@ -1196,4 +1196,42 @@ import { getPostgresConnection } from './docker.js'
       }
     }, 15_000)
   }
+
+  for (const fault of ['acquisition', 'release'] as const) {
+    it(`a scheduled prune ${fault} fault reaches an overridden _retirePruning`, async () => {
+      const retired: unknown[] = []
+      const failure = new Error(`labeled ${fault} fault`)
+      class RetireHook extends PGLiteAdapter {
+        protected override async _acquirePruneLock(): Promise<boolean> {
+          if (fault === 'acquisition') throw failure
+          return super._acquirePruneLock()
+        }
+        protected override async _releasePruneLock(): Promise<void> {
+          await super._releasePruneLock()
+          if (fault === 'release') throw failure
+        }
+        protected override _retirePruning(error: unknown): void {
+          retired.push(error)
+          super._retirePruning(error)
+        }
+      }
+      const adapter = new RetireHook({
+        connection: ':memory:',
+        pruneArchive: { olderThan: new Date('2099-01-01'), intervalMs: 20 },
+      })
+      adapter.setId(`retire-hook-${fault}`)
+      adapter.setLogger(pino({ level: 'silent' }))
+      try {
+        expect(await adapter.start()).toBe(true)
+        await eventually(async () => expect(retired).toHaveLength(1))
+        expect(retired[0]).toBe(failure)
+        // PGLite does not replace a retired lock: no later tick retires again.
+        await Bun.sleep(100)
+        expect(retired).toHaveLength(1)
+        expect(await adapter.stop()).toBe(true)
+      } finally {
+        await adapter.stop()
+      }
+    }, 15_000)
+  }
 }

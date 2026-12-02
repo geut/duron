@@ -32,6 +32,11 @@ export interface PruneSchedulerHost {
   /** Close the isolated lock resource (PGLite: nothing to close). */
   close: () => Promise<void>
   replacement: () => PruneLockReplacement
+  /**
+   * Retire after an acquisition or release fault. The adapter routes it through its protected
+   * `_retirePruning` hook, which overrides can observe; that hook calls `retire`.
+   */
+  retire: (error: unknown) => void
   /** Drop the closed isolated lock so the next acquisition builds a new one. */
   reset: () => void
 }
@@ -216,7 +221,7 @@ export class PruneScheduler {
           // closed while reserve() was pending) is a failed replacement.
           if (acquired || !this.retired) this.replaceFailures = 0
         } catch (error) {
-          this.retire(error)
+          this.host.retire(error)
         }
         if (acquired) {
           try {
@@ -238,7 +243,7 @@ export class PruneScheduler {
             try {
               await this.host.release()
             } catch (error) {
-              this.retire(error)
+              this.host.retire(error)
             }
           }
         }

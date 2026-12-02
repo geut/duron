@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 
+import pino from 'pino'
+
 import { defineAction } from '../src/action.js'
 import type { Adapter } from '../src/adapters/adapter.js'
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
@@ -168,13 +170,14 @@ for (const factory of factories) {
   })
 }
 
-// Several workers on one database: a claim that returns fewer jobs than requested because
-// peers hold the rows (SKIP LOCKED) must not drop the rest of a burst until the periodic tick.
+// Several workers on one database: their claims wait for each other (claim lock), and a
+// claim that returns fewer jobs than its hints because peers took them must not drop the
+// rest of a burst until the periodic tick.
 if (process.env['POSTGRES_TEST'] === 'true') {
   describe('Discovery throughput with several postgres workers', () => {
     // Short handlers: settlement wakes also find the rest of a burst. Long handlers (longer
     // than half of pullInterval, with room for the whole burst): no job settles before the
-    // check, so only the follow-up of a short claim can find the rest in time.
+    // check, so the hints' own claims (and empty-claim retries) must find the rest in time.
     for (const [handlerMs, batchSize] of [
       [20, 10],
       [3_000, 100],
@@ -186,6 +189,14 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           adapters.push(new PostgresAdapter({ connection: instance.connectionUrl }))
         }
         const clients: Client<any, any>[] = []
+        // Retried claim conflicts (debug) and errors, such as an exhausted claim retry.
+        const entries: Array<Record<string, any>> = []
+        const logger = pino(
+          { level: 'debug' },
+          {
+            write: (line: string) => entries.push(JSON.parse(line)),
+          },
+        )
         let begun = 0
         let starts: number[] = []
         const action = defineAction()({
@@ -210,7 +221,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
                 actionConcurrencyLimit: 300,
                 recoverJobsOnStart: false,
                 recoverJobsInterval: 0,
-                logger: 'silent',
+                logger,
               }),
             )
           }
@@ -233,6 +244,9 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           }
           // A part of a burst left for the periodic tick would start at about PULL_INTERVAL.
           expect(latest.filter((ms) => ms >= PULL_INTERVAL / 2)).toEqual([])
+          // Claims wait for each other's claim lock: none conflicts, so no retry is exhausted.
+          expect(entries.filter((entry) => /claim conflict/.test(entry['msg']))).toEqual([])
+          expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
         } finally {
           for (const client of clients) await client.stop().catch(() => undefined)
           await instance.deleteDb()

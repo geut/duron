@@ -72,10 +72,10 @@ const notAccepting = () => new Error('Lifecycle is not accepting work')
 const EMPTY_CLAIM_RETRIES = 2
 
 /**
- * Delay of a follow-up after a short claim, random so peers do not align: 10–50 ms, and
+ * Delay of a follow-up after an empty claim, random so peers do not align: 10–50 ms, and
  * five times as long for each empty claim already followed up in a row (50–250 ms).
  */
-function shortClaimDelay(emptyRetries: number): number {
+function emptyClaimDelay(emptyRetries: number): number {
   return (10 + Math.floor(Math.random() * 41)) * 5 ** emptyRetries
 }
 
@@ -91,17 +91,17 @@ function shortClaimDelay(emptyRetries: number): number {
  *   another automatic request for the rest of that demand, so a backlog keeps draining
  *   without waiting for the periodic tick. A claim that covered all of its hints (for
  *   example one job for one hint) is not followed up: later hints add their own demand.
- * - A short claim (fewer jobs than its batch) while hinted demand remains usually means that
- *   peers' claims hold the other rows, not that the queue is empty: a claim locks every
- *   eligible row it sees (SKIP LOCKED) until it commits, so a concurrent claim can even
- *   return nothing. One follow-up for the rest of the demand is queued after a random
- *   10–50 ms delay, once those claims have committed. After a claim that returned nothing,
- *   this happens only for more than one uncovered hint (a lone hint that a peer won is not
- *   retried) and at most twice in a row, the second time after 50–250 ms (a peer's next
- *   small claim can lock the rest again); a third empty claim in a row ends it, so an empty
- *   queue is never polled. A claim that returns jobs, or a new hint, resets the count.
+ * - The claims of all workers run one at a time (the adapters' claim lock), so a claim sees
+ *   the jobs that earlier claims took. A short claim (fewer jobs than its batch) that
+ *   returned jobs is not followed up: while hinted demand remains, its jobs' settlement
+ *   wakes look again (see below), and the peers that took the rest received the same hints.
+ *   An empty claim (for example after a claim lock timeout, which returns no jobs) is
+ *   followed up after a random 10–50 ms delay only for more than one uncovered hint (a lone
+ *   hint that a peer won is not retried) and at most twice in a row, the second time after
+ *   50–250 ms; a third empty claim in a row ends it, so an empty queue is never polled. A
+ *   claim that returns jobs, or a new hint, resets the count.
  * - Demand becomes unbounded once a settlement or a periodic check merges into it; from then
- *   on only settlement wakes, not short-claim follow-ups, look for the rest.
+ *   on only settlement wakes, not empty-claim follow-ups, look for the rest.
  * - A local job requests discovery again when it settles (unbounded demand, coalesced;
  *   trigger `settled`) if its own claim did not cover its demand, or while the last
  *   automatic claim left demand uncovered (`#uncovered`): its settlement can free a slot of
@@ -149,8 +149,8 @@ export class WorkerDiscovery {
    * nothing. While set, every local settlement wakes discovery (see `#track`).
    */
   #uncovered = false
-  /** The pending follow-up of short claims (see `#followShortClaim`). */
-  #shortFollowUp: {
+  /** The pending follow-up of empty claims (see `#followEmptyClaim`). */
+  #emptyFollowUp: {
     timer: ReturnType<typeof setTimeout>
     demand: number
     triggers: Set<DiscoveryTrigger>
@@ -202,10 +202,10 @@ export class WorkerDiscovery {
     this.#stopped = true
     if (this.#tick) clearTimeout(this.#tick)
     if (this.#wake) clearTimeout(this.#wake)
-    if (this.#shortFollowUp) clearTimeout(this.#shortFollowUp.timer)
+    if (this.#emptyFollowUp) clearTimeout(this.#emptyFollowUp.timer)
     this.#tick = null
     this.#wake = null
-    this.#shortFollowUp = null
+    this.#emptyFollowUp = null
     const queued = this.#queue
     this.#queue = []
     this.#automatic = null
@@ -350,16 +350,17 @@ export class WorkerDiscovery {
         // covered all of its hints (one job for one hint) is not followed up. The
         // follow-up keeps the uncovered demand (unbounded stays unbounded).
         this.#mergeAutomatic(request.demand - batch, request.triggers)
-      } else if (Number.isFinite(request.demand) && request.demand > got) {
-        if (got > 0) {
-          this.#emptyRetries = 0
-          this.#followShortClaim(request.demand - got, request.triggers)
-        } else if (this.#emptyRetries < EMPTY_CLAIM_RETRIES && request.demand > 1) {
-          this.#followShortClaim(request.demand, request.triggers)
-          this.#emptyRetries++
-        }
       } else if (got > 0) {
+        // A short claim that returned jobs is not followed up: while it left demand
+        // uncovered, each settlement of its jobs looks again (`#uncovered`).
         this.#emptyRetries = 0
+      } else if (
+        Number.isFinite(request.demand) &&
+        request.demand > 1 &&
+        this.#emptyRetries < EMPTY_CLAIM_RETRIES
+      ) {
+        this.#followEmptyClaim(request.demand, request.triggers)
+        this.#emptyRetries++
       }
     } catch (error) {
       this.#cooldownUntil = monotonicMs() + this.#interval
@@ -384,29 +385,29 @@ export class WorkerDiscovery {
   }
 
   /**
-   * A short (or empty) claim left hinted demand uncovered: peers' claims probably hold those
-   * rows. Ask again after a short random delay, once their transactions have committed. Only finite
-   * (hinted) demand is followed: unbounded demand has no evidence of more jobs, and its
-   * jobs' settlement wakes cover a group-limited backlog. Concurrent follow-ups merge.
+   * An empty claim left more than one hinted job uncovered: the claim lock was not
+   * available in time, or the hinted jobs were not claimable yet when it ran. Ask again
+   * after a short random delay. Only finite (hinted) demand is followed: unbounded demand
+   * has no evidence of more jobs. Concurrent follow-ups merge.
    */
-  #followShortClaim(demand: number, triggers: Iterable<DiscoveryTrigger>): void {
+  #followEmptyClaim(demand: number, triggers: Iterable<DiscoveryTrigger>): void {
     if (!this.#open) return
-    if (this.#shortFollowUp) {
-      this.#shortFollowUp.demand += demand
-      for (const trigger of triggers) this.#shortFollowUp.triggers.add(trigger)
+    if (this.#emptyFollowUp) {
+      this.#emptyFollowUp.demand += demand
+      for (const trigger of triggers) this.#emptyFollowUp.triggers.add(trigger)
       return
     }
     const followUp = {
       demand,
       triggers: new Set(triggers),
       timer: setTimeout(() => {
-        this.#shortFollowUp = null
+        this.#emptyFollowUp = null
         if (!this.#open) return
         this.#mergeAutomatic(followUp.demand, followUp.triggers)
         this.#pump()
-      }, shortClaimDelay(this.#emptyRetries)),
+      }, emptyClaimDelay(this.#emptyRetries)),
     }
-    this.#shortFollowUp = followUp
+    this.#emptyFollowUp = followUp
   }
 
   #track(settlement: Promise<void>, wake: boolean): void {

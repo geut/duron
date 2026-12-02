@@ -64,7 +64,7 @@ function driverOf(adapter: PostgresAdapter): postgres.Sql {
 async function withholdReplyFrom(
   relay: PruneRelay,
   adapter: PostgresAdapter,
-  command: 'BEGIN' | 'COMMIT' | 'ROLLBACK',
+  command: 'BEGIN' | 'COMMIT' | 'ROLLBACK' | 'LOCK TABLE',
 ): Promise<number> {
   const pid = Number((await driverOf(adapter)`SELECT pg_backend_pid() AS pid`)[0]!['pid'])
   let withholding = false
@@ -137,7 +137,10 @@ async function claimDatabase() {
           IF current_setting('application_name') = '${applicationName}' THEN
             PERFORM setval('duron.claim_test_seen_active',
               (SELECT count(*) FROM duron.jobs_active WHERE status = 'active'));
-            PERFORM pg_advisory_xact_lock(${BARRIER_KEY});
+            -- Polls instead of waiting: a lock wait would end at the claim lock_timeout.
+            WHILE NOT pg_try_advisory_xact_lock(${BARRIER_KEY}) LOOP
+              PERFORM pg_sleep(0.005);
+            END LOOP;
           END IF;
           RETURN NULL;
         END $$;
@@ -157,7 +160,9 @@ async function claimDatabase() {
         BEGIN
           barrier_key := CASE current_setting('application_name') ${cases} END;
           IF barrier_key IS NOT NULL THEN
-            PERFORM pg_advisory_xact_lock(barrier_key);
+            WHILE NOT pg_try_advisory_xact_lock(barrier_key) LOOP
+              PERFORM pg_sleep(0.005);
+            END LOOP;
           END IF;
           RETURN NULL;
         END $$;
@@ -195,11 +200,10 @@ async function claimDatabase() {
     },
     async waitingAtBarrier(applicationName: string): Promise<void> {
       await eventually(async () => {
+        // The barrier polls with pg_sleep while the barrier session holds its key.
         const rows = await admin`
-          SELECT count(*)::int AS count FROM pg_locks l
-          JOIN pg_stat_activity a ON a.pid = l.pid
-          WHERE l.locktype = 'advisory' AND NOT l.granted
-            AND a.application_name = ${applicationName}`
+          SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE wait_event = 'PgSleep' AND application_name = ${applicationName}`
         return rows[0]!['count'] === 1
       })
     },
@@ -284,6 +288,42 @@ async function createJobs(
   return ids
 }
 
+type ClaimSql = { query: string; parameters: unknown[] }
+
+// The exact claim statement the adapter generates for `batch`, captured from an empty claim
+// (the adapter is started and left to the database cleanup).
+async function captureClaim(adapter: PostgresAdapter, batch: number): Promise<ClaimSql> {
+  const statements = traceStatements(adapter)
+  await adapter.start()
+  expect(await adapter.fetch({ batch })).toEqual([])
+  const claims = statements.filter(isClaim)
+  expect(claims).toHaveLength(1)
+  return claims[0]!
+}
+
+// Runs and commits the claim statement in its own SERIALIZABLE transaction without the
+// claim lock (an older Duron version's claim). Returns the claimed ids.
+async function claimWithoutLock(session: postgres.Sql, claim: ClaimSql): Promise<string[]> {
+  const rows = await session.begin('isolation level serializable', (tx) =>
+    tx.unsafe(claim.query, claim.parameters as never[]),
+  )
+  return (rows as unknown as Array<{ id: string }>).map((row) => row.id)
+}
+
+// Inserts a created job of the same group and limit as `job`, committed now but
+// sorting before it (an earlier created_at), as a job created in a longer transaction
+// does. Returns its id.
+async function insertEarlierJob(admin: postgres.Sql, job: string): Promise<string> {
+  const [row] = await admin`
+    INSERT INTO duron.jobs_active (action_name, group_key, checksum, timeout_ms, input,
+      concurrency_limit, concurrency_step_limit, created_at)
+    SELECT action_name, group_key, checksum, timeout_ms, input, concurrency_limit,
+      concurrency_step_limit, created_at - interval '1 second'
+    FROM duron.jobs_active WHERE id = ${job}
+    RETURNING id`
+  return row!['id'] as string
+}
+
 // Seeded schedules from the accepted capacity evidence. Base READ COMMITTED
 // produced 3/4/2 active claims for these limits; fresh controls stay at capacity.
 const schedules = [
@@ -295,14 +335,18 @@ const schedules = [
 const suite = process.env['POSTGRES_TEST'] === 'true' ? describe : describe.skip
 suite('Native PostgreSQL claim admission', () => {
   for (const schedule of schedules) {
+    // Built-in claims wait for each other (claim lock), so the competing claim is the claim
+    // SQL without the claim lock, as an older Duron version or a custom claimant runs it.
     it(`retries a stale overlapping Adapter.fetch instead of exceeding group capacity (${schedule.name})`, async () => {
       const db = await claimDatabase()
+      const competitor = postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } })
       try {
         const a = db.adapter('claim-a')
         const b = db.adapter('claim-b')
         const logs = captureLogs(b)
         await a.start()
         await b.start()
+        const claimSql = await captureClaim(db.adapter('claim-capture'), schedule.batch)
         await createJobs(a, schedule.jobs, schedule.limit)
         if (schedule.preclaimed) {
           expect(await a.fetch({ batch: schedule.preclaimed })).toHaveLength(schedule.preclaimed)
@@ -311,7 +355,7 @@ suite('Native PostgreSQL claim admission', () => {
         await db.hold()
         const stale = observe(b.fetch({ batch: schedule.batch }))
         await db.waitingAtBarrier('claim-b')
-        expect(await a.fetch({ batch: schedule.batch })).toHaveLength(
+        expect(await claimWithoutLock(competitor, claimSql)).toHaveLength(
           schedule.limit - schedule.preclaimed,
         )
         // Native snapshot proxy: the paused claim still sees the pre-claimed count.
@@ -330,6 +374,7 @@ suite('Native PostgreSQL claim admission', () => {
         db.recordFailure(error)
         throw error
       } finally {
+        await competitor.end({ timeout: 5 })
         await db.cleanup()
       }
     }, 30_000)
@@ -355,7 +400,7 @@ suite('Native PostgreSQL claim admission', () => {
     }, 30_000)
   }
 
-  it('withholds the claim until COMMIT while keeping the existing candidate lock footprint', async () => {
+  it('withholds the claim until COMMIT, locks only the jobs it claims, and makes the next claim wait', async () => {
     const db = await claimDatabase()
     try {
       const a = db.adapter('claim-a')
@@ -374,18 +419,34 @@ suite('Native PostgreSQL claim admission', () => {
       expect(settled).toBe(false)
       const before = await db.admin`SELECT status FROM duron.jobs_active ORDER BY created_at, id`
       expect(before.map((row) => row['status'])).toEqual(Array(5).fill('created'))
-      // Selected and unselected candidates stay locked by the open claim transaction.
-      for (const id of [ids[0]!, ids[4]!]) {
-        const probe = await observe(
-          db.admin`SELECT id FROM duron.jobs_active WHERE id = ${id} FOR UPDATE NOWAIT`,
-        )
-        expect(sqlState(rejection(probe))).toBe('55P03')
-      }
-      expect(await b.fetch({ batch: 1 })).toEqual([])
+      // The open claim transaction locks the job it claims, and no other candidate.
+      const probe = await observe(
+        db.admin`SELECT id FROM duron.jobs_active WHERE id = ${ids[0]!} FOR UPDATE NOWAIT`,
+      )
+      expect(sqlState(rejection(probe))).toBe('55P03')
+      const unlocked = await db.admin`
+        SELECT count(*)::int AS count FROM (
+          SELECT id FROM duron.jobs_active FOR UPDATE SKIP LOCKED
+        ) AS s`
+      expect(unlocked[0]!['count']).toBe(4)
+      // A concurrent claim waits for the claim lock until the open claim commits, then sees
+      // its claim and takes the next job.
+      let waited = false
+      const next = b.fetch({ batch: 1 }).finally(() => {
+        waited = true
+      })
+      await Bun.sleep(200)
+      expect(waited).toBe(false)
       await db.release(BARRIER_KEY + 1)
       expect((await claim).map((job) => job.id)).toEqual([ids[0]!])
-      expect(await db.activeCount()).toBe(1)
-      expect((await b.fetch({ batch: 1 })).map((job) => job.id)).toEqual([ids[1]!])
+      expect((await next).map((job) => job.id)).toEqual([ids[1]!])
+      expect(await db.activeCount()).toBe(2)
+      // A job another transaction holds is skipped: the claim takes the next candidate.
+      await db.admin.begin(async (tx) => {
+        await tx`SELECT id FROM duron.jobs_active WHERE id = ${ids[2]!} FOR UPDATE`
+        expect((await b.fetch({ batch: 1 })).map((job) => job.id)).toEqual([ids[3]!])
+      })
+      expect((await b.fetch({ batch: 1 })).map((job) => job.id)).toEqual([ids[2]!])
     } catch (error) {
       db.recordFailure(error)
       throw error
@@ -648,46 +709,47 @@ suite('Native PostgreSQL claim admission', () => {
 
   it('retries a distinct-row write skew rejected at COMMIT without publishing its provisional claim', async () => {
     const db = await claimDatabase()
-    const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } })
+    // A is the claim SQL without the claim lock (as an older Duron version runs it), held
+    // open after its claim statement: built-in claims would wait for each other instead.
+    const competitor = postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } })
     // Test-owned gates live outside try so finally can always release them.
-    const locked = Promise.withResolvers<void>()
-    const unlock = Promise.withResolvers<void>()
-    let holding: Promise<unknown> | undefined
+    const claimedA = Promise.withResolvers<unknown[]>()
+    const commitA = Promise.withResolvers<void>()
+    let claimA: Promise<unknown> | undefined
     try {
-      const a = db.adapter('claim-a')
       const b = db.adapter('claim-b', 1)
       const logs = captureLogs(b)
-      await a.start()
       await b.start()
-      const [first, second] = await createJobs(a, 2, 1)
-      await db.installAfterUpdateBarrier(['claim-a', 'claim-b'])
+      const claimSql = await captureClaim(db.adapter('claim-a'), 1)
+      const [first] = await createJobs(b, 1, 1)
+      await db.installAfterUpdateBarrier(['claim-b'])
       await db.hold(BARRIER_KEY + 1)
-      await db.hold(BARRIER_KEY + 2)
-      // Labelled SQL instrumentation: an owned row lock makes A skip the second job.
-      holding = holder.begin(async (tx) => {
-        await tx`SELECT id FROM duron.jobs_active WHERE id = ${second!} FOR UPDATE`
-        locked.resolve()
-        await unlock.promise
+      claimA = competitor.begin('isolation level serializable', async (tx) => {
+        claimedA.resolve(await tx.unsafe(claimSql.query, claimSql.parameters as never[]))
+        await commitA.promise
       })
-      failGateWith(locked, holding)
-      await locked.promise
-      const claimA = observe(a.fetch({ batch: 1 }))
-      await db.waitingAtBarrier('claim-a')
-      unlock.resolve()
-      await holding
-      // B's snapshot cannot see A's uncommitted claim; it skips A's locked row.
+      failGateWith(claimedA, claimA)
+      expect(((await claimedA.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        first!,
+      ])
+      // A job that commits after A's snapshot but sorts first in the group (as a job
+      // created in a longer transaction does) is the only candidate within B's slot.
+      const early = await insertEarlierJob(db.admin, first!)
+      // B's snapshot cannot see A's uncommitted claim; it claims the other job.
       const claimB = observe(b.fetch({ batch: 1 }))
       await db.waitingAtBarrier('claim-b')
       const provisional =
         await db.admin`SELECT id, status FROM duron.jobs_active ORDER BY created_at, id`
-      expect(provisional.map((row) => row['status'])).toEqual(['created', 'created'])
+      expect(provisional.map((row) => [row['id'], row['status']])).toEqual([
+        [early, 'created'],
+        [first!, 'created'],
+      ])
+      commitA.resolve()
+      await claimA
       await db.release(BARRIER_KEY + 1)
-      const resultA = await claimA
-      expect(fulfilment(resultA).map((job) => job.id)).toEqual([first!])
-      await db.release(BARRIER_KEY + 2)
       const resultB = await claimB
       const final = await db.admin`SELECT id, status FROM duron.jobs_active ORDER BY created_at, id`
-      expect(final.map((row) => row['status'])).toEqual(['active', 'created'])
+      expect(final.map((row) => row['status'])).toEqual(['created', 'active'])
       // B's COMMIT failed with 40001 and published nothing; its retry, a new transaction,
       // sees A's claim and the group at its limit.
       expect(fulfilment(resultB)).toEqual([])
@@ -706,10 +768,10 @@ suite('Native PostgreSQL claim admission', () => {
       throw error
     } finally {
       // Release every owned gate before awaiting work or ending sessions.
-      unlock.resolve()
+      commitA.resolve()
       await db.release().catch(() => undefined)
-      await holding?.catch(() => undefined)
-      await holder.end({ timeout: 5 })
+      await claimA?.catch(() => undefined)
+      await competitor.end({ timeout: 5 })
       await db.cleanup()
     }
   }, 30_000)
@@ -719,18 +781,16 @@ suite('Native PostgreSQL claim admission', () => {
   for (const [isolation, expected] of [
     ['read committed', ['active', 'active']],
     ['repeatable read', ['active', 'active']],
-    ['serializable', ['active', 'created']],
+    ['serializable', ['created', 'active']],
   ] as const) {
     it(`replays the exact claim SQL under ${isolation} for the distinct-row schedule`, async () => {
       const db = await claimDatabase()
-      const sessions = [0, 1, 2].map(() =>
+      const sessions = [0, 1].map(() =>
         postgres(db.url, { max: 1, connection: { statement_timeout: 5_000 } }),
       )
-      const [holder, sessionA, sessionB] = sessions as [postgres.Sql, postgres.Sql, postgres.Sql]
+      const [sessionA, sessionB] = sessions as [postgres.Sql, postgres.Sql]
       const pending: Promise<unknown>[] = []
       // Test-owned gates live outside try so finally can always release them.
-      const lockedSecond = Promise.withResolvers<void>()
-      const unlock = Promise.withResolvers<void>()
       const claimedA = Promise.withResolvers<unknown[]>()
       const claimedB = Promise.withResolvers<unknown[]>()
       const commitA = Promise.withResolvers<void>()
@@ -743,16 +803,8 @@ suite('Native PostgreSQL claim admission', () => {
         expect(await capture.fetch({ batch: 1 })).toEqual([])
         const claims = statements.filter(isClaim)
         expect(claims).toHaveLength(1)
-        const [first, second] = await createJobs(capture, 2, 1)
+        const [first] = await createJobs(capture, 1, 1)
         const { query, parameters } = claims[0]!
-        const hold = holder.begin(async (tx) => {
-          await tx`SELECT id FROM duron.jobs_active WHERE id = ${second!} FOR UPDATE`
-          lockedSecond.resolve()
-          await unlock.promise
-        })
-        pending.push(hold)
-        failGateWith(lockedSecond, hold)
-        await lockedSecond.promise
         const replay = (
           session: postgres.Sql,
           claimed: PromiseWithResolvers<unknown[]>,
@@ -770,11 +822,11 @@ suite('Native PostgreSQL claim admission', () => {
         expect(((await claimedA.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
           first!,
         ])
-        unlock.resolve()
-        await hold
+        // Committed after A's snapshot, sorting first: the only candidate in B's slot.
+        const early = await insertEarlierJob(db.admin, first!)
         const replayB = replay(sessionB, claimedB, commitB)
         expect(((await claimedB.promise) as Array<{ id: string }>).map((row) => row.id)).toEqual([
-          second!,
+          early,
         ])
         commitA.resolve()
         expect((await replayA).status).toBe('fulfilled')
@@ -792,7 +844,6 @@ suite('Native PostgreSQL claim admission', () => {
         throw error
       } finally {
         // Release every owned gate before awaiting replay work or ending sessions.
-        unlock.resolve()
         commitA.resolve()
         commitB.resolve()
         await Promise.allSettled(pending)
@@ -817,7 +868,7 @@ suite('Native PostgreSQL claim admission', () => {
       await a.start()
       expect(await a.fetch({ batch: 1 })).toEqual([])
       const { query, parameters } = statements.find(isClaim)!
-      await createJobs(a, 3, 2)
+      const [, second] = await createJobs(a, 3, 2)
       expect(await a.fetch({ batch: 1 })).toHaveLength(1)
       await db.installBeforeUpdateBarrier('claim-b')
       await db.hold()
@@ -827,7 +878,9 @@ suite('Native PostgreSQL claim admission', () => {
         ),
       )
       await db.waitingAtBarrier('claim-b')
-      expect(await a.fetch({ batch: 1 })).toHaveLength(1)
+      // A job that the paused claim's snapshot cannot see takes the last slot.
+      const early = await insertEarlierJob(db.admin, second!)
+      expect((await a.fetch({ batch: 1 })).map((job) => job.id)).toEqual([early])
       await db.release()
       expect((await stale).status).toBe('fulfilled')
       expect(await db.activeCount()).toBe(3)
@@ -877,17 +930,23 @@ suite('Native PostgreSQL claim admission', () => {
       expect(await a.fetch({ batchSize: 1 })).toHaveLength(1)
       await db.installBeforeUpdateBarrier('claim-b')
       await db.hold()
-      const stale = observe(b.fetch({ batchSize: 1 }))
+      const first = observe(b.fetch({ batchSize: 1 }))
       await db.waitingAtBarrier('claim-b')
-      expect(await a.fetch({ batchSize: 1 })).toHaveLength(1)
+      // A's claim waits for B's claim lock instead of claiming from the same snapshot.
+      let settled = false
+      const second = observe(a.fetch({ batchSize: 1 })).finally(() => {
+        settled = true
+      })
+      await Bun.sleep(200)
+      expect(settled).toBe(false)
       await db.release()
-      const result = await stale
+      expect(fulfilment(await first)).toHaveLength(1)
+      // A's claim then sees B's claim and the group at its limit: no conflict.
+      expect(fulfilment(await second)).toEqual([])
       await eventually(() => started.length >= 2)
       await Bun.sleep(50)
       expect(started).toHaveLength(2)
       expect(await db.activeCount()).toBe(2)
-      // The stale claim conflicted (40001) and its retry found the group at its limit.
-      expect(fulfilment(result)).toEqual([])
       handlers.resolve()
       await eventually(async () => (await db.activeCount()) === 0)
     } catch (error) {
@@ -901,7 +960,170 @@ suite('Native PostgreSQL claim admission', () => {
     }
   }, 30_000)
 
-  it('retries natural conflicts between concurrent claimers and claims every job exactly once', async () => {
+  it('returns an empty claim, without an error or a retry, when the claim lock is not available', async () => {
+    const db = await claimDatabase()
+    const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 10_000 } })
+    // Test-owned gates live outside try so finally can always release them.
+    const locked = Promise.withResolvers<void>()
+    const unlock = Promise.withResolvers<void>()
+    let holding: Promise<unknown> | undefined
+    try {
+      const a = db.adapter('claim-a')
+      const entries: Array<Record<string, any>> = []
+      a.setLogger(
+        pino({ level: 'debug' }, { write: (line: string) => entries.push(JSON.parse(line)) }),
+      )
+      await a.start()
+      const [id] = await createJobs(a, 1, 1)
+      // A transaction that holds the claim lock and does not finish (a stuck claim).
+      holding = holder.begin(async (tx) => {
+        await tx`LOCK TABLE duron.claim_lock IN EXCLUSIVE MODE`
+        locked.resolve()
+        await unlock.promise
+      })
+      failGateWith(locked, holding)
+      await locked.promise
+      const begun = performance.now()
+      expect(await a.fetch({ batch: 1 })).toEqual([])
+      const waited = performance.now() - begun
+      // lock_timeout is 1 s.
+      expect(waited).toBeGreaterThanOrEqual(900)
+      expect(waited).toBeLessThan(3_000)
+      expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
+      expect(entries.filter((entry) => /claim conflict/.test(entry['msg']))).toEqual([])
+      const timeouts = entries.filter((entry) =>
+        /lock of the claim transaction was not available/.test(entry['msg']),
+      )
+      expect(timeouts.map((entry) => [entry['level'], entry['err']['code']])).toEqual([
+        [20, '55P03'],
+      ])
+      expect(await db.activeCount()).toBe(0)
+      unlock.resolve()
+      await holding
+      expect((await a.fetch({ batch: 1 })).map((job) => job.id)).toEqual([id!])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
+      unlock.resolve()
+      await holding?.catch(() => undefined)
+      await holder.end({ timeout: 5 })
+      await db.cleanup()
+    }
+  }, 30_000)
+
+  it('ends a claim session that stalls with the claim lock held, so other claims continue', async () => {
+    const db = await claimDatabase()
+    const relay = new PruneRelay()
+    const stalledAdapter = db.adapter('claim-a', 1, relay.port)
+    // One session, so SHOW below reads the session that ran the claims.
+    const b = db.adapter('claim-b', 1)
+    let stalled: Promise<Settled<unknown>> | undefined
+    try {
+      await stalledAdapter.start()
+      await b.start()
+      const [id] = await createJobs(b, 1, 1)
+      // A stalled claimant (paused process, lost network): the server grants claim-a the
+      // claim lock, but claim-a never gets the reply, so it never sends its claim statement
+      // or COMMIT.
+      const pid = await withholdReplyFrom(relay, stalledAdapter, 'LOCK TABLE')
+      stalled = observe(stalledAdapter.fetch({ batch: 1 }))
+      await eventually(async () => {
+        const [row] = await db.admin`SELECT state FROM pg_stat_activity WHERE pid = ${pid}`
+        return row?.['state'] === 'idle in transaction'
+      })
+      const locked = performance.now()
+      // Each claim waits 1 s for the lock (lock_timeout) and returns empty, until the server
+      // ends the stalled session (idle_in_transaction_session_timeout 5 s) and frees the lock.
+      let empty = 0
+      let claimed: Array<{ id: string }> = []
+      while (claimed.length === 0) {
+        if (performance.now() - locked > 10_000) throw new Error('The claim lock stayed held')
+        claimed = await b.fetch({ batch: 1 })
+        if (claimed.length === 0) empty++
+      }
+      const waited = performance.now() - locked
+      expect(claimed.map((job) => job.id)).toEqual([id!])
+      expect(empty).toBeGreaterThanOrEqual(3)
+      expect(waited).toBeGreaterThanOrEqual(4_500)
+      expect(waited).toBeLessThan(7_000)
+      // The server ended the stalled session with SQLSTATE 25P03 (the frame never reached
+      // claim-a); its fetch fails with the closed connection and claimed nothing.
+      await eventually(() =>
+        relay.held.some(({ frame }) => frame[0] === 0x45 && frame.includes('25P03')),
+      )
+      expect(rejection(await stalled)).toBeDefined()
+      expect(await db.activeCount()).toBe(1)
+      // Both settings are LOCAL to the claim transactions: the session keeps its defaults.
+      const [settings] = await driverOf(b)`
+        SELECT current_setting('lock_timeout') AS lock,
+          current_setting('idle_in_transaction_session_timeout') AS idle`
+      expect(settings).toEqual({ lock: '0', idle: '0' })
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
+      relay.flush()
+      await relay.close()
+      await stalled
+      await db.cleanup()
+    }
+  }, 30_000)
+
+  it('does not pause Client discovery after a claim lock timeout', async () => {
+    const db = await claimDatabase()
+    const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 10_000 } })
+    const locked = Promise.withResolvers<void>()
+    const unlock = Promise.withResolvers<void>()
+    let holding: Promise<unknown> | undefined
+    const entries: Array<Record<string, any>> = []
+    const action = defineAction()({
+      name: 'claim-timeout',
+      input: z.object({ index: z.number() }),
+      output: z.object({ index: z.number() }),
+      handler: async (ctx) => ({ index: ctx.input.index }),
+    })
+    const client = new Client({
+      id: 'claim-a',
+      database: db.adapter('claim-a'),
+      actions: { claimTimeout: action },
+      syncPattern: false,
+      // A failed claim would delay the next one by a full pullInterval.
+      pullInterval: 60_000,
+      recoverJobsOnStart: false,
+      recoverJobsInterval: 0,
+      logger: pino({ level: 'debug' }, { write: (line: string) => entries.push(JSON.parse(line)) }),
+    })
+    try {
+      await client.start()
+      const id = await client.runAction('claimTimeout', { index: 0 })
+      holding = holder.begin(async (tx) => {
+        await tx`LOCK TABLE duron.claim_lock IN EXCLUSIVE MODE`
+        locked.resolve()
+        await unlock.promise
+      })
+      failGateWith(locked, holding)
+      await locked.promise
+      expect(await client.fetch({ batchSize: 1 })).toEqual([])
+      unlock.resolve()
+      await holding
+      const begun = performance.now()
+      expect((await client.fetch({ batchSize: 1 })).map((job) => job.id)).toEqual([id])
+      expect(performance.now() - begun).toBeLessThan(1_000)
+      expect(entries.filter((entry) => entry['level'] >= 50)).toEqual([])
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
+      unlock.resolve()
+      await holding?.catch(() => undefined)
+      await holder.end({ timeout: 5 })
+      await client.stop().catch(() => undefined)
+      await db.cleanup()
+    }
+  }, 30_000)
+
+  it('claims every job exactly once across concurrent claimers without claim conflicts', async () => {
     const db = await claimDatabase()
     try {
       const claimers = ['claim-a', 'claim-b', 'claim-c', 'claim-d'].map((name) => {
@@ -911,12 +1133,10 @@ suite('Native PostgreSQL claim admission', () => {
       for (const { adapter } of claimers) await adapter.start()
       const conflicts = () => claimers.flatMap(({ logs }) => logs.conflicts())
       const failures: unknown[] = []
-      // A round has a natural conflict only sometimes, so rounds repeat (bounded) until
-      // at least one conflict was retried.
       let active = 0
-      // 100 rounds (measured: at most 14 needed) leave margin for quiet or slow CI runners;
-      // a round takes tens of milliseconds.
-      for (let round = 0; round < 100 && conflicts().length === 0; round++) {
+      // Without the claim lock, 1 to 14 rounds of this tight-loop contention produced a
+      // retried 40001, and exhausted retries were seen in multi-worker bursts.
+      for (let round = 0; round < 20; round++) {
         const ids = await createJobs(claimers[0]!.adapter, 30, 10_000)
         const claimed: string[] = []
         // Every claimer claims in a tight loop until a claim comes back empty.
@@ -938,12 +1158,10 @@ suite('Native PostgreSQL claim admission', () => {
         active += ids.length
         expect(await db.activeCount()).toBe(active)
       }
-      expect(conflicts().length).toBeGreaterThan(0)
-      expect(conflicts().every((entry) => entry['err']['code'] === '40001')).toBe(true)
-      // Exhaustion (6 conflicts in a row for one claim) was not observed in 40 runs per
-      // PostgreSQL version of this tight-loop contention, but it is not impossible; only
-      // that exhausted retry surfaces, as the original 40001.
-      expect(failures.every((error) => sqlState(error) === '40001')).toBe(true)
+      // Claims wait for each other's claim lock: none conflicts, none fails.
+      expect(conflicts()).toEqual([])
+      expect(failures).toEqual([])
+      expect(claimers.flatMap(({ logs }) => logs.errors())).toEqual([])
     } catch (error) {
       db.recordFailure(error)
       throw error

@@ -52,6 +52,14 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
     }
   }
 
+  /**
+   * No idle timeout for claims: PGlite has one in-process session, so no other claim can wait
+   * for a stalled claim, and when the timeout fires, the engine stops answering.
+   */
+  protected override _claimIdleTimeout(): string | undefined {
+    return undefined
+  }
+
   protected override _canCleanup(): boolean {
     return !this.db.$client.closed && super._canCleanup()
   }

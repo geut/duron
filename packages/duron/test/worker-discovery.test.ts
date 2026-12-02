@@ -568,8 +568,8 @@ for (const factory of factories) {
             fetch.releaseAll()
             await Bun.sleep(600)
             // Both claims return empty (not full). The empty hinted claim is retried after
-            // 10–50 ms and once more after 50–250 ms (peers' claims could have held the rows);
-            // a third empty claim in a row ends it.
+            // 10–50 ms and once more after 50–250 ms (for example the claim lock was not
+            // available in time); a third empty claim in a row ends it.
             expect(fetch.batches).toEqual([4, followUp, followUp, followUp])
             expect(fetch.maxActive).toBe(1)
           } finally {
@@ -580,6 +580,64 @@ for (const factory of factories) {
         TEST_MS,
       )
     }
+
+    it(
+      'does not follow up a short claim that returned jobs; their settlement looks again (held)',
+      async () => {
+        const instance = await factory.create()
+        let client: Client<any, any> | null = null
+        const fetch = holdFetch(instance.adapter)
+        const finish = Promise.withResolvers<void>()
+        try {
+          const action = defineAction()({
+            name: 'hinted',
+            handler: async () => {
+              await finish.promise
+              return {}
+            },
+          })
+          client = new Client({
+            database: instance.adapter,
+            actions: { hinted: action },
+            syncPattern: 'push',
+            pullInterval: 60_000,
+            batchSize: 4,
+            recoverJobsOnStart: false,
+            logger: 'silent',
+          })
+          expect(await client.start()).toBe(true)
+          await eventually(() => fetch.held === 1, 'startup pass is held')
+          for (let i = 0; i < 3; i++) {
+            instance.adapter.emit('job-available', { jobId: `hint-${i}` })
+          }
+          fetch.releaseNext()
+          await eventually(() => fetch.held === 1, 'the claim for three hints is held')
+          // One claimable job for three hints, created without a hint of its own.
+          const dropped = dropAvailabilityHints(instance.adapter)
+          const jobId = await client.runAction('hinted', {})
+          expect(dropped()).toBe(1)
+          fetch.releaseNext()
+          await eventually(
+            async () => (await status(instance.adapter, jobId)) === 'active',
+            'the short claim takes the job',
+          )
+          await eventually(() => fetch.active === 0, 'the short claim settles')
+          await Bun.sleep(300)
+          // Claims run one at a time (claim lock), so the short claim saw every claimable job:
+          // no follow-up (it came after 10–50 ms before the claim lock).
+          expect(fetch.batches).toEqual([4, 3])
+          // The claim left demand uncovered: its job's settlement looks again.
+          finish.resolve()
+          await eventually(() => fetch.batches.length === 3, 'the settlement wakes discovery')
+          expect(fetch.batches).toEqual([4, 3, 4])
+        } finally {
+          finish.resolve()
+          fetch.releaseAll()
+          await closeInstance(client, instance)
+        }
+      },
+      TEST_MS,
+    )
 
     it(
       'does not retry an empty claim for a lone hint, and stop cancels a pending retry (held)',

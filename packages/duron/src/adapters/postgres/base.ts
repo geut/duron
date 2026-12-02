@@ -85,6 +85,30 @@ function jsonParam(value: unknown, column: PgColumn): SQL {
     : sql`${sql.param(value, column)}::jsonb`
 }
 
+/**
+ * How long a claim waits for the claim lock (SQLSTATE 55P03 after it). A claim holds the lock
+ * for one claim statement and its COMMIT: a few ms, about 60 ms at a 50,000-job backlog. So
+ * 1 s covers a queue of more than 15 such claims ahead of it, while a holder that does not
+ * finish costs each waiting claim at most 1 s, well within the 5 s stop budgets. The holder
+ * itself is ended by {@link CLAIM_IDLE_TIMEOUT}.
+ */
+const CLAIM_LOCK_TIMEOUT = '1s'
+
+/**
+ * How long the claim transaction may stay idle between its statements before the server ends
+ * its session (`idle_in_transaction_session_timeout`, SQLSTATE 25P03). The claim rolls back,
+ * so nothing is claimed, and the claim lock is free again. Without it, a worker that stops
+ * between LOCK and COMMIT (process paused, VM suspended, network lost) keeps the lock until
+ * TCP keepalive ends its session (about 2 h by default), and every claim on the schema returns
+ * no jobs until then. The timer runs only while the server waits for the client's next
+ * statement, not while a statement runs or waits for a lock. A normal claim is idle for three
+ * round trips (after SET, after LOCK, and before COMMIT) of well under 100 ms, so 5 s is
+ * never reached unless the client stalls for seconds (for example an event loop blocked by
+ * synchronous work in the same process). Such a claim fails with a connection error instead
+ * of claiming late. 5 s bounds a fleet-wide stall to the order of the stop budgets.
+ */
+const CLAIM_IDLE_TIMEOUT = '5s'
+
 /** Retries of a claim after a serialization failure (SQLSTATE 40001). */
 const CLAIM_CONFLICT_RETRIES = 5
 /** Backoff before retry n (1-based): a random 1..min(cap, base * 2^n) ms ("full jitter"). */
@@ -98,11 +122,16 @@ function claimRetryDelay(retry: number): number {
 
 /** `error` or its first cause with SQLSTATE 40001 (serialization_failure), if any. */
 function serializationFailure(error: unknown): Error | undefined {
+  return sqlStateError(error, '40001')
+}
+
+/** The driver error with `code` in a (possibly wrapped) error chain. */
+function sqlStateError(error: unknown, code: string): Error | undefined {
   const seen = new Set<unknown>()
   let cause = error
   while (cause instanceof Error && !seen.has(cause)) {
     seen.add(cause)
-    if ('code' in cause && cause.code === '40001') return cause
+    if ('code' in cause && cause.code === code) return cause
     cause = cause.cause
   }
   return undefined
@@ -1379,10 +1408,23 @@ export abstract class PostgresBaseAdapter<
    * Internal method to fetch jobs from the database respecting concurrency limits per group.
    * Uses the concurrency limit from the latest job created for each action name and group key.
    *
-   * Each claim runs the unchanged row-locking claim query in its own SERIALIZABLE
+   * Each claim runs the row-locking claim query (see `_claimQuery`) in its own SERIALIZABLE
    * transaction, so concurrent claimants cannot both commit admissions from a stale
    * group count. Claimed jobs are returned only after COMMIT succeeds. SQL `now()` is
-   * the transaction's BEGIN time.
+   * the transaction's BEGIN time (before any wait for the claim lock).
+   *
+   * Before its claim statement, the transaction locks the schema's empty `claim_lock` table
+   * (EXCLUSIVE mode), so the claims of all workers on this schema run one at a time.
+   * LOCK TABLE takes no snapshot: the claim statement's snapshot starts after the previous
+   * claim committed and sees its jobs, so built-in claims do not conflict with each other
+   * (concurrent claims used to abort each other with 40001). A claim waits at most
+   * {@link CLAIM_LOCK_TIMEOUT} for any lock in its transaction (`SET LOCAL lock_timeout`);
+   * after it (SQLSTATE 55P03, for example while another claim's connection is stuck, or while
+   * DDL locks a job table) the transaction rolls back and the fetch returns no jobs, logged at
+   * debug level, without a retry: an ordinary empty claim for the caller, not a failure. The
+   * claim transaction also sets `idle_in_transaction_session_timeout`
+   * ({@link CLAIM_IDLE_TIMEOUT}), so the server ends a claim session that stalls with the
+   * claim lock held, and the other claims continue.
    *
    * A serialization failure (SQLSTATE 40001, from the claim statement or COMMIT) always
    * rolls the whole transaction back, so the claim is retried up to
@@ -1402,6 +1444,14 @@ export abstract class PostgresBaseAdapter<
       try {
         return await this._claim(batch)
       } catch (error) {
+        const lockTimeout = sqlStateError(error, '55P03')
+        if (lockTimeout) {
+          this.logger?.debug(
+            { err: lockTimeout, timeout: CLAIM_LOCK_TIMEOUT },
+            'A lock of the claim transaction was not available in time (SQLSTATE 55P03): no jobs claimed',
+          )
+          return []
+        }
         const conflict = serializationFailure(error)
         const lifecycle = lifecycleFor(this)
         if (attempt > CLAIM_CONFLICT_RETRIES || !conflict || !lifecycle.accepting) throw error
@@ -1434,13 +1484,36 @@ export abstract class PostgresBaseAdapter<
     })
   }
 
-  /** One claim attempt in its own SERIALIZABLE transaction. */
+  /**
+   * The claim transaction's `idle_in_transaction_session_timeout` ({@link CLAIM_IDLE_TIMEOUT}),
+   * or `undefined` to not set it (PGlite: one in-process session, so no other claim can wait
+   * for a stalled one, and the timeout would end its only session).
+   */
+  protected _claimIdleTimeout(): string | undefined {
+    return CLAIM_IDLE_TIMEOUT
+  }
+
+  /** One claim attempt in its own SERIALIZABLE transaction, after the claim lock. */
   private async _claim(batch: number): Promise<Job[]> {
     let claim: Promise<Job[]> | undefined
     try {
       return await this.db.transaction(
         (tx) => {
-          claim = tx.execute<Job>(this._claimQuery(batch)).then((rows) => this._map(rows))
+          // No statement before the claim statement takes a snapshot: its snapshot begins
+          // after the lock is granted. Both settings are LOCAL to this transaction.
+          const idleTimeout = this._claimIdleTimeout()
+          claim = tx
+            .execute(sql.raw(`SET LOCAL lock_timeout = '${CLAIM_LOCK_TIMEOUT}'`))
+            .then(() =>
+              idleTimeout
+                ? tx.execute(
+                    sql.raw(`SET LOCAL idle_in_transaction_session_timeout = '${idleTimeout}'`),
+                  )
+                : undefined,
+            )
+            .then(() => tx.execute(sql`LOCK TABLE ${this.tables.claimLockTable} IN EXCLUSIVE MODE`))
+            .then(() => tx.execute<Job>(this._claimQuery(batch)))
+            .then((rows) => this._map(rows))
           return claim
         },
         { isolationLevel: 'serializable' },
@@ -1453,80 +1526,86 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
-   * The claim statement. Note: `candidate_jobs` locks every eligible created row (FOR UPDATE
-   * SKIP LOCKED without a LIMIT; `ranked_jobs` needs the whole set), and the LIMIT applies only
-   * in `next_job`. So one claim, even of one job, locks the whole eligible backlog until it
-   * commits: concurrent claims of other workers return few or no jobs meanwhile (worker
-   * discovery follows such claims up), and each claim writes a row lock on every eligible
-   * row. Locking only the rows a claim can take, without head-of-line blocking by full
-   * groups, is a possible follow-up.
+   * The claim statement. It selects first and locks last, so a claim locks only the jobs it
+   * takes, not the eligible backlog:
+   *
+   * - `group_stats` and `group_concurrency` find, for each action name and group key, the
+   *   active count and the concurrency limit of the latest unexpired job (ties: the highest
+   *   id), with a hash aggregation instead of a sort of the whole table.
+   * - `candidate_jobs` reads, without locks, each group below its limit and keeps its oldest
+   *   `limit - active` created jobs (its free slots). A full group, or the jobs of a group
+   *   beyond its free slots, therefore never take batch room from a younger job of another
+   *   group (no head-of-line blocking).
+   * - `next_job` locks those candidates in global creation order with FOR UPDATE SKIP
+   *   LOCKED and stops at `batch` locked rows (PostgreSQL applies the LIMIT after the row
+   *   locks). A candidate that another transaction holds (built-in claims run one at a
+   *   time, see `_fetch`, so for example a cancel, a time travel or a claimant without the
+   *   claim lock) is skipped and the next candidate is tried. A skipped candidate still uses
+   *   its group slot: no job beyond the group's free slots replaces it in this claim.
+   *
+   * The reads still scan the active table; the row locks (and their WAL) are proportional to
+   * the batch. Group limits rely on the claim lock and the SERIALIZABLE transaction (see
+   * `_fetch`).
    */
   private _claimQuery(batch: number): SQL {
     return sql`
-      WITH group_concurrency AS (
-        -- Get the concurrency limit from the latest job for each group
-        SELECT DISTINCT ON (j.group_key, j.action_name)
-          j.group_key as group_key,
-          j.action_name as action_name,
-          j.concurrency_limit as concurrency_limit
+      WITH group_stats AS (
+        -- One pass over the unexpired jobs of each group: its active count and the
+        -- creation time of its latest job (hash aggregation, no sort of the table)
+        SELECT
+          j.group_key,
+          j.action_name,
+          max(j.created_at) as latest_created_at,
+          COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) as active_count
         FROM ${this.tables.jobsActiveTable} j
-        WHERE j.group_key IS NOT NULL
+        WHERE j.expires_at IS NULL OR j.expires_at > now()
+        GROUP BY j.group_key, j.action_name
+      ),
+      group_concurrency AS (
+        -- The concurrency limit of the latest unexpired job of each group (ties: highest id)
+        SELECT DISTINCT ON (gs.group_key, gs.action_name)
+          gs.group_key,
+          gs.action_name,
+          j.concurrency_limit,
+          gs.active_count
+        FROM group_stats gs
+        INNER JOIN ${this.tables.jobsActiveTable} j
+          ON j.group_key = gs.group_key
+          AND j.action_name = gs.action_name
+          AND j.created_at = gs.latest_created_at
           AND (j.expires_at IS NULL OR j.expires_at > now())
-        ORDER BY j.group_key, j.action_name, j.created_at DESC, j.id DESC
+        ORDER BY gs.group_key, gs.action_name, j.id DESC
       ),
       eligible_groups AS (
-        -- Find all groups with their active counts that are below their concurrency limit
-        SELECT
-          gc.group_key,
-          gc.action_name,
-          gc.concurrency_limit,
-          COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) as active_count
+        -- The groups below their concurrency limit
+        SELECT gc.group_key, gc.action_name, gc.concurrency_limit, gc.active_count
         FROM group_concurrency gc
-        LEFT JOIN ${this.tables.jobsActiveTable} j
-          ON j.group_key = gc.group_key
-          AND j.action_name = gc.action_name
-          AND (j.expires_at IS NULL OR j.expires_at > now())
-        GROUP BY gc.group_key, gc.action_name, gc.concurrency_limit
-        HAVING COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) < gc.concurrency_limit
+        WHERE gc.active_count < gc.concurrency_limit
       ),
       candidate_jobs AS (
-        -- Lock candidate jobs first (before applying window functions)
-        SELECT
-          j.id,
-          j.action_name,
-          j.group_key as job_group_key,
-          j.created_at
-        FROM ${this.tables.jobsActiveTable} j
-        INNER JOIN eligible_groups eg
-          ON j.group_key = eg.group_key
-          AND j.action_name = eg.action_name
-        WHERE j.status = ${JOB_STATUS_CREATED}
-        FOR UPDATE OF j SKIP LOCKED
-      ),
-      ranked_jobs AS (
-        -- Rank jobs within each group after locking
-        SELECT
-          cj.id,
-          cj.action_name,
-          cj.job_group_key,
-          cj.created_at,
-          ROW_NUMBER() OVER (
-            PARTITION BY cj.job_group_key, cj.action_name
-            ORDER BY cj.created_at ASC, cj.id ASC
-          ) as job_rank
-        FROM candidate_jobs cj
+        -- The oldest created jobs of each eligible group that fit in its free slots
+        SELECT c.id, c.created_at
+        FROM eligible_groups eg
+        CROSS JOIN LATERAL (
+          SELECT j.id, j.created_at
+          FROM ${this.tables.jobsActiveTable} j
+          WHERE j.group_key = eg.group_key
+            AND j.action_name = eg.action_name
+            AND j.status = ${JOB_STATUS_CREATED}
+          ORDER BY j.created_at ASC, j.id ASC
+          LIMIT eg.concurrency_limit - eg.active_count
+        ) c
       ),
       next_job AS (
-        -- Select only jobs that fit within the concurrency limit per group
-        -- Ordered globally by created_at to respect job creation order
-        SELECT rj.id, rj.action_name, rj.job_group_key
-        FROM ranked_jobs rj
-        INNER JOIN eligible_groups eg
-          ON rj.job_group_key = eg.group_key
-          AND rj.action_name = eg.action_name
-        WHERE rj.job_rank <= (eg.concurrency_limit - eg.active_count)
-        ORDER BY rj.created_at ASC, rj.id ASC
+        -- Lock candidates in global creation order, skipping rows other transactions
+        -- hold, until the batch is full: only the claimed rows are locked
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        INNER JOIN candidate_jobs cj ON cj.id = j.id
+        WHERE j.status = ${JOB_STATUS_CREATED}
+        ORDER BY cj.created_at ASC, cj.id ASC
         LIMIT ${batch}
+        FOR UPDATE OF j SKIP LOCKED
       )
       UPDATE ${this.tables.jobsActiveTable} j
       SET status = ${JOB_STATUS_ACTIVE},
@@ -1535,11 +1614,7 @@ export abstract class PostgresBaseAdapter<
           client_id = ${this.id},
           updated_at = now()
       FROM next_job nj
-      INNER JOIN eligible_groups eg
-        ON nj.job_group_key = eg.group_key
-        AND nj.action_name = eg.action_name
       WHERE j.id = nj.id
-        AND eg.active_count < eg.concurrency_limit
       RETURNING
         j.id,
         j.action_name as "actionName",

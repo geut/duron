@@ -12,7 +12,7 @@ import { getPostgresConnection } from './docker.js'
 
 // A lost coordination session (server restart, idle_session_timeout, pg_terminate_backend)
 // retires the scheduler only until the old session is confirmed closed: a later tick builds
-// a new lock session and pruning continues. Key 42 keeps one owner: the server released the
+// a new lock session and pruning continues. The prune key keeps one owner: the server released the
 // old session's lock when it ended, and no pass overlaps the re-establishment.
 // A replacement lock that cannot start is retried after a backoff: a connection fault logs a
 // warning, another fault (rejected credentials) an error. A single-owner fault (changed or
@@ -113,11 +113,11 @@ async function harness(
   }
   adapter.setLogger(logger)
   const observer = postgres(CONNECTION_URL, { max: 1 })
-  // The lock session is the backend whose last statement used advisory key 42.
+  // The lock session is the backend whose last statement used the scheduled-prune advisory key.
   const lockSessions = () => observer<{ pid: number }[]>`
     SELECT pid FROM pg_stat_activity
     WHERE datname = current_database() AND application_name = ${application}
-      AND query LIKE '%advisory%lock(42)%'
+      AND query LIKE '%advisory%lock(hashtextextended(%'
   `
   return {
     adapter,

@@ -1077,6 +1077,60 @@ suite('Native PostgreSQL claim admission', () => {
     }
   }, 30_000)
 
+  it('keeps lower operator lock and idle timeouts in the claim transaction', async () => {
+    const db = await claimDatabase()
+    const url = new URL(db.url)
+    const adapter = (name: string, connection: Record<string, string>) => {
+      const instance = new PostgresAdapter({
+        connection: {
+          host: url.hostname,
+          port: Number(url.port),
+          database: url.pathname.slice(1),
+          user: url.username,
+          password: url.password,
+          connection: { application_name: name, ...connection },
+        },
+      })
+      instance.setId(name)
+      return instance
+    }
+    const lower = adapter('claim-lower', {
+      lock_timeout: '300',
+      idle_in_transaction_session_timeout: '2000',
+    })
+    const higher = adapter('claim-higher', {
+      lock_timeout: '10000',
+      idle_in_transaction_session_timeout: '60000',
+    })
+    try {
+      for (const [instance, lock, idle] of [
+        [lower, '300ms', '2000ms'],
+        [higher, '1s', '5s'],
+      ] as const) {
+        const statements = traceStatements(instance)
+        await instance.start()
+        expect(await instance.fetch({ batch: 1 })).toEqual([])
+        expect(await instance.fetch({ batch: 1 })).toEqual([])
+        const settings = statements
+          .map((statement) => statement.query.trim())
+          .filter((query) => query.startsWith('SET LOCAL'))
+        // Each claim sets the lower of the session's value and Duron's bound.
+        const claim = [
+          `SET LOCAL lock_timeout = '${lock}'`,
+          `SET LOCAL idle_in_transaction_session_timeout = '${idle}'`,
+        ]
+        expect(settings).toEqual([...claim, ...claim])
+      }
+    } catch (error) {
+      db.recordFailure(error)
+      throw error
+    } finally {
+      await lower.stop().catch(() => undefined)
+      await higher.stop().catch(() => undefined)
+      await db.cleanup()
+    }
+  }, 30_000)
+
   it('does not pause Client discovery after a claim lock timeout', async () => {
     const db = await claimDatabase()
     const holder = postgres(db.url, { max: 1, connection: { statement_timeout: 10_000 } })

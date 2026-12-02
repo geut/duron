@@ -40,7 +40,9 @@ for (const fault of ['malformed acquisition', 'malformed unlock', 'native false 
         if (fault === 'native false unlock') {
           // Actual interference on this one owned engine makes the library's
           // following unlock return PostgreSQL false, not a mocked result.
-          await this.db.execute(sql`SELECT pg_advisory_unlock(42)`)
+          await this.db.execute(
+            sql`SELECT pg_advisory_unlock(hashtextextended('duron:prune:duron', 0))`,
+          )
         }
         await super._releasePruneLock()
       }
@@ -75,7 +77,7 @@ for (const fault of ['malformed acquisition', 'malformed unlock', 'native false 
       if (fault === 'malformed acquisition') expect(stats.lastPrunedAt).toBeNull()
       else expect(stats.lastPrunedAt).toBeInstanceOf(Date)
       const locks = await engine.query<{ count: number }>(
-        `SELECT count(*)::integer AS count FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = 42 AND objsubid = 1`,
+        `SELECT count(*)::integer AS count FROM pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('duron:prune:duron', 0) AND objsubid = 1`,
       )
       expect(locks.rows[0]?.count).toBe(fault === 'malformed acquisition' ? 1 : 0)
       expect(adapter.engine).toBe(engine)

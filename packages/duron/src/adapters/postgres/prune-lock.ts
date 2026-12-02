@@ -2,10 +2,12 @@ import postgres, { type Options, type ReservedSql, type Sql } from 'postgres'
 
 import { driverEndTimeout, type Lifecycle } from '../../lifecycle.js'
 
+import { pruneLockKeyText } from './prune-key.js'
+
 /**
  * Errors of a statement on an established session that this lock lost: its server session
  * ended, or its socket failed. When the server ends the session, it releases the session's
- * advisory lock. After a socket failure, a half-open backend can keep the lock (key 42) until
+ * advisory lock. After a socket failure, a half-open backend can keep the lock (the prune key) until
  * the server reaps it; until then the replacement lock simply does not acquire it, so no
  * pass runs twice.
  * - `CONNECTION_CLOSED`: postgres.js, the socket closed under a pending statement;
@@ -70,7 +72,7 @@ function isStartupFault(error: unknown): boolean {
   return code !== undefined && (STARTUP_FAULT.has(code) || /^08[0-9A-Z]{3}$/.test(code))
 }
 
-/** A bootstrap result that does not prove which backend would own key 42. */
+/** A bootstrap result that does not prove which backend would own the prune key. */
 class SingleOwnerFault extends Error {}
 
 /**
@@ -108,6 +110,8 @@ export class PostgresPruneLock {
     readonly retire: (error: unknown) => void,
     /** Replaces a lost session's lock: a failed bootstrap may be retried on a later tick. */
     readonly replacement = false,
+    /** The key text of the advisory lock (see {@link pruneLockKeyText}). */
+    readonly key = pruneLockKeyText('duron'),
   ) {
     const options: Options<any> = {
       ...(typeof connection === 'string' ? {} : connection),
@@ -201,11 +205,11 @@ export class PostgresPruneLock {
   /**
    * The bootstrap session closed while reserve() was pending. postgres.js then opened a new
    * connection for the pending reservation (or granted the closing one). That reservation never
-   * ran a statement and never requested key 42, and this lock never uses its client again
+   * ran a statement and never requested the prune key, and this lock never uses its client again
    * (`#uncertain` is set and the setup is not repeated). Give the connection back so that the
    * fault close's `end()` closes it at once: a reserved connection would stay open until the
    * end timeout destroys it, and the close would fail its budget (`shutdownTimeout`, 5 s by
-   * default; the end timeout is at most that budget, see `driverEndTimeout`). The client is
+   * default; the end timeout is 80% of that budget, see `driverEndTimeout`). The client is
    * ending, so postgres.js does not lease the connection again.
    * `#physicallyClosed` stays true from the bootstrap session's close, although a new
    * connection can be open here. The close is still confirmed only after that connection
@@ -239,7 +243,7 @@ export class PostgresPruneLock {
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
     const rows = await this.#noteLoss(this.#session!<{ pid: number; acquired: boolean }[]>`
-      SELECT pg_backend_pid() AS pid, pg_try_advisory_lock(42) AS acquired
+      SELECT pg_backend_pid() AS pid, pg_try_advisory_lock(hashtextextended(${this.key}, 0)) AS acquired
     `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || typeof rows[0]?.acquired !== 'boolean') {
       throw new Error('Malformed scheduled prune acquisition or changed backend')
@@ -253,7 +257,7 @@ export class PostgresPruneLock {
     this.lifecycle.assertContinuation()
     this.#lock = 'unknown'
     const rows = await this.#noteLoss(this.#session!<{ pid: number; released: boolean }[]>`
-      SELECT pg_backend_pid() AS pid, pg_advisory_unlock(42) AS released
+      SELECT pg_backend_pid() AS pid, pg_advisory_unlock(hashtextextended(${this.key}, 0)) AS released
     `)
     if (rows.length !== 1 || rows[0]?.pid !== this.#pid || rows[0]?.released !== true) {
       throw new Error('False or malformed scheduled prune unlock or changed backend')
@@ -280,7 +284,7 @@ export class PostgresPruneLock {
    *   startup fault (for example during a failover);
    * - `failed`: this replacement lock failed its bootstrap with another fault (rejected
    *   credentials, configuration).
-   * A failed replacement never requested key 42, so another attempt keeps a single owner.
+   * A failed replacement never requested the prune key, so another attempt keeps a single owner.
    * A bootstrap failure of the first lock, and a bootstrap result that does not prove the
    * backend identity, give `none`.
    */

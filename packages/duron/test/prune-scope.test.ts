@@ -37,7 +37,7 @@ class ScopePrune extends PostgresAdapter {
 }
 
 if (process.env['POSTGRES_TEST'] === 'true') {
-  it('configured schemas contend database-wide, another database proceeds, and direct prune stays outside coordination', async () => {
+  it('each schema has its own prune key, another database proceeds, and direct prune stays outside coordination', async () => {
     const first = await getPostgresConnection()
     const other = await getPostgresConnection()
     const release = Promise.withResolvers<void>()
@@ -45,18 +45,22 @@ if (process.env['POSTGRES_TEST'] === 'true') {
     const owner = new ScopePrune({ connection: first.CONNECTION_URL, pruneArchive })
     owner.hold = release.promise
     owner.setId('schema-owner')
-    const contender = new ScopePrune({
+    const otherSchema = new ScopePrune({
       connection: first.CONNECTION_URL,
       schema: 'prune_other',
       migrateOnStart: false,
       pruneArchive,
     })
-    contender.setId('schema-contender')
+    otherSchema.setId('schema-other')
+    // Same schema as the owner, no scheduled pruning: only direct calls.
+    const direct = new ScopePrune({ connection: first.CONNECTION_URL, migrateOnStart: false })
+    direct.setId('schema-direct')
     const independent = new ScopePrune({ connection: other.CONNECTION_URL, pruneArchive })
     independent.setId('database-independent')
     const observer = postgres(first.CONNECTION_URL, { max: 1 })
     try {
       expect(await owner.start()).toBe(true)
+      // The owner holds its schema's prune key while its scheduled pass waits.
       await eventually(async () => expect(owner.calls).toBe(1))
       const jobId = await owner.createJob({
         queue: 'schema-prune',
@@ -75,34 +79,38 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       await observer`CREATE TABLE prune_other.jobs_archive (LIKE duron.jobs_archive INCLUDING ALL)`
       await observer`CREATE TABLE prune_other.job_steps_archive (LIKE duron.job_steps_archive INCLUDING ALL)`
       await observer`INSERT INTO prune_other.jobs_archive SELECT * FROM duron.jobs_archive`
-      expect(await contender.start()).toBe(true)
-      await eventually(async () => expect(contender.contentions).toBeGreaterThanOrEqual(3))
-      expect(contender.calls).toBe(0)
-      expect((await contender.getArchiveStats()).jobsCount).toBe(1)
+      // Another schema's scheduled pruning does not wait for the owner's key.
+      expect(await otherSchema.start()).toBe(true)
+      await eventually(async () =>
+        expect((await otherSchema.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date),
+      )
+      expect(otherSchema.contentions).toBe(0)
+      expect((await otherSchema.getArchiveStats()).jobsCount).toBe(0)
       expect(await independent.start()).toBe(true)
       await eventually(async () =>
         expect((await independent.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date),
       )
       expect(owner.calls).toBe(1)
-      expect(contender.calls).toBe(0)
-      // Direct calls must reach the actual override/super and preserve counts,
-      // despite a different schema's currently held scheduled key42 lock.
+      // Direct calls reach the actual override/super and preserve counts, despite the
+      // owner's currently held scheduled key for the same schema.
+      expect(await direct.start()).toBe(true)
       expect(
-        await contender.pruneArchive({
+        await direct.pruneArchive({
           olderThan: new Date('2099-01-01'),
           batchSize: 1,
           maxBatches: 1,
         }),
       ).toBe(1)
-      expect(contender.calls).toBe(1)
-      expect((await contender.getArchiveStats()).lastPrunedAt).toBeNull()
+      expect(direct.calls).toBe(1)
+      expect((await direct.getArchiveStats()).lastPrunedAt).toBeNull()
       release.resolve()
       await eventually(async () =>
-        expect((await contender.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date),
+        expect((await owner.getArchiveStats()).lastPrunedAt).toBeInstanceOf(Date),
       )
       expect((await owner.getArchiveStats()).jobsCount).toBe(0)
       expect(await owner.stop()).toBe(true)
-      expect(await contender.stop()).toBe(true)
+      expect(await otherSchema.stop()).toBe(true)
+      expect(await direct.stop()).toBe(true)
       expect(await independent.stop()).toBe(true)
       await eventually(async () => {
         expect(
@@ -116,7 +124,12 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       })
     } finally {
       release.resolve()
-      await Promise.allSettled([owner.stop(), contender.stop(), independent.stop()])
+      await Promise.allSettled([
+        owner.stop(),
+        otherSchema.stop(),
+        direct.stop(),
+        independent.stop(),
+      ])
       await observer.end({ timeout: 5 })
       await first.deleteDb()
       await other.deleteDb()

@@ -22,6 +22,6 @@ await createContainer({
 
 console.log('✅ Postgres container created')
 
-await waitForContainer(TEST_POSTGRES_CONTAINER, 'PostgreSQL init process complete')
+await waitForContainer(TEST_POSTGRES_CONTAINER)
 
 console.log('✅ Postgres container started')

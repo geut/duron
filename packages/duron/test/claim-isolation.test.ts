@@ -247,8 +247,9 @@ type TracedStatement = { query: string; parameters: unknown[] }
 
 const ignore = () => undefined
 const isClaim = (statement: TracedStatement) => statement.query.includes('group_concurrency')
+// The claim's SERIALIZABLE setup only: migrate() at start sends its own READ COMMITTED one.
 const isSetTransaction = (statement: TracedStatement) =>
-  /^set transaction/i.test(statement.query.trim())
+  /^set transaction isolation level serializable/i.test(statement.query.trim())
 
 // Records every statement the adapter's driver sends, via its public logger.
 function traceStatements(adapter: PostgresAdapter): TracedStatement[] {

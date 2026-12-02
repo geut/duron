@@ -1,7 +1,7 @@
 import type { Logger } from 'pino'
 
 import type { Job } from './adapters/adapter.js'
-import { type Lifecycle, isStopFailure } from './lifecycle.js'
+import { type Lifecycle, StopGateError, isStopFailure } from './lifecycle.js'
 
 export type DiscoveryTrigger = 'startup' | 'periodic' | 'hint' | 'settled'
 
@@ -69,7 +69,7 @@ function monotonicMs(): number {
   return Math.floor(performance.now())
 }
 
-const notAccepting = () => new Error('Lifecycle is not accepting work')
+const notAccepting = () => new StopGateError('not accepting')
 
 /** Empty claims in a row that are followed up (see `WorkerDiscovery`). */
 const EMPTY_CLAIM_RETRIES = 2

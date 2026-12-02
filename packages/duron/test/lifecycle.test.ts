@@ -5,7 +5,7 @@ import postgres from 'postgres'
 
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
-import { driverEndTimeout, lifecycleFor } from '../src/lifecycle.js'
+import { StopGateError, driverEndTimeout, isStopFailure, lifecycleFor } from '../src/lifecycle.js'
 
 import { type Adapter, pgliteFactory, postgresFactory } from './adapters.js'
 
@@ -999,5 +999,23 @@ describe('driverEndTimeout', () => {
       lifecycle.shutdownTimeout = timeout
       expect(driverEndTimeout(lifecycle)).toBeCloseTo(seconds, 10)
     }
+  })
+})
+
+describe('StopGateError', () => {
+  it('keeps the gate messages and is recognized by type, also as a cause', async () => {
+    const lifecycle = lifecycleFor({})
+    lifecycle.quiesce()
+    const refused = await lifecycle.run(async () => undefined).catch((error: unknown) => error)
+    expect(refused).toBeInstanceOf(StopGateError)
+    expect(String(refused)).toBe('Error: Lifecycle is not accepting work')
+    expect(isStopFailure(refused)).toBe(true)
+    expect(isStopFailure(new Error('wrapped', { cause: refused }))).toBe(true)
+    expect(new StopGateError('drained').message).toBe('Lifecycle ordinary work has drained')
+    expect(new StopGateError('sql unavailable').message).toBe(
+      'Lifecycle SQL resources are unavailable',
+    )
+    expect(new StopGateError('adapter not accepting').message).toBe('Adapter is not accepting work')
+    expect(isStopFailure(new Error('another failure'))).toBe(false)
   })
 })

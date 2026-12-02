@@ -177,7 +177,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       // replaced locks: their lifecycle obligations, clients and coordination errors.
       const internals = adapter as unknown as {
         pruneLock?: { client: { stats?: { connections: number; opening: number } } }
-        pruneCoordinationErrors: unknown[]
+        pruneScheduler: { coordinationErrors: unknown[] }
       }
       const obligations = lifecycleFor(adapter).obligationCount
       const replaced: Array<{ stats?: { connections: number; opening: number } }> = []
@@ -194,7 +194,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           current = sessions[0]!.pid
         })
         expect(lifecycleFor(adapter).obligationCount).toBe(obligations)
-        expect(internals.pruneCoordinationErrors.length).toBeLessThanOrEqual(1)
+        expect(internals.pruneScheduler.coordinationErrors.length).toBeLessThanOrEqual(1)
       }
       // Every replaced client was ended: no open or opening connection remains.
       for (const client of replaced) {

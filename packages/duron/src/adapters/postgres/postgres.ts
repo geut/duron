@@ -47,7 +47,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     budget.remaining('transaction acquisition')
     let callback: Promise<T> | undefined
     try {
-      return await this.db.transaction((tx) => {
+      return await this._transaction((tx) => {
         callback = (async () => {
           budget.remaining('transaction setup')
           // Explicitly keep wait reads READ COMMITTED even with a different inherited

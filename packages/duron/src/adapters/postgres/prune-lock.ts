@@ -93,14 +93,17 @@ export class PostgresPruneLock {
   #setup: Promise<boolean> | undefined
   #close: Promise<void> | undefined
   #pid: number | undefined
-  #bootstrapPending = false
-  #bootstrapSucceeded = false
+  /**
+   * The setup of the reserved session: `idle` before it, `bootstrapping` until the bootstrap
+   * identity query replied, `reserving` until the reserved session proved the same backend,
+   * then `established`; `ended` when the setup ended without establishing it.
+   */
+  #phase: 'idle' | 'bootstrapping' | 'reserving' | 'established' | 'ended' = 'idle'
   #uncertain = false
   #closing = false
   #physicallyClosed = false
   #endSettled = false
   #lock: 'none' | 'held' | 'unknown' = 'none'
-  #established = false
   #lostAfterEstablished = false
   #bootstrapFault: BootstrapFault | undefined
 
@@ -124,12 +127,12 @@ export class PostgresPruneLock {
         // observation if the pending bootstrap subsequently rejects instead.
         this.#physicallyClosed = true
         this.#resolveClosed()
-        if (!this.#closing && this.#bootstrapPending && !this.#bootstrapSucceeded) return
+        if (!this.#closing && this.#phase === 'bootstrapping') return
         this.#confirmClosed()
         if (this.#closing) return
         this.#uncertain = true
         // The server ended a session that was working: its advisory lock is released with it.
-        this.#lostAfterEstablished = this.#established
+        this.#lostAfterEstablished = this.#phase === 'established'
         this.retire(new Error('Scheduled prune coordination session was lost'))
       },
     }
@@ -152,10 +155,10 @@ export class PostgresPruneLock {
   }
 
   async #establish(): Promise<boolean> {
-    this.#bootstrapPending = true
+    this.#phase = 'bootstrapping'
     try {
       const rows = await this.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`
-      this.#bootstrapSucceeded = true
+      this.#phase = 'reserving'
       if (!this.#closing) {
         // A successful permitted setup attempt supersedes an earlier setup close,
         // but a late reply after owned close must not erase its positive evidence.
@@ -182,13 +185,13 @@ export class PostgresPruneLock {
       if (identity.length !== 1 || identity[0]?.pid !== this.#pid) {
         throw new SingleOwnerFault('Scheduled prune reservation changed backend identity')
       }
-      this.#established = true
+      this.#phase = 'established'
       return true
     } catch (error) {
       // A failed transition cannot establish safe reservation ownership, even
       // when the transport is still alive and its observed PID is malformed.
       this.#uncertain = true
-      if (!this.#established) {
+      if (this.#phase !== 'established') {
         this.#bootstrapFault ??=
           error instanceof SingleOwnerFault
             ? 'single-owner'
@@ -198,7 +201,7 @@ export class PostgresPruneLock {
       }
       throw error
     } finally {
-      this.#bootstrapPending = false
+      if (this.#phase !== 'established') this.#phase = 'ended'
     }
   }
 
@@ -230,7 +233,9 @@ export class PostgresPruneLock {
   /** An established session whose statement failed because the connection was lost. */
   #noteLoss<T>(statement: Promise<T>): Promise<T> {
     return statement.catch((error: unknown) => {
-      if (this.#established && isConnectionLoss(error)) this.#lostAfterEstablished = true
+      if (this.#phase === 'established' && isConnectionLoss(error)) {
+        this.#lostAfterEstablished = true
+      }
       throw error
     })
   }

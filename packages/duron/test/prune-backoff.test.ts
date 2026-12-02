@@ -13,12 +13,16 @@ const interval = 60_000
 const config = { olderThan: new Date('2099-01-01'), intervalMs: interval }
 
 interface Internals {
-  pruneClock: () => number
-  pruneRunning: boolean
+  clock: () => number
+  running: boolean
   /** The due time of the next replacement attempt, once a tick recorded it (0 before). */
-  pruneReplaceAt: number
-  _pruneTick: (config: { olderThan: Date; intervalMs: number }) => Promise<void>
+  replaceAt: number
+  tick: (config: { olderThan: Date; intervalMs: number }) => Promise<void>
 }
+
+// The adapter's prune scheduler (internal).
+const schedulerOf = (adapter: object) =>
+  (adapter as unknown as { pruneScheduler: Internals }).pruneScheduler
 
 for (const failure of ['throws', 'resolves false after its retirement'] as const) {
   it(`retries a failed replacement on the tick nearest to its backoff (acquisition ${failure})`, async () => {
@@ -47,25 +51,25 @@ for (const failure of ['throws', 'resolves false after its retirement'] as const
     })
     adapter.setId('prune-backoff')
     adapter.setLogger(pino({ level: 'silent' }))
-    const internals = adapter as unknown as Internals
-    internals.pruneClock = () => now
+    const internals = schedulerOf(adapter)
+    internals.clock = () => now
     try {
       expect(await adapter.start()).toBe(true)
       // The start pass (tick 0) runs on its own.
-      while (internals.pruneRunning || attempts.length === 0) await Bun.sleep(1)
+      while (internals.running || attempts.length === 0) await Bun.sleep(1)
       const ticks: number[] = []
       for (let tick = 1; tick <= 8; tick++) {
         const before = attempts.length
         // A tick more than half an interval before the due time does not retry. Only once a
         // tick recorded the due time: a probe that recorded it would move it with the tick.
-        if (internals.pruneReplaceAt !== 0) {
+        if (internals.replaceAt !== 0) {
           now = tick * interval - interval / 2 - 10
-          await internals._pruneTick(config)
+          await internals.tick(config)
           expect(attempts.length).toBe(before)
         }
         // Each tick fires one millisecond early.
         now = tick * interval - 1
-        await internals._pruneTick(config)
+        await internals.tick(config)
         if (attempts.length > before) ticks.push(tick)
       }
       // Backoffs of 1, 2 and 4 intervals from each failure: ticks 1, 3 and 7.
@@ -104,15 +108,15 @@ it('reports a replacement that fails during a stop as an error, not as a later r
     }) as never
   }
   adapter.setLogger(logger)
-  const internals = adapter as unknown as Internals
+  const internals = schedulerOf(adapter)
   let now = 0
-  internals.pruneClock = () => now
+  internals.clock = () => now
   expect(await adapter.start()).toBe(true)
   // Read through a function: the replacement bootstrap increments the counter asynchronously.
   const attemptCount = () => attempts
-  while (internals.pruneRunning || attemptCount() === 0) await Bun.sleep(1)
+  while (internals.running || attemptCount() === 0) await Bun.sleep(1)
   now = interval
-  void internals._pruneTick(config)
+  void internals.tick(config)
   while (attemptCount() < 2) await Bun.sleep(1)
   const stopping = adapter.stop()
   await Bun.sleep(10)

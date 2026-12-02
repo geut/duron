@@ -13,6 +13,7 @@ const BUDGET = 300
 type Row = Record<string, unknown>
 type SqlProbe = Adapter & {
   _close: () => Promise<void>
+  _transaction: <T>(work: (tx: unknown) => Promise<T>, config?: unknown) => Promise<T>
   _getJobFromTable: (id: string, table: unknown) => Promise<Job | null>
   db: {
     execute: (query: SQL) => Promise<unknown>
@@ -169,7 +170,7 @@ for (const factory of [
       const entered = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       const close = adapter._close.bind(adapter)
-      const transaction = adapter.db.transaction.bind(adapter.db)
+      const transaction = adapter._transaction.bind(adapter)
       const closeFailure = new Error('injected before owned close')
       const driver = adapter.db.$client
       const native = async (text: string, params?: unknown[]): Promise<Row[]> =>
@@ -188,7 +189,9 @@ for (const factory of [
           concurrencyLimit: 1,
           concurrencyStepLimit: 1,
         })
-        adapter.db.transaction = (work, config) =>
+        // The cancellation's callback (inside the built-in transaction guard) completes only
+        // after the drain: the guard rejects it, so the transaction rolls back.
+        adapter._transaction = (work, config) =>
           transaction(async (tx) => {
             const result = await work(tx)
             entered.resolve()
@@ -216,7 +219,7 @@ for (const factory of [
         release.resolve()
         await operation?.catch(() => undefined)
         adapter._close = close
-        adapter.db.transaction = transaction
+        adapter._transaction = transaction
         await adapter.stop().catch(() => undefined)
         if (driver.close && !driver.closed) await driver.close()
         await driver.end?.({ timeout: 5 })

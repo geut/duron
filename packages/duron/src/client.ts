@@ -27,7 +27,12 @@ import type {
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
 import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
 import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
-import { DEFAULT_SHUTDOWN_TIMEOUT, type Lifecycle, lifecycleFor } from './lifecycle.js'
+import {
+  DEFAULT_SHUTDOWN_TIMEOUT,
+  type Lifecycle,
+  StopGateError,
+  lifecycleFor,
+} from './lifecycle.js'
 import { type FetchToken, LocalCancellation } from './local-cancellation.js'
 import { markClientAdapter, recoverJobsForClient, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
@@ -596,10 +601,7 @@ export class Client<
       ? StandardSchemaV1.InferInput<NonNullable<TActions[TActionName]['input']>>
       : never,
   ): Promise<string> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       const action = this.#actions?.[actionName]
       if (!action) {
         throw new Error(`Action ${String(actionName)} not found`)
@@ -761,7 +763,7 @@ export class Client<
             throw new WaitReadFailedError(jobId, { cause: outcome.error })
           }
           // The Client stopped while waiting: the usual stop-gate refusal.
-          if (outcome.reason === 'stop') throw new Error('Lifecycle is not accepting work')
+          if (outcome.reason === 'stop') throw new StopGateError('not accepting')
           throw new Error('Job not found')
         }
 
@@ -822,7 +824,7 @@ export class Client<
       }
       if (!started) {
         // Stop began (start() declines then): the usual stop-gate refusal.
-        if (!this.#lifecycle.accepting) throw new Error('Lifecycle is not accepting work')
+        if (!this.#lifecycle.accepting) throw new StopGateError('not accepting')
         throw new Error('Client is not started: start() resolved false')
       }
 
@@ -849,10 +851,7 @@ export class Client<
    * @returns Promise resolving to `true` if running here and aborted, `false` otherwise
    */
   async cancelJob(jobId: string) {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       let cancelled = false
       for (const manager of this.#actionManagers.values()) {
         cancelled = manager.cancelJob(jobId)
@@ -881,9 +880,7 @@ export class Client<
    * @returns Promise resolving to the new job ID, or `null` if retry failed
    */
   async retryJob(jobId: string): Promise<string | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.retryJob({ jobId })
     })
   }
@@ -899,9 +896,7 @@ export class Client<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   async timeTravelJob(jobId: string, stepId: string): Promise<boolean> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.timeTravelJob({ jobId, stepId })
     })
   }
@@ -914,9 +909,7 @@ export class Client<
    * @returns Promise resolving to `true` if deleted, `false` otherwise
    */
   async deleteJob(jobId: string): Promise<boolean> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.deleteJob({ jobId })
     })
   }
@@ -929,9 +922,7 @@ export class Client<
    * @returns Promise resolving to the number of jobs deleted
    */
   async deleteJobs(options?: GetJobsOptions): Promise<number> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.deleteJobs(options)
     })
   }
@@ -947,9 +938,7 @@ export class Client<
    * @returns Promise resolving to the job, or `null` if not found
    */
   async getJobById(jobId: string): Promise<Job | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobById(jobId)
     })
   }
@@ -963,9 +952,7 @@ export class Client<
    * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobSteps(options)
     })
   }
@@ -978,9 +965,7 @@ export class Client<
    * @returns Promise resolving to jobs result with pagination info
    */
   async getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobs(options)
     })
   }
@@ -992,9 +977,7 @@ export class Client<
    * @returns Promise resolving to the step, or `null` if not found
    */
   async getJobStepById(stepId: string): Promise<JobStep | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStepById(stepId)
     })
   }
@@ -1006,9 +989,7 @@ export class Client<
    * @returns Promise resolving to job status result, or `null` if not found
    */
   async getJobStatus(jobId: string): Promise<JobStatusResult | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStatus(jobId)
     })
   }
@@ -1020,9 +1001,7 @@ export class Client<
    * @returns Promise resolving to step status result, or `null` if not found
    */
   async getJobStepStatus(stepId: string): Promise<JobStepStatusResult | null> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getJobStepStatus(stepId)
     })
   }
@@ -1059,9 +1038,7 @@ export class Client<
     jobId: string,
     options?: { timeout?: number; signal?: AbortSignal },
   ): Promise<WaitOutcome> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       if (!this.#lifecycle.accepting) return { reason: 'stop', result: null }
 
       // Set up the shared event listener if not already set up
@@ -1078,9 +1055,7 @@ export class Client<
    * @returns Promise resolving to action statistics
    */
   async getActions(): Promise<GetActionsResult> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getActions()
     })
   }
@@ -1092,10 +1067,7 @@ export class Client<
    * @returns Promise resolving to action metadata
    */
   async getActionsMetadata(): Promise<Array<{ name: string; mockInput: any }>> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
-
+    return this.#op(async () => {
       if (!this.#actions) {
         return []
       }
@@ -1140,9 +1112,7 @@ export class Client<
    * @returns Promise resolving to archive statistics
    */
   async getArchiveStats(): Promise<ArchiveStats> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.getArchiveStats()
     })
   }
@@ -1154,9 +1124,7 @@ export class Client<
    * @returns Promise resolving to number of deleted jobs
    */
   async pruneArchive(options: PruneArchiveOptions): Promise<number> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.pruneArchive(options)
     })
   }
@@ -1168,9 +1136,7 @@ export class Client<
    * @returns Promise resolving when complete
    */
   async truncateArchive(): Promise<void> {
-    return this.#lifecycle.run(async () => {
-      await this.start()
-      this.#lifecycle.assertContinuation()
+    return this.#op(async () => {
       return this.#database.truncateArchive()
     })
   }
@@ -1216,6 +1182,18 @@ export class Client<
     // Worker discovery is admitted only once the Client is running.
     if (started && this.#lifecycle.accepting) this.#discovery?.start()
     return started
+  }
+
+  /**
+   * Run a public operation: admitted by the lifecycle (refused once stop began), after
+   * starting the Client, and refused if ordinary work drained meanwhile.
+   */
+  #op<T>(work: () => Promise<T>): Promise<T> {
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return work()
+    })
   }
 
   /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */

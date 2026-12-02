@@ -30,13 +30,14 @@ jobs:
       # typecheck uses `bun check`; the published `dist` is emitted by tsc, so build it too.
       - name: Build
         run: bun run build
+      # scripts/test-parallel.ts: files in parallel processes, timing-sensitive files serially.
       - name: Run tests
-        run: bun test --timeout 10000
+        run: bun run test
 
   # The native PostgreSQL suite (POSTGRES_TEST=true) on every supported server major.
   # test/docker.ts provisions the server itself: it runs DURON_TEST_POSTGRES_IMAGE as the
   # container duron-postgres-test-<image> on port 5440 and creates one database per test
-  # with `docker exec` (createdb/psql/dropdb). The runner's Docker daemon is enough, so no
+  # over SQL from a template database. The runner's Docker daemon is enough, so no
   # `services:` container is used (docker.ts would refuse one that holds port 5440).
   native:
     timeout-minutes: 60
@@ -61,7 +62,7 @@ jobs:
         run: docker pull "$DURON_TEST_POSTGRES_IMAGE"
       # Every PostgreSQL test runs only with POSTGRES_TEST; the test job above is PGlite only.
       - name: Run native tests
-        run: bun test --timeout 10000
+        run: bun run test
       - name: PostgreSQL container logs
         if: failure()
         run: docker logs "duron-postgres-test-${DURON_TEST_POSTGRES_IMAGE//[^a-zA-Z0-9_.-]/-}" 2>&1 | tail -200

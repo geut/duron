@@ -64,9 +64,16 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
       })
 
       it('should run migrations on start', async () => {
-        await adapter.start()
-        // If migrations run successfully, start should complete without error
-        expect(adapter).toBeDefined()
+        // The shared instance starts migrated; a fresh database makes start apply them.
+        const fresh = await adapterFactory.create({ fresh: true })
+        fresh.adapter.setId('test-adapter-fresh')
+        try {
+          // If migrations run successfully, start should complete without error
+          expect(await fresh.adapter.start()).toBe(true)
+        } finally {
+          await fresh.adapter.stop()
+          await fresh.deleteDb()
+        }
       })
 
       it('should handle multiple start calls', async () => {

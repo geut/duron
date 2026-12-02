@@ -1,8 +1,14 @@
 /** oxlint-disable no-console */
 import { execFile as baseExecFile, spawn } from 'node:child_process'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 
+import { version as drizzleVersion } from 'drizzle-orm/package.json'
+import { drizzle } from 'drizzle-orm/postgres-js'
+import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import pRetry from 'p-retry'
+import postgres from 'postgres'
 
 const execFile = promisify(baseExecFile)
 
@@ -202,51 +208,165 @@ export async function waitForContainer(containerName: string, expectedMessage: s
   return promise
 }
 
-export const getPostgresConnection = async () => {
-  const containerName = TEST_POSTGRES_CONTAINER
-  const port = TEST_POSTGRES_PORT
+/** Starts (or reuses) the native test container and waits until it accepts connections. */
+async function ensureContainer() {
   await createContainer({
     image: TEST_POSTGRES_IMAGE,
-    containerName,
-    ports: [port, 5432],
+    containerName: TEST_POSTGRES_CONTAINER,
+    ports: [TEST_POSTGRES_PORT, 5432],
     environment: {
       POSTGRES_USER: 'duron',
       POSTGRES_PASSWORD: 'duron',
       POSTGRES_DB: 'duron',
     },
   })
+  await waitForContainer(TEST_POSTGRES_CONTAINER, 'PostgreSQL init process complete')
+}
 
-  await waitForContainer(containerName, 'PostgreSQL init process complete')
+const databaseUrl = (name: string) =>
+  `postgres://duron:duron@localhost:${TEST_POSTGRES_PORT}/${name}`
+
+const MIGRATIONS_FOLDER = join(import.meta.dirname, '..', 'migrations', 'postgres')
+
+/**
+ * Key of the template databases: a hash of every file in the migrations folder, the Drizzle
+ * version (it owns the migrations table format) and the template recipe version. A change to
+ * any of them selects new templates, so a stale template is never used.
+ */
+const TEMPLATE_KEY = (() => {
+  const hasher = new Bun.CryptoHasher('sha256')
+  hasher.update('duron-test-template-v1\0')
+  hasher.update(`drizzle-orm@${drizzleVersion}\0`)
+  const files = readdirSync(MIGRATIONS_FOLDER, { recursive: true, encoding: 'utf8' })
+    .filter((file) => statSync(join(MIGRATIONS_FOLDER, file)).isFile())
+    .toSorted()
+  for (const file of files) {
+    hasher.update(`${file}\0`)
+    hasher.update(readFileSync(join(MIGRATIONS_FOLDER, file)))
+    hasher.update('\0')
+  }
+  return hasher.digest('hex').slice(0, 16)
+})()
+
+/**
+ * The two templates. `base` is what every test database was before templates: an empty
+ * database with the pgcrypto extension. `migrated` is `base` with all migrations applied in
+ * the `duron` schema, exactly as `migrateOnStart` applies them.
+ */
+const TEMPLATES = {
+  base: `duron_test_tpl_base_${TEMPLATE_KEY}`,
+  migrated: `duron_test_tpl_migrated_${TEMPLATE_KEY}`,
+} as const
+
+/** One administrative connection per process, to the container's `duron` database. */
+let adminSql: ReturnType<typeof postgres> | undefined
+function admin() {
+  // idle_timeout closes the idle socket, so the connection never keeps a process alive.
+  adminSql ??= postgres(databaseUrl('duron'), { max: 2, idle_timeout: 2, onnotice: () => {} })
+  return adminSql
+}
+
+const templatesReady = new Map<keyof typeof TEMPLATES, Promise<string>>()
+
+/**
+ * Builds the template once per key and server. Test processes run in parallel, so the build
+ * holds a session advisory lock; a template is complete only once it is marked
+ * `IS_TEMPLATE` (a crashed build leaves an unmarked database, which the next build drops).
+ * Completed templates also refuse connections, so nothing can hold them open while a test
+ * database is copied from them.
+ */
+function ensureTemplate(kind: keyof typeof TEMPLATES): Promise<string> {
+  let ready = templatesReady.get(kind)
+  if (ready) return ready
+  ready = (async () => {
+    const name = TEMPLATES[kind]
+    const source = kind === 'migrated' ? await ensureTemplate('base') : 'template1'
+    const session = await admin().reserve()
+    try {
+      await session`SELECT pg_advisory_lock(hashtext(${name}))`
+      try {
+        const [existing] = await session<{ datistemplate: boolean }[]>`
+          SELECT datistemplate FROM pg_database WHERE datname = ${name}
+        `
+        if (existing?.datistemplate) return name
+        if (existing) await session.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`)
+        await session.unsafe(`CREATE DATABASE "${name}" TEMPLATE "${source}"`)
+        const build = postgres(databaseUrl(name), { max: 1, onnotice: () => {} })
+        try {
+          if (kind === 'base') await build`CREATE EXTENSION IF NOT EXISTS pgcrypto`
+          else {
+            // The same migrator and options as PostgresAdapter `migrateOnStart`.
+            await migrate(drizzle({ client: build }), {
+              migrationsFolder: MIGRATIONS_FOLDER,
+              migrationsTable: 'migrations',
+              migrationsSchema: 'duron',
+            })
+          }
+        } finally {
+          await build.end({ timeout: 5 })
+        }
+        await session.unsafe(
+          `ALTER DATABASE "${name}" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false`,
+        )
+        return name
+      } finally {
+        await session`SELECT pg_advisory_unlock(hashtext(${name}))`
+      }
+    } finally {
+      session.release()
+    }
+  })()
+  // A failed build is retried by the next caller instead of failing every later test.
+  ready.catch(() => templatesReady.delete(kind))
+  templatesReady.set(kind, ready)
+  return ready
+}
+
+/**
+ * Starts the container and builds both templates, then closes this process's admin
+ * connection. The parallel runner calls it once before it starts the test processes.
+ */
+export async function prepareNativeTests() {
+  await ensureContainer()
+  await ensureTemplate('migrated')
+  await adminSql?.end({ timeout: 5 })
+  adminSql = undefined
+}
+
+export interface PostgresConnectionOptions {
+  /**
+   * `true`: the database already has all migrations (a `migrateOnStart` adapter only checks
+   * them). Default `false`: an empty database with pgcrypto, as before templates.
+   */
+  migrated?: boolean
+}
+
+/**
+ * Creates one database for a test with a random name, copied from a template with
+ * `CREATE DATABASE ... TEMPLATE` over SQL (no `docker exec` per test). The caller owns it and
+ * drops it with `deleteDb`.
+ */
+export const getPostgresConnection = async ({
+  migrated = false,
+}: PostgresConnectionOptions = {}) => {
+  await ensureContainer()
+  const template = await ensureTemplate(migrated ? 'migrated' : 'base')
 
   // One name per provisioning call: retries reuse it, so a partly provisioned database is never
   // orphaned under a forgotten name. Nothing is dropped here; a final failure names the database.
   const name = crypto.randomUUID().split('-').at(-1)!
   let createIssued = false
-  let created = false
   await pRetry(
     async () => {
-      if (!created) {
-        const retry = createIssued
-        createIssued = true
-        await execFile('docker', ['exec', containerName, 'createdb', '-U', 'duron', name]).catch(
-          (error: Error) => {
-            // Only a retry may adopt the database its own earlier attempt created.
-            if (!retry || !error.message.includes('already exists')) throw error
-          },
-        )
-        created = true
-      }
-      await execFile('docker', [
-        'exec',
-        containerName,
-        'psql',
-        '-U',
-        'duron',
-        '-d',
-        name,
-        '-c',
-        'CREATE EXTENSION IF NOT EXISTS pgcrypto;',
-      ])
+      const retry = createIssued
+      createIssued = true
+      await admin()
+        .unsafe(`CREATE DATABASE "${name}" TEMPLATE "${template}"`)
+        .catch((error: { code?: string }) => {
+          // Only a retry may adopt the database its own earlier attempt created
+          // (42P04 duplicate_database).
+          if (!retry || error.code !== '42P04') throw error
+        })
     },
     {
       retries: 3,
@@ -261,9 +381,10 @@ export const getPostgresConnection = async () => {
   })
 
   return {
-    CONNECTION_URL: `postgres://duron:duron@localhost:${port}/${name}`,
+    CONNECTION_URL: databaseUrl(name),
     deleteDb: async () => {
-      await execFile('docker', ['exec', containerName, 'dropdb', '-U', 'duron', name])
+      // Like `dropdb`: fails while sessions are still connected to the database.
+      await admin().unsafe(`DROP DATABASE "${name}"`)
     },
   }
 }

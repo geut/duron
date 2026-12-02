@@ -635,15 +635,28 @@ if (process.env['POSTGRES_TEST'] === 'true') {
       const store = await postgresStore()
       const inStep = Promise.withResolvers<void>()
       const events: string[] = []
+      // Recovery treats a client whose last committed heartbeat is older than heartbeatTimeout
+      // as dead, so the timeout must cover heartbeatInterval plus the slowest heartbeat write.
+      // A loaded database (parallel test files) can delay a write by several hundred ms.
+      const liveness = { heartbeatInterval: 100, heartbeatTimeout: 1_000 }
+      // Longer than heartbeatTimeout plus B's recovery interval: without the heartbeats during
+      // the drain, B would recover the job and run it about 1 s after the stop began.
+      const drainMs = 2 * liveness.heartbeatTimeout
       const action = defineAction()({
         name: 'long-drain',
         handler: async (ctx) => {
           events.push('run')
-          await ctx.step('work', async () => {
+          await ctx.step('work', async ({ signal }) => {
             if (events.length === 1) {
               inStep.resolve()
-              // Ignores the abort: the drain lasts several heartbeat timeouts.
-              await Bun.sleep(1_200)
+              // The drain starts with the stop, however long B takes to start.
+              if (!signal.aborted) {
+                await new Promise((resolve) => {
+                  signal.addEventListener('abort', resolve, { once: true })
+                })
+              }
+              // Ignores the abort: the drain lasts twice heartbeatTimeout.
+              await Bun.sleep(drainMs)
             }
             events.push('step end')
             return {}
@@ -651,8 +664,7 @@ if (process.env['POSTGRES_TEST'] === 'true') {
           return {}
         },
       })
-      const liveness = { heartbeatInterval: 100, heartbeatTimeout: 300 }
-      const a = client(store.adapter(), { action }, { ...liveness, shutdownTimeout: 5_000 })
+      const a = client(store.adapter(), { action }, { ...liveness, shutdownTimeout: 10_000 })
       const b = client(
         store.adapter(),
         { action },
@@ -666,7 +678,8 @@ if (process.env['POSTGRES_TEST'] === 'true') {
         // B starts after A claimed the job, and runs recovery every 50 ms.
         await b.start()
         expect(await a.stop()).toBe(true)
-        const result = await b.waitForJob(jobId, { timeout: 5_000 })
+        // After the release, B claims and runs the job; a loaded database can make that slow.
+        const result = await b.waitForJob(jobId, { timeout: 10_000 })
         expect(result?.status).toBe('completed')
         // B runs the job only after A released it, once A's step callback ended.
         expect(events).toEqual(['run', 'step end', 'run', 'step end'])

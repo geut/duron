@@ -377,7 +377,7 @@ console.log(result.output) // Typed based on action's output schema
 
 On abort or timeout the promise rejects immediately and `cancelJob(jobId)` runs in the background (its errors are logged), with the behavior described under [`cancelJob`](#canceljobjobid). `waitForJob` is different: its timeout or abort settles only that waiter and never cancels the job.
 
-If the first read of the job's status does not finish within [`waitReadTimeout`](#waitreadtimeout), the promise rejects with `WaitReadTimeoutError`; if that read fails, it rejects with `WaitReadFailedError` (the read error is its `cause`). Both are exported from `duron`. The job may exist and keep running: only the read gave up, and the job is not cancelled. If the Client stops while the call waits, it rejects with `Lifecycle is not accepting work`. A job that has no readable detail rejects with `Job not found`.
+If the first read of the job's status does not finish within [`waitReadTimeout`](#waitreadtimeout), the promise rejects with `WaitReadTimeoutError`; if that read fails, it rejects with `WaitReadFailedError` (the read error is its `cause`). Both are exported from `duron`. The job may exist and keep running: only the read gave up, and the job is not cancelled. If the Client stops while the call waits, it rejects with `Lifecycle is not accepting work` (or `Client is not accepting work` when the stop begins right after the job was created, before the wait starts); the job is not cancelled. A job that has no readable detail rejects with `Job not found`.
 
 **Returns:** Promise resolving to the job result with typed input and output
 

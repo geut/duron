@@ -52,6 +52,6 @@ bun multi-worker/parent.ts
 
 The example handles graceful shutdown:
 
-- On `SIGINT` (Ctrl+C), the parent sends `SIGTERM` to every worker
+- On `SIGINT` (Ctrl+C) or `SIGTERM`, the parent sends `SIGTERM` to every worker
 - Each worker stops its client on `SIGINT` or `SIGTERM`: running jobs are aborted, and jobs that do not finish return to the queue
-- The parent process waits for all workers to exit, then stops its own client
+- The parent process waits for all workers to exit, then stops its own client (and logs a failed stop)

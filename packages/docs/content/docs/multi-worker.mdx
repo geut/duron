@@ -145,11 +145,11 @@ for (let i = 1; i <= workerCount; i++) {
   client.logger.info(`Started worker ${i} (PID: ${worker.pid})`)
 }
 
-// Handle graceful shutdown
-process.on('SIGINT', async () => {
+// Handle graceful shutdown (Ctrl+C, or SIGTERM from a process manager)
+const shutdown = async () => {
   client.logger.info('Shutting down...')
 
-  // Stop all workers
+  // Stop all workers (SIGTERM: each worker stops gracefully)
   for (const worker of workers) {
     worker.kill()
   }
@@ -157,11 +157,17 @@ process.on('SIGINT', async () => {
   // Wait for workers to exit
   await Promise.all(workers.map((worker) => worker.exited))
 
-  // Stop the client
-  await client.stop()
+  // Stop the client. stop() rejects when cleanup does not finish.
+  try {
+    await client.stop()
+  } catch (error) {
+    client.logger.error({ error }, 'Dashboard server did not stop cleanly')
+  }
 
   process.exit(0)
-})
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)
 
 // Start the server
 const port = parseInt(process.env.PORT || '3000', 10)

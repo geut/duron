@@ -319,6 +319,8 @@ The function receives the same context as `groupKey` with `ctx.input` and `ctx.v
 
 A function that determines the group key for a job. Jobs of this action with the same group key share the group concurrency limit. The key does not deduplicate jobs, and jobs run one at a time only when the limit is `1`.
 
+Without `groupKey`, every job of the action uses the group key `@default`, so they all share one group: the group limit (`groups.concurrency`, or the Client's [`groupConcurrencyLimit`](/docs/client-api#groupconcurrencylimit), default `10`) then caps the running jobs of the whole action across all workers.
+
 ```ts
 {
   name: 'processOrder',

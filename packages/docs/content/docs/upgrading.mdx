@@ -75,6 +75,8 @@ await client.stop()
 await tracerProvider.shutdown()
 ```
 
+`ctx.telemetry.getTracer(name)` (in handlers and steps) used to ignore `name` and return Duron's tracer. It now returns `tracerProvider.getTracer(name)`, so custom spans created with it carry the instrumentation scope `name` instead of `duron`; update trace queries that filter on the scope. `ctx.telemetry.startSpan()` still uses Duron's tracer.
+
 If you start a `NodeSDK`, pass its provider explicitly (`telemetry: { tracerProvider: trace.getTracerProvider() }`), or Duron's spans disappear. See [Migration from `traceExporter`](/docs/telemetry#migration-from-traceexporter).
 
 ## Client lifecycle
@@ -141,6 +143,14 @@ const client = duron({
 
 See [How it works: releasing unfinished jobs](/docs/how-it-works#releasing-unfinished-jobs).
 
+### Startup needs a working heartbeat
+
+**What changed.** The heartbeat (the Client's liveness row in the `clients` table) is written with the database clock (`now()`) instead of the application clock, and its errors are no longer ignored. `start()` waits for the first heartbeat, so `start()` (and the first method call that starts the Client) rejects when it fails. Later heartbeat failures are logged and retried.
+
+**Why.** A heartbeat that silently failed let other workers think this worker was dead and requeue its running jobs. The database clock removes the clock offset between workers from the liveness check.
+
+**What to do.** Make sure the `clients` table exists (export `clientsTable` if you manage Duron's tables with your own migrations) and that the worker's database role can `INSERT` and `UPDATE` it. See [Heartbeat clock and failure limits](/docs/multi-worker#heartbeat-clock-and-failure-limits).
+
 ### New option `shutdownTimeout`
 
 **What changed.** The budget of each phase of `stop()` was a fixed 5 seconds. It is now the `shutdownTimeout` option (default `5000`). The stopping Client keeps its heartbeat while it drains, so `shutdownTimeout` can be longer than `heartbeatTimeout`.
@@ -196,7 +206,7 @@ See [Worker IDs](/docs/multi-worker#worker-ids).
 
 - `WaitReadTimeoutError` when that read does not finish within the new `waitReadTimeout` option (default `5000` ms);
 - `WaitReadFailedError` when that read fails (the read error is its `cause`);
-- `Lifecycle is not accepting work` when the Client stops while the call waits.
+- `Lifecycle is not accepting work` when the Client stops while the call waits (or `Client is not accepting work` when the stop begins right after the job was created, before the wait starts).
 
 Both new errors are exported from `duron`. A `waitForJob()` call made after `stop()` began rejects with `Lifecycle is not accepting work`; a wait that is pending when `stop()` begins still resolves `null`.
 
@@ -233,7 +243,7 @@ See [`runActionAndWait`](/docs/client-api#runactionandwaitactionname-input-optio
 
 ## Database migrations
 
-Duron applies its new migrations on startup (with `migrateOnStart`, the default). Two of them need attention on existing databases.
+The adapter applies Duron's new migrations on startup when its `migrateOnStart` option is `true` (the default; `postgresAdapter({ migrateOnStart })`). The Client option of the same name currently has no effect (a known bug, see [`migrateOnStart`](/docs/client-api#migrateonstart)): if you run migrations yourself and set `duron({ migrateOnStart: false })`, set `migrateOnStart: false` on the adapter too, or the upgrade runs the index migration below on startup and blocks writes while it builds the indexes. Two of the new migrations need attention on existing databases.
 
 ### Job listing indexes (`20261130153037`)
 
@@ -273,7 +283,7 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 
 ### `finishedAt` from the database clock
 
-**What changed.** A job's `finishedAt` and the archived `updatedAt` now come from the database clock (`now()`) instead of the application clock, like the heartbeat and the claim times.
+**What changed.** A job's `finishedAt` and the archived `updatedAt` now come from the database clock (`now()`) instead of the application clock, like the claim and step times. The heartbeat changed too (see [Startup needs a working heartbeat](#startup-needs-a-working-heartbeat)).
 
 **What to do.** Nothing, unless your application and database clocks differ: the cutoff of a duration in `pruneArchive({ olderThan: '30d' })` is still computed from the application clock.
 

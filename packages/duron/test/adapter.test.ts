@@ -1103,6 +1103,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
                   'updatedAt',
                   'concurrencyLimit',
                   'concurrencyStepLimit',
+                  'actionConcurrencyLimit',
                   'clientId',
                   'durationMs',
                 ].toSorted(),

@@ -661,6 +661,7 @@ export abstract class PostgresBaseAdapter<
     checksum,
     concurrencyLimit,
     concurrencyStepLimit,
+    actionConcurrencyLimit,
     description,
   }: CreateJobOptions) {
     const [result] = await this.db
@@ -675,6 +676,7 @@ export abstract class PostgresBaseAdapter<
         timeout_ms: timeoutMs,
         concurrency_limit: concurrencyLimit,
         concurrency_step_limit: concurrencyStepLimit,
+        action_concurrency_limit: actionConcurrencyLimit ?? null,
       })
       .returning({ id: this.tables.jobsActiveTable.id })
 
@@ -953,7 +955,8 @@ export abstract class PostgresBaseAdapter<
           j.timeout_ms,
           j.created_at,
           j.concurrency_limit,
-          j.concurrency_step_limit
+          j.concurrency_step_limit,
+          j.action_concurrency_limit
         FROM ${this.tables.jobsArchiveTable} j
         WHERE j.id = ${jobId}
           AND j.status IN (${JOB_STATUS_COMPLETED}, ${JOB_STATUS_CANCELLED}, ${JOB_STATUS_FAILED})
@@ -984,7 +987,8 @@ export abstract class PostgresBaseAdapter<
           status,
           timeout_ms,
           concurrency_limit,
-          concurrency_step_limit
+          concurrency_step_limit,
+          action_concurrency_limit
         )
         SELECT
           ls.action_name,
@@ -1006,8 +1010,22 @@ export abstract class PostgresBaseAdapter<
             ),
             ls.concurrency_limit
           ),
-          ls.concurrency_step_limit
+          ls.concurrency_step_limit,
+          -- The action limit of the action's latest unexpired job (NULL is a value: no limit),
+          -- or the source's when the action has none
+          CASE
+            WHEN latest_action.found THEN latest_action.action_concurrency_limit
+            ELSE ls.action_concurrency_limit
+          END
         FROM locked_source ls
+        LEFT JOIN LATERAL (
+          SELECT true AS found, j.action_concurrency_limit
+          FROM ${this.tables.jobsActiveTable} j
+          WHERE j.action_name = ls.action_name
+            AND (j.expires_at IS NULL OR j.expires_at > now())
+          ORDER BY j.created_at DESC, j.id DESC
+          LIMIT 1
+        ) latest_action ON true
         WHERE NOT EXISTS (SELECT 1 FROM existing_retry)
         RETURNING id
       )
@@ -1517,12 +1535,16 @@ export abstract class PostgresBaseAdapter<
         GROUP BY j.group_key, j.action_name
       ),
       group_concurrency AS (
-        -- The concurrency limit of the latest unexpired job of each group (ties: highest id)
+        -- The concurrency limit of the latest unexpired job of each group (ties: highest id),
+        -- with that job's action limit and position (for action_capacity)
         SELECT DISTINCT ON (gs.group_key, gs.action_name)
           gs.group_key,
           gs.action_name,
           j.concurrency_limit,
-          gs.active_count
+          gs.active_count,
+          j.action_concurrency_limit,
+          j.created_at AS latest_created_at,
+          j.id AS latest_id
         FROM group_stats gs
         INNER JOIN ${this.tables.jobsActiveTable} j
           ON j.group_key = gs.group_key
@@ -1531,15 +1553,29 @@ export abstract class PostgresBaseAdapter<
           AND (j.expires_at IS NULL OR j.expires_at > now())
         ORDER BY gs.group_key, gs.action_name, j.id DESC
       ),
+      action_limits AS (
+        -- Each action's active count (the sum over its groups; window functions run before
+        -- DISTINCT ON) and the action limit of its latest unexpired job: the latest of its
+        -- groups' latest jobs (ties: highest id). A NULL limit is no action limit.
+        SELECT DISTINCT ON (gc.action_name)
+          gc.action_name,
+          sum(gc.active_count) OVER (PARTITION BY gc.action_name) AS active_count,
+          gc.action_concurrency_limit
+        FROM group_concurrency gc
+        ORDER BY gc.action_name, gc.latest_created_at DESC, gc.latest_id DESC
+      ),
       eligible_groups AS (
-        -- The groups below their concurrency limit
+        -- The groups below their concurrency limit, of actions below their action limit
         SELECT gc.group_key, gc.action_name, gc.concurrency_limit, gc.active_count
         FROM group_concurrency gc
+        INNER JOIN action_limits al ON al.action_name = gc.action_name
         WHERE gc.active_count < gc.concurrency_limit
+          AND (al.action_concurrency_limit IS NULL
+            OR al.active_count < al.action_concurrency_limit)
       ),
-      candidate_jobs AS (
+      group_candidates AS (
         -- The oldest created jobs of each eligible group that fit in its free slots
-        SELECT c.id, c.created_at
+        SELECT c.id, c.created_at, eg.action_name
         FROM eligible_groups eg
         CROSS JOIN LATERAL (
           SELECT j.id, j.created_at
@@ -1550,6 +1586,23 @@ export abstract class PostgresBaseAdapter<
           ORDER BY j.created_at ASC, j.id ASC
           LIMIT eg.concurrency_limit - eg.active_count
         ) c
+      ),
+      candidate_jobs AS (
+        -- The oldest group candidates of each action that fit in its free action slots
+        SELECT ranked.id, ranked.created_at
+        FROM (
+          SELECT
+            gcand.id,
+            gcand.created_at,
+            gcand.action_name,
+            row_number() OVER (
+              PARTITION BY gcand.action_name ORDER BY gcand.created_at ASC, gcand.id ASC
+            ) AS action_rank
+          FROM group_candidates gcand
+        ) ranked
+        INNER JOIN action_limits al ON al.action_name = ranked.action_name
+        WHERE al.action_concurrency_limit IS NULL
+          OR ranked.action_rank <= al.action_concurrency_limit - al.active_count
       ),
       next_job AS (
         -- Lock candidates in global creation order, skipping rows other transactions
@@ -1586,7 +1639,8 @@ export abstract class PostgresBaseAdapter<
         j.created_at as "createdAt",
         j.updated_at as "updatedAt",
         j.concurrency_limit as "concurrencyLimit",
-        j.concurrency_step_limit as "concurrencyStepLimit"
+        j.concurrency_step_limit as "concurrencyStepLimit",
+        j.action_concurrency_limit as "actionConcurrencyLimit"
     `
   }
 
@@ -2061,6 +2115,7 @@ export abstract class PostgresBaseAdapter<
         updatedAt: jobsTable.updated_at,
         concurrencyLimit: jobsTable.concurrency_limit,
         concurrencyStepLimit: jobsTable.concurrency_step_limit,
+        actionConcurrencyLimit: jobsTable.action_concurrency_limit,
         clientId: jobsTable.client_id,
         durationMs,
       })
@@ -2400,6 +2455,7 @@ export abstract class PostgresBaseAdapter<
           updatedAt: table.updated_at,
           concurrencyLimit: table.concurrency_limit,
           concurrencyStepLimit: table.concurrency_step_limit,
+          actionConcurrencyLimit: table.action_concurrency_limit,
           clientId: table.client_id,
           durationMs: sql<number | null>`
         CASE WHEN ${table.started_at} IS NOT NULL AND ${table.finished_at} IS NOT NULL

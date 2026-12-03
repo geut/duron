@@ -617,6 +617,7 @@ export class Client<
         checksum: action.checksum,
         concurrencyLimit,
         concurrencyStepLimit: action.steps.concurrency,
+        actionConcurrencyLimit: action.concurrency ?? null,
         description,
       })
 

@@ -245,7 +245,7 @@ See [`runActionAndWait`](/docs/client-api#runactionandwaitactionname-input-optio
 
 ## Database migrations
 
-The adapter applies Duron's new migrations on startup unless `migrateOnStart` is `false` (see below). Two of the new migrations need attention on existing databases.
+The adapter applies Duron's new migrations on startup unless `migrateOnStart` is `false` (see below). Two of the new migrations need attention on existing databases; the action concurrency column (`20261203025959`) needs nothing.
 
 ### The Client's `migrateOnStart` applies
 
@@ -283,6 +283,12 @@ GRANT UPDATE ON "duron"."claim_lock" TO <worker_role>;
 
 Old and new workers can run together during a rolling upgrade. See [Upgrading to the claim lock](/docs/adapters#upgrading-to-the-claim-lock).
 
+### Action `concurrency` applies (`20261203025959`)
+
+**What changed.** The action option [`concurrency`](/docs/actions#concurrency) was accepted (default `100`) but not applied. It is now the maximum number of running jobs of the action across all workers, and it has no default: an action without it has no limit of its own, as before. The migration adds the nullable column `action_concurrency_limit` to `jobs_active` and `jobs_archive` (no table rewrite). Each job stores its action's limit, and the claim admits a job only when both its group and its action have a free slot. Jobs also have the new field `actionConcurrencyLimit`.
+
+**What to do.** If an action sets `concurrency`, check the value: it now caps that action's running jobs in the whole fleet. Remove it to keep the previous behaviour. During a rolling upgrade, the limit holds only once every worker runs the new version: older workers do not apply it, and the jobs they create have no action limit.
+
 ### Locked migrations
 
 **What changed.** Each instance runs its migrations in one `READ COMMITTED` transaction behind an advisory lock, so instances that start at the same time migrate one at a time instead of failing.
@@ -291,7 +297,7 @@ Old and new workers can run together during a rolling upgrade. See [Upgrading to
 
 ### Own Drizzle migrations
 
-If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from `createSchema()` and generate a migration: the generated SQL contains the new indexes and the `claim_lock` table. See [Integrating Duron Schema](/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema).
+If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from `createSchema()` and generate a migration: the generated SQL contains the new indexes, the `claim_lock` table and the `action_concurrency_limit` columns. See [Integrating Duron Schema](/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema).
 
 ## Archive retention and timestamps
 
@@ -360,4 +366,5 @@ These are fixes, not breaking changes, but stored data or results can differ fro
 5. Handle `WaitReadTimeoutError` and `WaitReadFailedError` where you matched `Job not found`.
 6. On large job tables, pre-build the listing indexes. With a separate worker role, grant `UPDATE` on `claim_lock`.
 7. Custom adapters: implement `_releaseJob`, and review `_finishesStepsWithJob`, `_heldJobIds` and `_transaction`.
-8. If you set `migrateOnStart: false` on the Client, check that you run the migrations yourself. API clients must send the access token, not the refresh token.
+8. Check the actions that set `concurrency`: it now caps their running jobs across all workers.
+9. If you set `migrateOnStart: false` on the Client, check that you run the migrations yourself. API clients must send the access token, not the refresh token.

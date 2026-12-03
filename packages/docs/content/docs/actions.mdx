@@ -302,12 +302,14 @@ The function receives the same context as `groupKey` with `ctx.input` and `ctx.v
 
 ### `concurrency`
 
-**Optional.** Defaults to `100`. This option is accepted but currently not applied: the number of jobs of one action that run at once on a worker is the Client's [`actionConcurrencyLimit`](/docs/client-api#actionconcurrencylimit), and the limit across workers is [`groups.concurrency`](#groupsconcurrency).
+**Optional.** The maximum number of jobs of this action that run at the same time across all workers, whatever their group. A positive integer. Without it (the default), the action has no limit of its own.
+
+A job is claimed only when both its group ([`groups.concurrency`](#groupsconcurrency)) and its action have a free slot. When the action is at its limit, its jobs wait and the jobs of other actions are still claimed. The limit is stored with each job, and the limit of the action's latest unexpired job applies to the whole action, as for groups (see [Claim Admission](/docs/multi-worker#claim-admission-and-group-capacity)). Each worker also runs at most [`actionConcurrencyLimit`](/docs/client-api#actionconcurrencylimit) jobs of one action at once.
 
 ```ts
 {
   name: 'sendEmail',
-  concurrency: 50,
+  concurrency: 50, // at most 50 sendEmail jobs run at once, across all workers
 }
 ```
 

@@ -22,6 +22,7 @@ export const JOB_COLUMNS = [
   'client_id',
   'concurrency_limit',
   'concurrency_step_limit',
+  'action_concurrency_limit',
   'created_at',
   'updated_at',
 ] as const

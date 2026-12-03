@@ -221,6 +221,12 @@ export function JobDetails({ jobId, onClose }: JobDetailsProps) {
                 <span className="font-medium">Group Concurrency:</span> {job.concurrencyLimit}
               </div>
             )}
+            {job.actionConcurrencyLimit != null && (
+              <div>
+                <span className="font-medium">Action Concurrency:</span>{' '}
+                {job.actionConcurrencyLimit}
+              </div>
+            )}
             {job.concurrencyStepLimit && (
               <div>
                 <span className="font-medium">Step Concurrency:</span> {job.concurrencyStepLimit}

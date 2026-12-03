@@ -27,9 +27,16 @@ await client.start()
 
 client.logger.info(`✅ Worker ${workerId} started and ready to process jobs`)
 
-// Keep the process alive
-process.on('SIGINT', async () => {
+// Stop gracefully on Ctrl+C and on SIGTERM (sent by the parent's `worker.kill()`): unfinished
+// jobs return to the queue for the other workers. stop() rejects when cleanup does not finish.
+const shutdown = async () => {
   client.logger.info(`Shutting down worker ${workerId}...`)
-  await client.stop()
+  try {
+    await client.stop()
+  } catch (error) {
+    client.logger.error({ error }, 'Worker did not stop cleanly')
+  }
   process.exit(0)
-})
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)

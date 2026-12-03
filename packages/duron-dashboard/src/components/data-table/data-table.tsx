@@ -1,4 +1,9 @@
-import { flexRender, type Header, type Table as TanstackTable } from '@tanstack/react-table'
+import {
+  flexRender,
+  type Header,
+  type RowData,
+  type Table as TanstackTable,
+} from '@tanstack/react-table'
 import type * as React from 'react'
 
 import { DataTablePagination } from '@/components/data-table/data-table-pagination'
@@ -11,9 +16,14 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { cn } from '@/lib/utils'
 
-function ColumnResizer<TData>({ header }: { header: Header<TData, unknown> }) {
+function ColumnResizer<TData extends RowData>({
+  header,
+}: {
+  header: Header<DataTableFeatures, TData, unknown>
+}) {
   if (!header.column.getCanResize()) {
     return null
   }
@@ -36,8 +46,8 @@ function ColumnResizer<TData>({ header }: { header: Header<TData, unknown> }) {
   )
 }
 
-interface DataTableProps<TData> extends React.ComponentProps<'div'> {
-  table: TanstackTable<TData>
+interface DataTableProps<TData extends RowData> extends React.ComponentProps<'div'> {
+  table: TanstackTable<DataTableFeatures, TData>
   actionBar?: React.ReactNode
   /**
    * When true, the table will expand to fill available height with:
@@ -48,7 +58,7 @@ interface DataTableProps<TData> extends React.ComponentProps<'div'> {
   fillHeight?: boolean
 }
 
-export function DataTable<TData>({
+export function DataTable<TData extends RowData>({
   table,
   actionBar,
   children,
@@ -78,9 +88,9 @@ export function DataTable<TData>({
                             colSpan={header.colSpan}
                             className={cn(
                               'relative',
-                              isPinned === 'right' &&
+                              isPinned === 'end' &&
                                 'sticky right-0 z-20 bg-background shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.1)]',
-                              isPinned === 'left' && 'sticky left-0 z-20 bg-background',
+                              isPinned === 'start' && 'sticky left-0 z-20 bg-background',
                             )}
                             style={{ width: header.getSize() }}
                           >
@@ -112,11 +122,11 @@ export function DataTable<TData>({
                                 key={cell.id}
                                 className={cn(
                                   'overflow-hidden',
-                                  isPinned === 'right' && [
+                                  isPinned === 'end' && [
                                     'sticky right-0 shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.1)]',
                                     isSelected ? 'bg-primary/10' : 'bg-background',
                                   ],
-                                  isPinned === 'left' && [
+                                  isPinned === 'start' && [
                                     'sticky left-0',
                                     isSelected ? 'bg-primary/10' : 'bg-background',
                                   ],
@@ -177,9 +187,9 @@ export function DataTable<TData>({
                         colSpan={header.colSpan}
                         className={cn(
                           'relative',
-                          isPinned === 'right' &&
+                          isPinned === 'end' &&
                             'sticky right-0 z-20 bg-background shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.1)]',
-                          isPinned === 'left' && 'sticky left-0 z-20 bg-background',
+                          isPinned === 'start' && 'sticky left-0 z-20 bg-background',
                         )}
                         style={{ width: header.getSize() }}
                       >
@@ -211,11 +221,11 @@ export function DataTable<TData>({
                             key={cell.id}
                             className={cn(
                               'overflow-hidden',
-                              isPinned === 'right' && [
+                              isPinned === 'end' && [
                                 'sticky right-0 shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.1)]',
                                 isSelected ? 'bg-primary/10' : 'bg-background',
                               ],
-                              isPinned === 'left' && [
+                              isPinned === 'start' && [
                                 'sticky left-0',
                                 isSelected ? 'bg-primary/10' : 'bg-background',
                               ],

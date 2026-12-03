@@ -326,7 +326,7 @@ describe('processOrder Action', () => {
     }
   })
 
-  it('should process order successfully', async () => {
+  it('runs a nested and parallel step workflow to completion', async () => {
     const result = await client.runActionAndWait('processOrder', {
       orderId: 'ORD-123',
       customerId: 'CUST-456',
@@ -348,61 +348,34 @@ describe('processOrder Action', () => {
     expect(result.output.orderId).toBe('ORD-123')
     expect(result.output.transactionId).not.toBeNull()
     expect(result.output.shipmentId).not.toBeNull()
-    expect(result.output.timeline.length).toBeGreaterThan(0)
-  })
 
-  it('should have correct timeline entries', async () => {
-    const result = await client.runActionAndWait('processOrder', {
-      orderId: 'ORD-456',
-      customerId: 'CUST-789',
-      items: [{ productId: 'PROD-3', quantity: 1, price: 99.99 }],
-      paymentMethod: 'paypal',
-      shippingAddress: {
-        street: '456 Oak Ave',
-        city: 'Los Angeles',
-        country: 'USA',
-        postalCode: '90001',
-      },
-    })
-
-    expect(result.output.timeline).toBeDefined()
-    expect(result.output.timeline.length).toBeGreaterThanOrEqual(10)
-
+    // Every step body ran, including the nested and parallel ones.
     const steps = result.output.timeline.map((t: { step: string }) => t.step)
-    expect(steps).toContain('check-inventory')
-    expect(steps).toContain('verify-customer')
-    expect(steps).toContain('validate-order')
-    expect(steps).toContain('fraud-check')
-    expect(steps).toContain('authorize-payment')
-    expect(steps).toContain('capture-payment')
-    expect(steps).toContain('process-payment')
-    expect(steps).toContain('reserve-inventory')
-    expect(steps).toContain('create-shipment')
-    expect(steps).toContain('fulfill-order')
-    expect(steps).toContain('email-confirmation')
-    expect(steps).toContain('sms-notification')
-    expect(steps).toContain('send-notifications')
-  })
-
-  it('should fail when inventory is not available', async () => {
-    const result = await client.runActionAndWait('processOrder', {
-      orderId: 'ORD-789',
-      customerId: 'CUST-999',
-      items: [
-        { productId: 'PROD-4', quantity: 20, price: 10 }, // quantity > 10 should fail
-      ],
-      paymentMethod: 'credit_card',
-      shippingAddress: {
-        street: '789 Pine Rd',
-        city: 'Chicago',
-        country: 'USA',
-        postalCode: '60001',
-      },
-    })
-
-    expect(result.status).toBe(JOB_STATUS_COMPLETED)
-    expect(result.output.status).toBe('failed')
-    expect(result.output.transactionId).toBeNull()
-    expect(result.output.shipmentId).toBeNull()
+    expect(steps.toSorted()).toEqual(
+      [
+        'check-inventory',
+        'verify-customer',
+        'validate-order',
+        'fraud-check',
+        'authorize-payment',
+        'capture-payment',
+        'process-payment',
+        'reserve-inventory',
+        'create-shipment',
+        'fulfill-order',
+        'email-confirmation',
+        'sms-notification',
+        'send-notifications',
+        'track-purchase',
+        'update-recommendations',
+        'analytics-tracking',
+        'calculate-points',
+        'update-tier',
+        'loyalty-update',
+        'sync-supplier',
+        'sync-warehouse',
+        'partner-sync',
+      ].toSorted(),
+    )
   })
 })

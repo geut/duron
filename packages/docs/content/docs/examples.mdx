@@ -228,7 +228,7 @@ const processImage = defineAction<{ s3: S3Client; imageProcessor: ImageProcessor
     transformations: z.array(
       z.object({
         type: z.enum(['resize', 'crop', 'filter']),
-        params: z.record(z.any()),
+        params: z.record(z.string(), z.any()),
       }),
     ),
   }),
@@ -249,13 +249,14 @@ const processImage = defineAction<{ s3: S3Client; imageProcessor: ImageProcessor
   handler: async (ctx) => {
     const { imageUrl, transformations } = ctx.input
 
-    // Step 1: Download image
+    // Step 1: Download image. Step outputs are stored as JSON, so return text
+    // (here base64), not an ArrayBuffer. For large files, store them elsewhere and return a key.
     const imageData = await ctx.step('downloadImage', async ({ signal }) => {
       const response = await fetch(imageUrl, { signal })
       if (!response.ok) {
         throw new Error('Failed to download image')
       }
-      return await response.arrayBuffer()
+      return Buffer.from(await response.arrayBuffer()).toString('base64')
     })
 
     // Step 2: Apply transformations
@@ -297,7 +298,7 @@ const syncData = defineAction<{ sourceDb: Database; targetDb: Database }>()({
   name: 'syncData',
   input: z.object({
     table: z.string(),
-    lastSyncAt: z.date().optional(),
+    lastSyncAt: z.iso.datetime().optional(), // input is stored as JSON: use strings, not Date
   }),
   output: z.object({
     success: z.boolean(),
@@ -337,7 +338,8 @@ const syncData = defineAction<{ sourceDb: Database; targetDb: Database }>()({
       return records.map((record) => transformRecord(record))
     })
 
-    // Step 3: Upsert to target
+    // Step 3: Upsert to target. Count after each step, not inside it: a completed step
+    // does not run again when the job runs again (after a stop or a time travel).
     let synced = 0
     for (const record of transformed) {
       await ctx.step(`upsert-${record.id}`, async ({ signal }) => {
@@ -348,8 +350,8 @@ const syncData = defineAction<{ sourceDb: Database; targetDb: Database }>()({
           },
           { signal },
         )
-        synced++
       })
+      synced++
     }
 
     return {
@@ -374,7 +376,7 @@ const generateReport = defineAction()({
   name: 'generateReport',
   input: z.object({
     reportType: z.enum(['daily', 'weekly', 'monthly']),
-    date: z.date(),
+    date: z.iso.date(), // input is stored as JSON: use strings, not Date
   }),
   output: z.object({
     success: z.boolean(),
@@ -415,7 +417,7 @@ import cron from 'node-cron'
 cron.schedule('0 0 * * *', async () => {
   await client.runAction('generateReport', {
     reportType: 'daily',
-    date: new Date(),
+    date: new Date().toISOString().slice(0, 10),
   })
 })
 ```

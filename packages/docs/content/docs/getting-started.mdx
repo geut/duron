@@ -6,25 +6,33 @@ icon: Rocket
 
 Duron is a powerful, type-safe job queue system built for Node.js and Bun.js. It provides a robust way to manage background jobs, handle concurrency, retries, and more.
 
+Upgrading from an earlier version? Read [Upgrading](/docs/upgrading) first.
+
 ## Installation
 
 Install Duron using your preferred package manager:
 
 ```bash
 # Using npm
-npm install duron drizzle-orm@beta
+npm install duron drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 
 # Using pnpm
-pnpm add duron drizzle-orm@beta
+pnpm add duron drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 
 # Using yarn
-yarn add duron drizzle-orm@beta
+yarn add duron drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 
 # Using bun
-bun add duron drizzle-orm@beta
+bun add duron drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 ```
 
-Install postgres for the current database:
+Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0. Install that exact `drizzle-orm` version: Duron's peer range is `1.0.0-rc.6 || ^1.0.0`, and a later release candidate (such as `drizzle-orm@rc` once rc.7 ships) does not satisfy it. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
+
+`@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](/docs/telemetry).
+
+Duron is tested with PostgreSQL 16 and 19.
+
+Install the driver of your database. For PostgreSQL, install postgres.js (`^4.1.1`):
 
 ```bash
 # Using npm
@@ -40,21 +48,23 @@ yarn add postgres
 bun add postgres
 ```
 
-Install pglite for the current database:
+For PGlite (an embedded PostgreSQL for development and tests), install `@electric-sql/pglite` (`^0.5.17 || ^0.6.0`):
 
 ```bash
 # Using npm
-npm install @electric-sql/pglite
+npm install @electric-sql/pglite@0.6
 
 # Using pnpm
-pnpm add @electric-sql/pglite
+pnpm add @electric-sql/pglite@0.6
 
 # Using yarn
-yarn add @electric-sql/pglite
+yarn add @electric-sql/pglite@0.6
 
 # Using bun
-bun add @electric-sql/pglite
+bun add @electric-sql/pglite@0.6
 ```
+
+Duron is tested with PGlite 0.6.1 (PostgreSQL 19). PGlite 0.5.17 or later 0.5.x (PostgreSQL 18) is also supported: the PGlite test suite passes with 0.5.17, run manually (CI runs 0.6.1 only). A persistent PGlite data directory only opens with the PostgreSQL major version that created it: PGlite 0.6 cannot open a directory created by PGlite 0.5, so keep 0.5 for an existing directory or dump and restore its data.
 
 ## Schema Library
 
@@ -144,6 +154,9 @@ const jobId = await client.runAction('sendEmail', {
 })
 
 console.log(`Job created with ID: ${jobId}`)
+
+// On shutdown: running jobs that do not finish return to the queue
+await client.stop()
 ```
 
 ## What's Next?

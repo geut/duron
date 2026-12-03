@@ -13,8 +13,9 @@ import { useLayout } from '@/contexts/layout-context'
 import { useDataTable } from '@/hooks/use-data-table'
 import { useJobParams } from '@/hooks/use-job-params'
 import { useJobsPolling } from '@/hooks/use-jobs-polling'
-import type { ActionStats, Job, JobStatus } from '@/lib/api'
 import { useActions, useJobs } from '@/lib/api'
+import type { ActionStats, Job, JobStatus } from '@/lib/api'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { formatExpirationWindow, formatMs } from '@/lib/duration'
 import { formatDate } from '@/lib/format'
 
@@ -45,12 +46,12 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
     }))
   }, [actionsData])
 
-  const columns = useMemo<ColumnDef<Job>[]>(
+  const columns = useMemo<ColumnDef<DataTableFeatures, Job>[]>(
     () => [
       {
         id: 'ID',
         accessorKey: 'id',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="ID" />
         ),
         cell: ({ cell }) => {
@@ -73,7 +74,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'actionName',
         accessorKey: 'actionName',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Action" />
         ),
         cell: ({ cell }) => <div>{cell.getValue<string>()}</div>,
@@ -88,7 +89,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'description',
         accessorKey: 'description',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Description" />
         ),
         cell: ({ cell }) => {
@@ -117,7 +118,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'status',
         accessorKey: 'status',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Status" />
         ),
         cell: ({ cell }) => {
@@ -141,7 +142,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'startedAt',
         accessorKey: 'startedAt',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Started" />
         ),
         cell: ({ cell }) => {
@@ -158,7 +159,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'finishedAt',
         accessorKey: 'finishedAt',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Completed" />
         ),
         cell: ({ cell }) => {
@@ -175,7 +176,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'duration',
         accessorKey: 'durationMs',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Duration" />
         ),
         cell: ({ row }) => {
@@ -203,7 +204,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'Expires At',
         accessorKey: 'expiresAt',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Expires At" />
         ),
         cell: ({ cell, row }) => {
@@ -232,7 +233,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'Client ID',
         accessorKey: 'clientId',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Client ID" />
         ),
         cell: ({ cell }) => {
@@ -245,7 +246,7 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       {
         id: 'createdAt',
         accessorKey: 'createdAt',
-        header: ({ column }: { column: Column<Job, unknown> }) => (
+        header: ({ column }: { column: Column<DataTableFeatures, Job, unknown> }) => (
           <DataTableColumnHeader column={column} label="Created" />
         ),
         cell: ({ cell }) => {
@@ -293,7 +294,8 @@ export function JobsTable({ onJobSelect, selectedJobId }: JobsTableProps) {
       columnVisibility: config.jobsTable.columnVisibility,
       columnSizing: config.jobsTable.columnSizing,
       columnPinning: {
-        right: ['select'],
+        start: [],
+        end: ['select'],
       },
     },
     state: {

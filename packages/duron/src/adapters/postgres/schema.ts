@@ -47,6 +47,7 @@ export default function createSchema(schemaName: string) {
       client_id: text('client_id'),
       concurrency_limit: integer('concurrency_limit').notNull(),
       concurrency_step_limit: integer('concurrency_step_limit').notNull(),
+      action_concurrency_limit: integer('action_concurrency_limit'),
       created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
       updated_at: timestamp('updated_at', { withTimezone: true })
         .notNull()
@@ -68,6 +69,11 @@ export default function createSchema(schemaName: string) {
       index('idx_jobs_active_checksum').on(table.checksum),
       // Composite indexes
       index('idx_jobs_active_action_group').on(table.action_name, table.group_key),
+      // Job listing sorts (getJobs): key + id tie-break, scanned forward for asc and backward
+      // for desc. Status sorts by byte order, so its index uses the "C" collation.
+      index('idx_jobs_active_created_at_id').on(table.created_at, table.id),
+      index('idx_jobs_active_started_at_id').on(table.started_at, table.id),
+      index('idx_jobs_active_status_c_id').on(sql`${table.status} COLLATE "C"`, table.id),
       check(
         'jobs_active_status_check',
         sql`${table.status} IN ${sql.raw(`(${JOB_STATUSES.map((s) => `'${s}'`).join(',')})`)}`,
@@ -151,6 +157,7 @@ export default function createSchema(schemaName: string) {
       client_id: text('client_id'),
       concurrency_limit: integer('concurrency_limit').notNull(),
       concurrency_step_limit: integer('concurrency_step_limit').notNull(),
+      action_concurrency_limit: integer('action_concurrency_limit'),
       created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
       updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
@@ -161,6 +168,10 @@ export default function createSchema(schemaName: string) {
       index('idx_jobs_archive_finished_at').on(table.finished_at),
       // Composite indexes
       index('idx_jobs_archive_action_group').on(table.action_name, table.group_key),
+      // Job listing sorts (getJobs), as on jobs_active.
+      index('idx_jobs_archive_created_at_id').on(table.created_at, table.id),
+      index('idx_jobs_archive_started_at_id').on(table.started_at, table.id),
+      index('idx_jobs_archive_status_c_id').on(sql`${table.status} COLLATE "C"`, table.id),
       // GIN indexes for full-text search (dashboard search)
       index('idx_jobs_archive_input_fts').using(
         'gin',
@@ -227,6 +238,15 @@ export default function createSchema(schemaName: string) {
     last_seen_at: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
   })
 
+  // ============================================================================
+  // Claim Lock (claim serialization)
+  // ============================================================================
+
+  // Always empty. Each claim transaction locks it (LOCK TABLE ... IN EXCLUSIVE MODE) before
+  // its claim statement, so claims of this schema run one at a time. LOCK TABLE takes no
+  // snapshot, so the claim's SERIALIZABLE snapshot starts after the previous claim committed.
+  const claimLockTable = schema.table('claim_lock', {})
+
   return {
     schema,
     jobsActiveTable,
@@ -234,5 +254,6 @@ export default function createSchema(schemaName: string) {
     jobStepsActiveTable,
     jobStepsArchiveTable,
     clientsTable,
+    claimLockTable,
   }
 }

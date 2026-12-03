@@ -3,8 +3,9 @@ import { duron } from 'duron'
 import { postgresAdapter } from 'duron/adapters/postgres'
 
 // Worker process: Processes jobs from the database
-// Each worker has a unique ID and processes jobs independently
-const workerId = process.env.WORKER_ID || `worker-${process.pid}`
+// Each worker has a unique ID and processes jobs independently. The ID must be unique per
+// running process: a shared ID makes recovery requeue the jobs another worker is running.
+const workerId = process.env.WORKER_ID || `worker-${crypto.randomUUID()}`
 
 const client = duron({
   id: workerId,
@@ -26,9 +27,16 @@ await client.start()
 
 client.logger.info(`✅ Worker ${workerId} started and ready to process jobs`)
 
-// Keep the process alive
-process.on('SIGINT', async () => {
+// Stop gracefully on Ctrl+C and on SIGTERM (sent by the parent's `worker.kill()`): unfinished
+// jobs return to the queue for the other workers. stop() rejects when cleanup does not finish.
+const shutdown = async () => {
   client.logger.info(`Shutting down worker ${workerId}...`)
-  await client.stop()
+  try {
+    await client.stop()
+  } catch (error) {
+    client.logger.error({ error }, 'Worker did not stop cleanly')
+  }
   process.exit(0)
-})
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)

@@ -59,41 +59,24 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
 
     describe('Finding #1: SQL injection via groupKey array filter', () => {
       it('should safely handle groupKey with SQL injection attempt (single quote)', async () => {
-        // Create a job with a normal group key
-        await client.runAction('testAction', {
+        const jobId = await client.runAction('testAction', {
           message: 'normal job',
         })
 
-        // Try to inject SQL via groupKey array filter
-        // Before fix: sql.raw would interpolate this directly into the SQL string
-        // The single quote breaks out of the string literal: 'value'); DROP TABLE --
+        // The single quote would break out of an interpolated string literal.
         const maliciousGroupKey = "'; DROP TABLE jobs_active; --"
 
-        // This should NOT throw an error or corrupt the database
-        // It should either return empty results or handle the input safely
-        const adapter = (client as any).database
-        const result = await adapter.getJobs({
+        // The value is compared as data: nothing matches it, and the table is intact.
+        const result = await client.getJobs({
           filters: {
             groupKey: [maliciousGroupKey],
           },
         })
+        expect(result.jobs).toEqual([])
+        expect(result.total).toBe(0)
 
-        // The query should complete without error
-        expect(result).toBeDefined()
-        expect(result.jobs).toBeDefined()
-        expect(Array.isArray(result.jobs)).toBe(true)
-
-        // Verify the database is still intact by creating another job
-        const jobId = await client.runAction('testAction', {
-          message: 'after injection attempt',
-        })
-        expect(jobId).toBeDefined()
-
-        // Verify we can still query jobs
-        const normalResult = await adapter.getJobs({
-          filters: {},
-        })
-        expect(normalResult.jobs.length).toBeGreaterThanOrEqual(2)
+        const normalResult = await client.getJobs({ filters: {} })
+        expect(normalResult.jobs.map((job) => job.id)).toEqual([jobId])
       })
 
       it('should safely handle groupKey with SQL injection attempt (escape characters)', async () => {
@@ -101,7 +84,7 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
           message: 'test job',
         })
 
-        // Various SQL injection patterns
+        // Each pattern would match every job if it were interpolated into the SQL.
         const maliciousKeys = [
           "test' OR '1'='1",
           "test') OR ('1'='1",
@@ -109,26 +92,15 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
           "test' UNION SELECT null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null --",
         ]
 
-        const adapter = (client as any).database
-
         for (const maliciousKey of maliciousKeys) {
-          // Each of these should be handled safely
-          const result = await adapter.getJobs({
+          const result = await client.getJobs({
             filters: {
               groupKey: [maliciousKey],
             },
           })
-
-          expect(result).toBeDefined()
-          expect(result.jobs).toBeDefined()
-          expect(Array.isArray(result.jobs)).toBe(true)
+          expect(result.jobs).toEqual([])
+          expect(result.total).toBe(0)
         }
-
-        // Database should still be functional
-        const jobId = await client.runAction('testAction', {
-          message: 'after all injection attempts',
-        })
-        expect(jobId).toBeDefined()
       })
     })
 
@@ -139,11 +111,8 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
           message: "it's a test",
         })
 
-        const adapter = (client as any).database
-
-        // Try to filter using a value with a single quote
-        // Before fix: JSON.stringify would not escape the quote
-        const result = await adapter.getJobs({
+        // Filter using a value with a single quote: it must match the stored input.
+        const result = await client.getJobs({
           filters: {
             inputFilter: {
               message: "it's",
@@ -151,55 +120,40 @@ function runSqlInjectionTests(adapterFactory: AdapterFactory) {
           },
         })
 
-        // The query should complete without error
-        expect(result).toBeDefined()
-        expect(result.jobs).toBeDefined()
-        expect(Array.isArray(result.jobs)).toBe(true)
-
-        // Should find the job with the quote in input
         expect(result.jobs.length).toBe(1)
         expect(result.jobs[0]!.input.message).toBe("it's a test")
       })
 
       it('should safely handle inputFilter with SQL injection in JSONB value', async () => {
-        await client.runAction('testAction', {
+        const jobId = await client.runAction('testAction', {
           message: 'normal message',
         })
 
-        const adapter = (client as any).database
-
         // SQL injection attempt via JSONB filter value
-        const maliciousFilter = {
-          message: "'; DROP TABLE jobs_active; --",
-        }
-
-        // This should NOT throw or corrupt the database
-        const result = await adapter.getJobs({
+        const result = await client.getJobs({
           filters: {
-            inputFilter: maliciousFilter,
+            inputFilter: {
+              message: "'; DROP TABLE jobs_active; --",
+            },
           },
         })
+        expect(result.jobs).toEqual([])
+        expect(result.total).toBe(0)
 
-        expect(result).toBeDefined()
-        expect(result.jobs).toBeDefined()
-        expect(Array.isArray(result.jobs)).toBe(true)
-
-        // Database should still be functional
-        const jobId = await client.runAction('testAction', {
-          message: 'after injection attempt',
-        })
-        expect(jobId).toBeDefined()
+        // The table is intact.
+        const normalResult = await client.getJobs({ filters: {} })
+        expect(normalResult.jobs.map((job) => job.id)).toEqual([jobId])
       })
 
-      // Note: outputFilter test skipped here because it requires waitForJob
-      // which has a TOCTOU race (Finding #5). The SQL injection fix for outputFilter
-      // uses the same #buildJsonbWhereConditions method as inputFilter, so the
-      // inputFilter test above validates the fix.
+      // The outputFilter uses the same JSONB condition builder as inputFilter.
     })
   })
 }
 
 describe('SQL Injection Tests', () => {
-  runSqlInjectionTests(postgresFactory)
   runSqlInjectionTests(pgliteFactory)
+  // oxlint-disable-next-line useLiteralKeys
+  if (process.env['POSTGRES_TEST'] === 'true') {
+    runSqlInjectionTests(postgresFactory)
+  }
 })

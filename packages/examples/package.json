@@ -3,10 +3,8 @@
   "private": true,
   "scripts": {
     "basic": "bun --hot basic/start.ts",
-    "multi-worker": "bun multi-worker/parent.ts"
-  },
-  "dependencies": {
-    "zod": "^4.1.12"
+    "multi-worker": "bun multi-worker/parent.ts",
+    "typecheck": "bun check --no-script"
   },
   "devDependencies": {
     "@types/bun": "latest",

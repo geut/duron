@@ -1,12 +1,6 @@
-import { type Span, type Tracer, trace } from '@opentelemetry/api'
-import { resourceFromAttributes } from '@opentelemetry/resources'
-import {
-  BatchSpanProcessor,
-  type SpanExporter,
-  type SpanProcessor,
-} from '@opentelemetry/sdk-trace-base'
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
-import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions'
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+import { ProxyTracerProvider, type Tracer, type TracerProvider } from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import pino, { type Logger } from 'pino'
 import * as z from 'zod/mini'
@@ -26,13 +20,19 @@ import type {
   PruneArchiveOptions,
 } from './adapters/adapter.js'
 import type { JobStatusResult, JobStepStatusResult } from './adapters/schemas.js'
+import { JOB_STATUS_CANCELLED, JOB_STATUS_FAILED, type JobStatus } from './constants.js'
+import { WaitReadFailedError, WaitReadTimeoutError } from './errors.js'
 import {
-  JOB_STATUS_CANCELLED,
-  JOB_STATUS_COMPLETED,
-  JOB_STATUS_FAILED,
-  type JobStatus,
-} from './constants.js'
+  DEFAULT_SHUTDOWN_TIMEOUT,
+  type Lifecycle,
+  StopGateError,
+  lifecycleFor,
+} from './lifecycle.js'
+import { type FetchToken, LocalCancellation } from './local-cancellation.js'
+import { markClientAdapter, recoverJobsForClient, usedByClient } from './recovery-scope.js'
 import { validateSchema } from './standard-schema.js'
+import { WaitManager, type WaitOutcome } from './wait-manager.js'
+import { type ClaimedBatch, WorkerDiscovery } from './worker-discovery.js'
 
 /**
  * Extracts the inferred type from an action's input/output schema.
@@ -70,59 +70,63 @@ export interface TypedJobResult<TAction extends Action<any, any, any>> {
   error: Job['error']
 }
 
-/**
- * Telemetry context provided to action and step handlers.
- * Provides access to OpenTelemetry APIs for recording traces and metrics.
- */
-export interface TelemetryContext {
-  /**
-   * Get the active OpenTelemetry span for the current job/step.
-   * Use standard OTel Span methods: setAttribute, addEvent, recordException, etc.
-   */
-  getActiveSpan(): Span
-
-  /**
-   * Get an OpenTelemetry tracer for creating custom spans.
-   *
-   * @param name - The name of the tracer (typically your service or library name)
-   */
-  getTracer(name: string): Tracer
-
-  /**
-   * Record a custom metric as a span event.
-   * This is a convenience method that records metrics as span events
-   * on the current OpenTelemetry span.
-   *
-   * @param name - The metric name (e.g., 'tokens.input', 'latency.ms')
-   * @param value - The metric value
-   * @param attributes - Optional attributes for the metric
-   */
-  recordMetric(name: string, value: number, attributes?: Record<string, any>): void
-}
+export type { TelemetryContext } from './step-manager.js'
 
 /**
  * Telemetry configuration options.
- * Uses OpenTelemetry SDK for tracing.
+ *
+ * Duron depends only on `@opentelemetry/api`. The application owns the
+ * OpenTelemetry SDK: it creates the tracer provider (with its own Resource,
+ * span processors and exporters) and passes it here.
  */
 export interface TelemetryOptions {
   /**
-   * Span exporter(s) to send completed spans to an external OTel collector.
-   * Accepts a single exporter or an array of exporters.
-   * Each exporter is wrapped in a BatchSpanProcessor.
+   * The OpenTelemetry tracer provider that Duron uses to create its spans.
+   * Duron gets its tracer with `tracerProvider.getTracer('duron')`.
+   * Duron does not register this provider globally, and it does not
+   * flush or shut it down: the application controls its lifecycle.
    */
-  traceExporter?: SpanExporter | SpanExporter[]
+  tracerProvider: TracerProvider
+}
 
-  /**
-   * Service name for OpenTelemetry resource.
-   * @default 'duron'
-   */
-  serviceName?: string
+const TRACER_NAME = 'duron'
 
-  /**
-   * Delay in milliseconds between batch exports.
-   * @default 5000
-   */
-  batchDelayMs?: number
+const REMOVED_TELEMETRY_OPTIONS = ['traceExporter', 'serviceName', 'batchDelayMs'] as const
+
+/**
+ * Reject a telemetry option that would otherwise disable tracing without a
+ * notice, for example an un-migrated `{ traceExporter }` config from an
+ * untyped caller.
+ */
+function assertTelemetryOptions(telemetry: unknown): TelemetryOptions | undefined {
+  if (telemetry === undefined || telemetry === null) {
+    return undefined
+  }
+  const removed =
+    typeof telemetry === 'object' ? REMOVED_TELEMETRY_OPTIONS.filter((key) => key in telemetry) : []
+  const tracerProvider =
+    typeof telemetry === 'object'
+      ? (telemetry as { tracerProvider?: unknown }).tracerProvider
+      : null
+  const valid =
+    removed.length === 0 &&
+    (typeof tracerProvider === 'object' || typeof tracerProvider === 'function') &&
+    tracerProvider !== null &&
+    typeof (tracerProvider as { getTracer?: unknown }).getTracer === 'function'
+  if (valid) {
+    return telemetry as TelemetryOptions
+  }
+  const removedText =
+    removed.length > 0
+      ? ` The removed option(s) ${removed.join(', ')} are no longer supported.`
+      : ''
+  throw new TypeError(
+    'Duron: the telemetry option requires telemetry.tracerProvider, an OpenTelemetry ' +
+      `TracerProvider created by your application.${removedText} Create a TracerProvider ` +
+      'with your exporter and Resource, then pass telemetry: { tracerProvider }, or remove ' +
+      'the telemetry option to disable tracing. See ' +
+      'https://duron-docs.pages.dev/docs/telemetry#migration-from-traceexporter',
+  )
 }
 
 /**
@@ -142,10 +146,12 @@ export interface BaseOptionsInput {
   /**
    * Synchronization pattern for fetching jobs from the database.
    *
-   * - `'pull'`: Periodically poll the database for new jobs at `pullInterval`
-   * - `'push'`: Listen for database notifications when jobs are available (real-time)
-   * - `'hybrid'`: Use both pull and push patterns (recommended for reliability)
-   * - `false`: Disable automatic job fetching (use `fetch()` manually)
+   * - `'pull'`: Periodic discovery at `pullInterval`
+   * - `'push'`: Availability notifications as a fast path, plus periodic discovery
+   * - `'hybrid'`: Same as `'push'` (recommended)
+   * - `false`: Disable automatic job fetching (use `fetch()` manually; startup recovery still runs)
+   *
+   * Enabled modes start one background discovery pass once the Client is running.
    *
    * @default 'hybrid'
    *
@@ -161,16 +167,33 @@ export interface BaseOptionsInput {
   syncPattern?: 'pull' | 'push' | 'hybrid' | false
 
   /**
-   * Interval in milliseconds between pull operations when using `'pull'` or `'hybrid'` sync pattern.
-   * Lower values mean faster job pickup but more database queries.
+   * Worker discovery cadence and failure cooldown, and (independently) pending-wait
+   * reconciliation cadence/error cooldown. Wait reconciliation runs regardless of actions and
+   * syncPattern, without fetching jobs. For both schedules: floor/clamp positive finite values
+   * to 1–2,147,483,647; otherwise use 5000.
    *
    * @default 5000
    */
   pullInterval?: number
 
   /**
-   * Maximum number of jobs to fetch in a single batch from the database.
-   * Higher values reduce database round-trips but may increase memory usage.
+   * Elapsed budget in milliseconds for each admitted wait-result read chain.
+   * Integer 1–2,147,483,647; no disable value. Not the caller's waiting timeout.
+   * Outstanding reads retain capacity after expiry until actual cleanup settles.
+   * @default 5000
+   */
+  waitReadTimeout?: number
+
+  /**
+   * Automatic claim ceiling B and the default `fetch()` batch.
+   * Automatic discovery claims only while fewer than B claimed jobs are outstanding locally
+   * (queued, running or finalizing), and claims at most B jobs at once. Each notification
+   * hint adds one job to the pending automatic demand; startup and periodic checks make it
+   * open-ended. A claim that comes back full while demand remains is followed by another
+   * claim, so a backlog keeps draining between periodic checks. For the ceiling, positive
+   * finite values are floored/clamped to 1–Number.MAX_SAFE_INTEGER; otherwise 10. Manual
+   * `fetch()` batches are passed unchanged and may exceed B. Distinct from
+   * `actionConcurrencyLimit` and SQL group limits.
    *
    * @default 10
    */
@@ -186,8 +209,8 @@ export interface BaseOptionsInput {
   actionConcurrencyLimit?: number
 
   /**
-   * Maximum number of jobs that can run concurrently per group key.
-   * Jobs with the same group key will respect this limit.
+   * Maximum number of jobs that can run concurrently per action name and group key.
+   * Jobs of one action with the same group key share this limit.
    * This is the default value; it can be overridden per-job using `action.groups.concurrency`.
    *
    * @default 10
@@ -202,8 +225,11 @@ export interface BaseOptionsInput {
 
   /**
    * Whether to run database migrations on startup.
-   * When enabled, Duron will automatically apply pending migrations when the adapter starts.
+   * When enabled, Duron applies pending migrations when the adapter starts.
    * Disable this if you manage migrations separately or use a read-only database connection.
+   *
+   * The adapter has an option of the same name. Migrations run at start only when neither
+   * option is `false`: `false` on the Client or on the adapter disables them.
    *
    * @default true
    */
@@ -214,6 +240,10 @@ export interface BaseOptionsInput {
    * Stuck jobs are jobs that were marked as active but the process that owned them
    * is no longer running (e.g., after a crash or restart).
    * These jobs will be reset to 'created' status so they can be picked up again.
+   * Every recovery Duron runs for this Client (this one and periodic ones) also rescues jobs
+   * with this Client's id that it does not hold locally, such as jobs a previous process with
+   * this id left active. With this option false and `recoverJobsInterval` 0, Duron runs no
+   * recovery, and a direct `database.recoverJobs()` call skips this Client's own id.
    *
    * @default true
    */
@@ -241,10 +271,29 @@ export interface BaseOptionsInput {
    * Interval in milliseconds between job recovery runs.
    * Recovery checks for expired or stuck jobs and handles them appropriately.
    * Set to `0` to disable periodic recovery (only runs on startup).
+   * Runs inside worker discovery once strictly more than this many monotonic milliseconds
+   * have elapsed since startup recovery success or the last attempt's settlement (without one,
+   * the first discovery turn recovers). A failed attempt skips that turn's claim only.
+   * It runs while this Client's jobs are running and does not pause claiming. It rescues other
+   * workers' abandoned jobs and this Client's own active jobs that it no longer holds (for
+   * example after a rejected cancel or final write), and never touches a job this Client holds
+   * locally (claimed, queued, running or finalizing). A direct `database.recoverJobs()` call
+   * cannot see the held jobs, so it skips this Client's own id.
    *
    * @default 60000
    */
   recoverJobsInterval?: number
+
+  /**
+   * Budget in milliseconds of each phase of `stop()`: startup settlement, the drain of
+   * admitted work (running handlers and steps, their final writes and the release of jobs
+   * that did not finish), database cleanup and the close of owned connections. A phase that
+   * exceeds it makes `stop()` reject. It applies to this Client's adapter. An integer from 1
+   * to 2147483647.
+   *
+   * @default 5000
+   */
+  shutdownTimeout?: number
 }
 
 const BaseOptionsSchema = z.object({
@@ -254,6 +303,10 @@ const BaseOptionsSchema = z.object({
     'hybrid',
   ),
   pullInterval: z._default(z.number(), 5_000),
+  waitReadTimeout: z._default(
+    z.number().check(z.int(), z.minimum(1), z.maximum(2_147_483_647)),
+    5_000,
+  ),
   batchSize: z._default(z.number(), 10),
   actionConcurrencyLimit: z._default(z.number(), 100),
   groupConcurrencyLimit: z._default(z.number(), 10),
@@ -262,6 +315,10 @@ const BaseOptionsSchema = z.object({
   heartbeatInterval: z._default(z.number(), 5000),
   heartbeatTimeout: z._default(z.number(), 15000),
   recoverJobsInterval: z._default(z.number(), 60_000),
+  shutdownTimeout: z._default(
+    z.number().check(z.int(), z.minimum(1), z.maximum(2_147_483_647)),
+    DEFAULT_SHUTDOWN_TIMEOUT,
+  ),
 })
 
 // Compile-time check: ensure BaseOptionsInput is assignable to the Zod schema's input type
@@ -310,15 +367,16 @@ export interface ClientOptions<
 
   /**
    * Optional telemetry configuration for observability.
-   * Uses OpenTelemetry SDK for tracing.
+   * Without this option, telemetry is disabled: Duron uses a no-op tracer and
+   * does not fall back to the global OpenTelemetry tracer provider.
    *
    * @example
    * ```typescript
-   * // Export to external systems (e.g., OTLP)
-   * telemetry: { traceExporter: new OTLPTraceExporter() }
-   *
-   * // Multiple exporters
-   * telemetry: { traceExporter: [new OTLPTraceExporter(), myCustomExporter] }
+   * const provider = new TracerProvider({
+   *   resource: resourceFromAttributes({ 'service.name': 'my-service' }),
+   *   spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
+   * })
+   * telemetry: { tracerProvider: provider }
    * ```
    */
   telemetry?: TelemetryOptions
@@ -344,26 +402,21 @@ export class Client<
   #actions: TActions | null
   #database: Adapter
   #tracer: Tracer
+  #tracerProvider: TracerProvider
   #variables: Record<string, unknown>
   #logger: Logger
-  #started: boolean = false
-  #stopped: boolean = false
-  #starting: Promise<boolean> | null = null
+  #lifecycle: Lifecycle
   #stopping: Promise<boolean> | null = null
-  #pullInterval: NodeJS.Timeout | null = null
   #heartbeatTimer: NodeJS.Timeout | null = null
-  #lastRecoveryAt: number = 0
+  /** performance.now() of the next scheduled heartbeat (see #heartbeatWhileDraining). */
+  #heartbeatDueAt = 0
+  #discovery: WorkerDiscovery | null = null
+  #cancellation: LocalCancellation
   #actionManagers = new Map<string, ActionManager<Action<any, any, any>>>()
+  /** Job ids held locally from dispatch until actual local settlement (see `#hold`). */
+  #held = new Map<string, number>()
   #mockInputSchemas = new Map<string, any>()
-  #pendingJobWaits = new Map<
-    string,
-    Set<{
-      resolve: (result: JobResult | null) => void
-      timeoutId?: NodeJS.Timeout
-      signal?: AbortSignal
-      abortHandler?: () => void
-    }>
-  >()
+  #waits: WaitManager
   #jobStatusListenerSetup = false
   #pushListenerSetup = false
   #jobStatusListener:
@@ -378,61 +431,81 @@ export class Client<
   /**
    * Create a new Duron Client instance.
    *
+   * Use one adapter instance per Client: Clients on one adapter would share its client id,
+   * its liveness row and its lifecycle, and each one's recovery would requeue the other's
+   * running jobs.
+   *
    * @param options - Configuration options for the client
+   * @throws {TypeError} When another Client already uses `options.database`.
    */
   constructor(options: ClientOptions<TActions, TVariables>) {
+    if (usedByClient(options.database)) {
+      throw new TypeError(
+        'This adapter is already used by another Client. Create one adapter instance per ' +
+          'Client: Clients on one adapter share its client id and lifecycle.',
+      )
+    }
+    // Every fallible step (option checks, logger and tracer creation, which can run
+    // application code) comes before the first side effect on the adapter, so a constructor
+    // that throws leaves the adapter unbound, with its id, logger and lifecycle unchanged.
+    const telemetry = assertTelemetryOptions(options.telemetry)
     this.#options = BaseOptionsSchema.parse(options)
     this.#id = options.id ?? globalThis.crypto.randomUUID()
-    this.#database = options.database
     this.#actions = options.actions ?? null
     this.#variables = options?.variables ?? {}
     this.#logger = this.#normalizeLogger(options?.logger)
+    // Telemetry is scoped to this client: the tracer comes from the provider the
+    // application passed in. Without one, a ProxyTracerProvider with no delegate
+    // gives a no-op tracer. It never reads the global tracer provider.
+    const tracerProvider = telemetry?.tracerProvider ?? new ProxyTracerProvider()
+    this.#tracerProvider = tracerProvider
+    this.#tracer = tracerProvider.getTracer(TRACER_NAME)
+
+    // Side effects from here on.
+    this.#database = options.database
+    this.#lifecycle = lifecycleFor(this.#database)
+    this.#lifecycle.shutdownTimeout = this.#options.shutdownTimeout
+    this.#lifecycle.onQuiesce(() => this.#quiesce())
     this.#database.setId(this.#id)
+    markClientAdapter(this.#database)
     this.#database.setLogger(this.#logger)
-
-    // Initialize OpenTelemetry TracerProvider if telemetry options are provided
-    // Get tracer from our provider if configured, otherwise use global no-op tracer
-    // This keeps telemetry scoped to this client instance rather than globally registered
-    this.#tracer = trace.getTracer('duron')
-
-    // Initialize telemetry if traceExporter is provided
-    if (options.telemetry) {
-      this.#initTelemetry(options.telemetry)
-    }
-  }
-
-  /**
-   * Initialize OpenTelemetry TracerProvider with configured processors.
-   */
-  #initTelemetry(options: TelemetryOptions): void {
-    const serviceName = options.serviceName ?? 'duron'
-    const processors: SpanProcessor[] = []
-
-    // Add trace exporter(s) wrapped in BatchSpanProcessor
-    if (options.traceExporter) {
-      const exporters = Array.isArray(options.traceExporter)
-        ? options.traceExporter
-        : [options.traceExporter]
-      for (const exporter of exporters) {
-        processors.push(
-          new BatchSpanProcessor(exporter, {
-            scheduledDelayMillis: options.batchDelayMs ?? 5000,
-          }),
-        )
-      }
-    }
-
-    // Only create TracerProvider if we have processors
-    if (processors.length > 0) {
-      const provider = new NodeTracerProvider({
-        resource: resourceFromAttributes({
-          [ATTR_SERVICE_NAME]: serviceName,
-        }),
-        spanProcessors: processors,
+    this.#database.setMigrateOnStart(this.#options.migrateOnStart)
+    this.#cancellation = new LocalCancellation(this)
+    if (this.#actions) {
+      const actions = this.#actions
+      this.#discovery = new WorkerDiscovery({
+        lifecycle: this.#lifecycle,
+        logger: this.#logger,
+        automatic: this.#options.syncPattern !== false,
+        pullInterval: this.#options.pullInterval,
+        batchSize: this.#options.batchSize,
+        recoverJobsInterval: this.#options.recoverJobsInterval,
+        // Automatic and manual discovery call the Adapter's public methods directly.
+        recover: () =>
+          recoverJobsForClient(
+            this.#database,
+            {
+              checksums: Object.values(actions).map((action) => action.checksum),
+              staleTimeoutMs: this.#options.heartbeatTimeout,
+            },
+            this.#heldJobIds(),
+          ),
+        claim: (batch) => this.#claim(batch),
       })
-      // Rebind the tracer to use the configured provider
-      this.#tracer = provider.getTracer('duron')
     }
+    this.#waits = new WaitManager(
+      this.#database,
+      this.#lifecycle,
+      this.#logger,
+      this.#options.pullInterval,
+      this.#options.waitReadTimeout,
+      (id) => this.getJobStatus(id),
+      (id) => this.getJobById(id),
+      () =>
+        this.getJobStatus === Client.prototype.getJobStatus &&
+        this.getJobById === Client.prototype.getJobById &&
+        this.start === Client.prototype.start,
+    )
   }
 
   #normalizeLogger(
@@ -459,7 +532,7 @@ export class Client<
 
   /**
    * Get the OpenTelemetry tracer for creating custom spans.
-   * Always returns a tracer - it's a no-op tracer when no SDK is configured.
+   * Always returns a tracer - it's a no-op tracer when no `telemetry.tracerProvider` is configured.
    */
   get tracer(): Tracer {
     return this.#tracer
@@ -499,63 +572,66 @@ export class Client<
       ? StandardSchemaV1.InferInput<NonNullable<TActions[TActionName]['input']>>
       : never,
   ): Promise<string> {
-    await this.start()
+    return this.#op(async () => {
+      const action = this.#actions?.[actionName]
+      if (!action) {
+        throw new Error(`Action ${String(actionName)} not found`)
+      }
 
-    const action = this.#actions?.[actionName]
-    if (!action) {
-      throw new Error(`Action ${String(actionName)} not found`)
-    }
+      // Validate input if schema is provided
+      let validatedInput: any = input ?? {}
+      if (action.input) {
+        validatedInput = await validateSchema(action.input, validatedInput)
+      }
 
-    // Validate input if schema is provided
-    let validatedInput: any = input ?? {}
-    if (action.input) {
-      validatedInput = await validateSchema(action.input, validatedInput)
-    }
+      // Determine groupKey and concurrency limit using concurrency handler or defaults
+      const concurrencyCtx: ConcurrencyHandlerContext<typeof action.input, TVariables> = {
+        input: validatedInput,
+        var: this.#variables as TVariables,
+      }
 
-    // Determine groupKey and concurrency limit using concurrency handler or defaults
-    const concurrencyCtx: ConcurrencyHandlerContext<typeof action.input, TVariables> = {
-      input: validatedInput,
-      var: this.#variables as TVariables,
-    }
+      let groupKey = '@default'
+      if (action.groups?.groupKey) {
+        groupKey = await action.groups.groupKey(concurrencyCtx)
+      }
 
-    let groupKey = '@default'
-    if (action.groups?.groupKey) {
-      groupKey = await action.groups.groupKey(concurrencyCtx)
-    }
+      let concurrencyLimit = this.#options.groupConcurrencyLimit
+      if (action.groups?.concurrency) {
+        concurrencyLimit = await action.groups.concurrency(concurrencyCtx)
+      }
 
-    let concurrencyLimit = this.#options.groupConcurrencyLimit
-    if (action.groups?.concurrency) {
-      concurrencyLimit = await action.groups.concurrency(concurrencyCtx)
-    }
+      // Calculate description if provided
+      let description: string | null = null
+      if (action.description) {
+        description = await action.description(concurrencyCtx)
+      }
 
-    // Calculate description if provided
-    let description: string | null = null
-    if (action.description) {
-      description = await action.description(concurrencyCtx)
-    }
+      this.#lifecycle.assertContinuation()
 
-    // Create job in database
-    const jobId = await this.#database.createJob({
-      queue: action.name,
-      groupKey,
-      input: validatedInput,
-      timeoutMs: action.expire,
-      checksum: action.checksum,
-      concurrencyLimit,
-      concurrencyStepLimit: action.steps.concurrency,
-      description,
+      // Create job in database
+      const jobId = await this.#database.createJob({
+        queue: action.name,
+        groupKey,
+        input: validatedInput,
+        timeoutMs: action.expire,
+        checksum: action.checksum,
+        concurrencyLimit,
+        concurrencyStepLimit: action.steps.concurrency,
+        actionConcurrencyLimit: action.concurrency ?? null,
+        description,
+      })
+
+      if (!jobId) {
+        throw new Error(`Failed to create job for action ${String(actionName)}`)
+      }
+
+      this.#logger.debug(
+        { jobId, actionName: String(actionName), groupKey },
+        '[Duron] Action sent/created',
+      )
+
+      return jobId
     })
-
-    if (!jobId) {
-      throw new Error(`Failed to create job for action ${String(actionName)}`)
-    }
-
-    this.#logger.debug(
-      { jobId, actionName: String(actionName), groupKey },
-      '[Duron] Action sent/created',
-    )
-
-    return jobId
   }
 
   /**
@@ -567,6 +643,8 @@ export class Client<
    * @param options - Options including abort signal and timeout
    * @returns Promise resolving to the job result with typed input and output
    * @throws Error if action is not found, job creation fails, job is cancelled, or operation is aborted
+   * @throws WaitReadTimeoutError if the first wait read exceeds `waitReadTimeout`, or
+   * WaitReadFailedError if it fails; the job may exist and is not cancelled
    */
   async runActionAndWait<TActionName extends keyof TActions>(
     actionName: TActionName,
@@ -584,172 +662,187 @@ export class Client<
       timeout?: number
     },
   ): Promise<TypedJobResult<TActions[TActionName]>> {
-    // Check if already aborted before starting
-    if (options?.signal?.aborted) {
-      throw new Error('Operation was aborted')
-    }
-
-    // Create the job
-    const jobId = await this.runAction(actionName, input)
-
-    // Set up abort handler to cancel the job if signal is aborted
-    let abortHandler: (() => void) | undefined
-    if (options?.signal) {
-      abortHandler = () => {
-        this.cancelJob(jobId).catch((err) => {
-          this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on abort')
-        })
-      }
-      options.signal.addEventListener('abort', abortHandler, { once: true })
-    }
-
-    // Set up timeout handler to cancel the job if timeout is reached
-    let timeoutId: NodeJS.Timeout | undefined
-    let timeoutAbortController: AbortController | undefined
-    if (options?.timeout) {
-      timeoutAbortController = new AbortController()
-      timeoutId = setTimeout(() => {
-        timeoutAbortController!.abort()
-        this.cancelJob(jobId).catch((err) => {
-          this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on timeout')
-        })
-      }, options.timeout)
-    }
-
-    try {
-      // Combine signals if both are provided
-      let waitSignal: AbortSignal | undefined
-      if (options?.signal && timeoutAbortController) {
-        waitSignal = AbortSignal.any([options.signal, timeoutAbortController.signal])
-      } else if (options?.signal) {
-        waitSignal = options.signal
-      } else if (timeoutAbortController) {
-        waitSignal = timeoutAbortController.signal
+    return this.#lifecycle.run(async () => {
+      // Check if already aborted before starting
+      if (options?.signal?.aborted) {
+        throw new Error('Operation was aborted')
       }
 
-      // Wait for the job to complete
-      const job = await this.waitForJob(jobId, { signal: waitSignal })
+      // Create the job
+      const jobId = await this.runAction(actionName, input)
+      if (!this.#lifecycle.accepting) throw new Error('Client is not accepting work')
 
-      // Clean up
-      if (timeoutId) {
-        clearTimeout(timeoutId)
-      }
-      if (options?.signal && abortHandler) {
-        options.signal.removeEventListener('abort', abortHandler)
-      }
-
-      // Handle null result (aborted or timed out)
-      if (!job) {
-        if (options?.signal?.aborted) {
-          throw new Error('Operation was aborted')
+      // Set up abort handler to cancel the job if signal is aborted
+      let abortHandler: (() => void) | undefined
+      if (options?.signal) {
+        abortHandler = () => {
+          this.cancelJob(jobId).catch((err) => {
+            this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on abort')
+          })
         }
-        if (timeoutAbortController?.signal.aborted) {
-          throw new Error('Operation timed out')
-        }
-        throw new Error('Job not found')
+        options.signal.addEventListener('abort', abortHandler, { once: true })
       }
 
-      // Handle cancelled job
-      if (job.status === JOB_STATUS_CANCELLED) {
-        if (options?.signal?.aborted) {
-          throw new Error('Operation was aborted')
-        }
-        if (timeoutAbortController?.signal.aborted) {
-          throw new Error('Operation timed out')
-        }
-        throw new Error('Job was cancelled')
+      // Set up timeout handler to cancel the job if timeout is reached
+      let timeoutId: NodeJS.Timeout | undefined
+      let timeoutAbortController: AbortController | undefined
+      if (options?.timeout) {
+        timeoutAbortController = new AbortController()
+        timeoutId = setTimeout(() => {
+          timeoutAbortController!.abort()
+          this.cancelJob(jobId).catch((err) => {
+            this.#logger.error({ err, jobId }, '[Duron] Error cancelling job on timeout')
+          })
+        }, options.timeout)
       }
 
-      // Handle failed job
-      if (job.status === JOB_STATUS_FAILED) {
-        const errorMessage = job.error?.message ?? 'Job failed'
-        const error = new Error(errorMessage)
-        if (job.error?.stack) {
-          error.stack = job.error.stack
+      try {
+        // Combine signals if both are provided
+        let waitSignal: AbortSignal | undefined
+        if (options?.signal && timeoutAbortController) {
+          waitSignal = AbortSignal.any([options.signal, timeoutAbortController.signal])
+        } else if (options?.signal) {
+          waitSignal = options.signal
+        } else if (timeoutAbortController) {
+          waitSignal = timeoutAbortController.signal
         }
-        throw error
-      }
 
-      // Return the job result with typed input/output
-      return job as TypedJobResult<TActions[TActionName]>
-    } catch (err) {
-      // Clean up on error
-      if (timeoutId) {
-        clearTimeout(timeoutId)
+        // Wait for the job to complete
+        const outcome = await this.#waitOutcome(jobId, { signal: waitSignal })
+        const job = outcome.result
+
+        // Clean up
+        if (timeoutId) {
+          clearTimeout(timeoutId)
+        }
+        if (options?.signal && abortHandler) {
+          options.signal.removeEventListener('abort', abortHandler)
+        }
+
+        // Handle null result (aborted or timed out)
+        if (!job) {
+          if (options?.signal?.aborted) {
+            throw new Error('Operation was aborted')
+          }
+          if (timeoutAbortController?.signal.aborted) {
+            throw new Error('Operation timed out')
+          }
+          // The first read gave up or failed: the job may exist, so do not report it missing.
+          if (outcome.reason === 'read-expired') {
+            throw new WaitReadTimeoutError(jobId, this.#options.waitReadTimeout)
+          }
+          if (outcome.reason === 'read-failed') {
+            throw new WaitReadFailedError(jobId, { cause: outcome.error })
+          }
+          // The Client stopped while waiting: the usual stop-gate refusal.
+          if (outcome.reason === 'stop') throw new StopGateError('not accepting')
+          throw new Error('Job not found')
+        }
+
+        // Handle cancelled job
+        if (job.status === JOB_STATUS_CANCELLED) {
+          if (options?.signal?.aborted) {
+            throw new Error('Operation was aborted')
+          }
+          if (timeoutAbortController?.signal.aborted) {
+            throw new Error('Operation timed out')
+          }
+          throw new Error('Job was cancelled')
+        }
+
+        // Handle failed job
+        if (job.status === JOB_STATUS_FAILED) {
+          const errorMessage = job.error?.message ?? 'Job failed'
+          const error = new Error(errorMessage)
+          if (job.error?.stack) {
+            error.stack = job.error.stack
+          }
+          throw error
+        }
+
+        // Return the job result with typed input/output
+        return job as TypedJobResult<TActions[TActionName]>
+      } catch (err) {
+        // Clean up on error
+        if (timeoutId) {
+          clearTimeout(timeoutId)
+        }
+        if (options?.signal && abortHandler) {
+          options.signal.removeEventListener('abort', abortHandler)
+        }
+        throw err
       }
-      if (options?.signal && abortHandler) {
-        options.signal.removeEventListener('abort', abortHandler)
-      }
-      throw err
-    }
+    })
   }
 
   /**
    * Fetch and process jobs from the database.
    * Concurrency limits are determined from the latest job created for each groupKey.
+   * Calls are served one at a time with automatic discovery; a call may wait behind an
+   * admitted chain (including a due recovery) or a failure cooldown. It returns after its claim,
+   * not after the claimed handlers finish. Without actions it returns [] without claiming.
+   * Rejects when the Client did not start (`start()` resolved `false`), instead of waiting
+   * for a discovery that never runs.
    *
    * @param [options.batchSize] - Maximum number of jobs to fetch in this batch (defaults to `batchSize` from client options)
    * @returns Promise resolving to the array of fetched jobs
    */
   async fetch(options: FetchOptions = {}) {
-    await this.start()
+    return this.#lifecycle.run(async () => {
+      const started = await this.start()
 
-    if (!this.#actions) {
-      return []
-    }
+      if (!this.#discovery) {
+        return []
+      }
+      if (!started) {
+        // Stop began (start() declines then): the usual stop-gate refusal.
+        if (!this.#lifecycle.accepting) throw new StopGateError('not accepting')
+        throw new Error('Client is not started: start() resolved false')
+      }
 
-    // Run recovery periodically (time-based, always multi-process)
-    const now = Date.now()
-    if (
-      this.#options.recoverJobsInterval > 0 &&
-      now - this.#lastRecoveryAt > this.#options.recoverJobsInterval
-    ) {
-      this.#lastRecoveryAt = now
-      await this.#database.recoverJobs({
-        checksums: Object.values(this.#actions).map((action) => action.checksum),
-        staleTimeoutMs: this.#options.heartbeatTimeout,
-      })
-    }
-
-    // Fetch jobs from each action's queue
-    // Concurrency limits are determined from the latest job created for each groupKey
-    const jobs = await this.#database.fetch({
-      batch: options.batchSize ?? this.#options.batchSize,
+      return this.#discovery.fetch(options.batchSize ?? this.#options.batchSize)
     })
-
-    // Process fetched jobs
-    for (const job of jobs) {
-      this.#executeJob(job)
-    }
-
-    return jobs
   }
 
   /**
    * Cancel a job by its ID.
-   * If the job is currently being processed, it will be cancelled immediately.
-   * Otherwise, it will be cancelled in the database.
+   *
+   * - Running on this Client (handler started, including its finalization): aborts it in memory
+   *   and returns `true`; the job writes its own cancellation when it settles.
+   * - Otherwise: issues this call's own `Adapter.cancelJob` and returns `false`, even when the
+   *   database cancellation succeeds. Its rejection propagates to this caller only.
+   *
+   * A job this Client has claimed but not started (claim reply pending, or queued behind
+   * `actionConcurrencyLimit`) never starts its handler once such a call is admitted, even if the
+   * write is rejected; nothing retries or replays it. A job a rejected write left active is
+   * rescued by this Client's next startup or periodic recovery once it is no longer held
+   * locally: requeued, or archived as failed if expired (see `recoverJobsInterval`). Jobs
+   * running on another Client keep running until their next write finds the job inactive.
    *
    * @param jobId - The ID of the job to cancel
-   * @returns Promise resolving to `true` if cancelled, `false` otherwise
+   * @returns Promise resolving to `true` if running here and aborted, `false` otherwise
    */
   async cancelJob(jobId: string) {
-    await this.start()
-
-    let cancelled = false
-    for (const manager of this.#actionManagers.values()) {
-      cancelled = manager.cancelJob(jobId)
-      if (cancelled) {
-        break
+    return this.#op(async () => {
+      let cancelled = false
+      for (const manager of this.#actionManagers.values()) {
+        cancelled = manager.cancelJob(jobId)
+        if (cancelled) {
+          break
+        }
       }
-    }
 
-    if (!cancelled) {
-      // If the job is not being processed, cancel it in the database
-      await this.#database.cancelJob({ jobId })
-    }
+      if (cancelled) return true
 
-    return cancelled
+      // Not running: register the intent synchronously, before this call's own write.
+      const settle = this.#cancellation.beginCancel(jobId)
+      try {
+        await this.#database.cancelJob({ jobId })
+      } finally {
+        settle()
+      }
+      return false
+    })
   }
 
   /**
@@ -759,8 +852,9 @@ export class Client<
    * @returns Promise resolving to the new job ID, or `null` if retry failed
    */
   async retryJob(jobId: string): Promise<string | null> {
-    await this.start()
-    return this.#database.retryJob({ jobId })
+    return this.#op(async () => {
+      return this.#database.retryJob({ jobId })
+    })
   }
 
   /**
@@ -774,8 +868,9 @@ export class Client<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   async timeTravelJob(jobId: string, stepId: string): Promise<boolean> {
-    await this.start()
-    return this.#database.timeTravelJob({ jobId, stepId })
+    return this.#op(async () => {
+      return this.#database.timeTravelJob({ jobId, stepId })
+    })
   }
 
   /**
@@ -786,8 +881,9 @@ export class Client<
    * @returns Promise resolving to `true` if deleted, `false` otherwise
    */
   async deleteJob(jobId: string): Promise<boolean> {
-    await this.start()
-    return this.#database.deleteJob({ jobId })
+    return this.#op(async () => {
+      return this.#database.deleteJob({ jobId })
+    })
   }
 
   /**
@@ -798,8 +894,9 @@ export class Client<
    * @returns Promise resolving to the number of jobs deleted
    */
   async deleteJobs(options?: GetJobsOptions): Promise<number> {
-    await this.start()
-    return this.#database.deleteJobs(options)
+    return this.#op(async () => {
+      return this.#database.deleteJobs(options)
+    })
   }
 
   // ============================================================================
@@ -813,33 +910,36 @@ export class Client<
    * @returns Promise resolving to the job, or `null` if not found
    */
   async getJobById(jobId: string): Promise<Job | null> {
-    await this.start()
-    return this.#database.getJobById(jobId)
+    return this.#op(async () => {
+      return this.#database.getJobById(jobId)
+    })
   }
 
   /**
-   * Get steps for a job with pagination and fuzzy search.
-   * Steps are always ordered by created_at ASC.
-   * Steps do not include output data.
+   * Get all matching steps for a job, ordered by created_at ASC (ties by id), without pagination.
+   * Search matches step names or output; results omit output.
+   * updatedAfter applies a strict millisecond boundary to every match.
    *
-   * @param options - Query options including jobId, pagination, and search
-   * @returns Promise resolving to steps result with pagination info
+   * @param options - Query options including jobId, search, and updatedAfter
+   * @returns Promise resolving to { steps, total }, where total is the number of matching steps
    */
   async getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
-    await this.start()
-    return this.#database.getJobSteps(options)
+    return this.#op(async () => {
+      return this.#database.getJobSteps(options)
+    })
   }
 
   /**
    * Get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Includes job output, but not step information.
    *
    * @param options - Query options including pagination, filters, and sort
    * @returns Promise resolving to jobs result with pagination info
    */
   async getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
-    await this.start()
-    return this.#database.getJobs(options)
+    return this.#op(async () => {
+      return this.#database.getJobs(options)
+    })
   }
 
   /**
@@ -849,8 +949,9 @@ export class Client<
    * @returns Promise resolving to the step, or `null` if not found
    */
   async getJobStepById(stepId: string): Promise<JobStep | null> {
-    await this.start()
-    return this.#database.getJobStepById(stepId)
+    return this.#op(async () => {
+      return this.#database.getJobStepById(stepId)
+    })
   }
 
   /**
@@ -860,8 +961,9 @@ export class Client<
    * @returns Promise resolving to job status result, or `null` if not found
    */
   async getJobStatus(jobId: string): Promise<JobStatusResult | null> {
-    await this.start()
-    return this.#database.getJobStatus(jobId)
+    return this.#op(async () => {
+      return this.#database.getJobStatus(jobId)
+    })
   }
 
   /**
@@ -871,23 +973,26 @@ export class Client<
    * @returns Promise resolving to step status result, or `null` if not found
    */
   async getJobStepStatus(stepId: string): Promise<JobStepStatusResult | null> {
-    await this.start()
-    return this.#database.getJobStepStatus(stepId)
+    return this.#op(async () => {
+      return this.#database.getJobStepStatus(stepId)
+    })
   }
 
   /**
-   * Wait for a job to change status by subscribing to job-status-changed events.
-   * When the job status changes, the job result is returned.
+   * Wait for readable completed/failed/cancelled detail, using hints and independent reconciliation.
+   * Reads share bounded capacity. Lost hints do not require worker fetching; pruned results cannot be reconstructed.
    *
    * @param jobId - The ID of the job to wait for
    * @param options - Optional configuration including timeout
-   * @returns Promise resolving to the job result when its status changes, or `null` if timeout
+   * @returns Terminal result, or null on timeout/abort, initial read failure/expiry, missing
+   * detail, or when `stop()` begins while the wait is pending. A call made after `stop()`
+   * began rejects (`Lifecycle is not accepting work`) instead of returning null.
    */
   async waitForJob(
     jobId: string,
     options?: {
       /**
-       * Timeout in milliseconds. If the job status doesn't change within this time, the promise resolves to `null`.
+       * Caller waiting timeout in milliseconds; expiry resolves to null without cancelling underlying SQL.
        * Defaults to no timeout (waits indefinitely).
        */
       timeout?: number
@@ -897,90 +1002,22 @@ export class Client<
       signal?: AbortSignal
     },
   ): Promise<JobResult | null> {
-    await this.start()
+    return (await this.#waitOutcome(jobId, options)).result
+  }
 
-    // Set up the shared event listener if not already set up
-    this.#setupJobStatusListener()
+  /** `waitForJob` with the reason the wait settled (internal; used by runActionAndWait). */
+  #waitOutcome(
+    jobId: string,
+    options?: { timeout?: number; signal?: AbortSignal },
+  ): Promise<WaitOutcome> {
+    return this.#op(async () => {
+      if (!this.#lifecycle.accepting) return { reason: 'stop', result: null }
 
-    // Register the wait BEFORE checking status to prevent TOCTOU race
-    // If the job completes between status check and wait registration,
-    // the NOTIFY would be missed
-    let timeoutId: NodeJS.Timeout | undefined
-    let abortHandler: (() => void) | undefined
+      // Set up the shared event listener if not already set up
+      this.#setupJobStatusListener()
 
-    return new Promise<JobResult | null>((resolve) => {
-      // Check if already aborted before setting up wait
-      if (options?.signal?.aborted) {
-        resolve(null)
-        return
-      }
-
-      // Set up timeout if provided
-      if (options?.timeout) {
-        timeoutId = setTimeout(() => {
-          this.#removeJobWait(jobId, resolve)
-          resolve(null)
-        }, options.timeout)
-      }
-
-      // Set up abort signal if provided
-      if (options?.signal) {
-        abortHandler = () => {
-          this.#removeJobWait(jobId, resolve)
-          resolve(null)
-        }
-        options.signal.addEventListener('abort', abortHandler)
-      }
-
-      // Add this wait request to the pending waits BEFORE checking status
-      if (!this.#pendingJobWaits.has(jobId)) {
-        this.#pendingJobWaits.set(jobId, new Set())
-      }
-      this.#pendingJobWaits.get(jobId)!.add({
-        resolve,
-        timeoutId,
-        signal: options?.signal,
-        abortHandler,
-      })
-
-      // Now check if the job is already in a terminal state
-      // If so, remove the wait and resolve immediately
-      // Errors settle the wait as null to avoid hangs and leaked wait entries
-      this.getJobStatus(jobId)
-        .then((existingJobStatus) => {
-          if (existingJobStatus) {
-            const terminalStatuses: JobStatus[] = [
-              JOB_STATUS_COMPLETED,
-              JOB_STATUS_FAILED,
-              JOB_STATUS_CANCELLED,
-            ]
-            if (terminalStatuses.includes(existingJobStatus.status)) {
-              // Job is already terminal, remove the wait and resolve
-              this.#removeJobWait(jobId, resolve)
-              return this.getJobById(jobId).then((job) => {
-                if (!job) {
-                  resolve(null)
-                } else {
-                  resolve({
-                    id: job.id,
-                    actionName: job.actionName,
-                    status: job.status,
-                    groupKey: job.groupKey,
-                    description: job.description,
-                    input: job.input,
-                    output: job.output,
-                    error: job.error,
-                  })
-                }
-              })
-            }
-          }
-        })
-        .catch((error) => {
-          this.#logger.error({ error, jobId }, '[Duron] [waitForJob] Error checking job status')
-          this.#removeJobWait(jobId, resolve)
-          resolve(null)
-        })
+      // Listener and waiter registration precede the first admitted read.
+      return this.#waits.waitOutcome(jobId, options)
     })
   }
 
@@ -990,8 +1027,9 @@ export class Client<
    * @returns Promise resolving to action statistics
    */
   async getActions(): Promise<GetActionsResult> {
-    await this.start()
-    return this.#database.getActions()
+    return this.#op(async () => {
+      return this.#database.getActions()
+    })
   }
 
   /**
@@ -1001,38 +1039,38 @@ export class Client<
    * @returns Promise resolving to action metadata
    */
   async getActionsMetadata(): Promise<Array<{ name: string; mockInput: any }>> {
-    await this.start()
+    return this.#op(async () => {
+      if (!this.#actions) {
+        return []
+      }
 
-    if (!this.#actions) {
-      return []
-    }
-
-    return Object.values(this.#actions).map((action) => {
-      let mockInput = {}
-      if (action.input) {
-        if (!this.#mockInputSchemas.has(action.name)) {
-          // Generate mock from JSON Schema if available
-          const hasJsonSchema =
-            '~standard' in action.input && 'jsonSchema' in (action.input as any)['~standard']
-          if (hasJsonSchema) {
-            try {
-              const jsonSchema = (action.input as any)['~standard'].jsonSchema.input({
-                target: 'draft-2020-12',
-              })
-              mockInput = generateMockFromJsonSchema(jsonSchema)
-            } catch {
-              // Fallback to empty object if mock generation fails
-              mockInput = {}
+      return Object.values(this.#actions).map((action) => {
+        let mockInput = {}
+        if (action.input) {
+          if (!this.#mockInputSchemas.has(action.name)) {
+            // Generate mock from JSON Schema if available
+            const hasJsonSchema =
+              '~standard' in action.input && 'jsonSchema' in (action.input as any)['~standard']
+            if (hasJsonSchema) {
+              try {
+                const jsonSchema = (action.input as any)['~standard'].jsonSchema.input({
+                  target: 'draft-2020-12',
+                })
+                mockInput = generateMockFromJsonSchema(jsonSchema)
+              } catch {
+                // Fallback to empty object if mock generation fails
+                mockInput = {}
+              }
             }
+            this.#mockInputSchemas.set(action.name, mockInput)
           }
-          this.#mockInputSchemas.set(action.name, mockInput)
+          mockInput = this.#mockInputSchemas.get(action.name)
         }
-        mockInput = this.#mockInputSchemas.get(action.name)
-      }
-      return {
-        name: action.name,
-        mockInput,
-      }
+        return {
+          name: action.name,
+          mockInput,
+        }
+      })
     })
   }
 
@@ -1046,8 +1084,9 @@ export class Client<
    * @returns Promise resolving to archive statistics
    */
   async getArchiveStats(): Promise<ArchiveStats> {
-    await this.start()
-    return this.#database.getArchiveStats()
+    return this.#op(async () => {
+      return this.#database.getArchiveStats()
+    })
   }
 
   /**
@@ -1057,19 +1096,21 @@ export class Client<
    * @returns Promise resolving to number of deleted jobs
    */
   async pruneArchive(options: PruneArchiveOptions): Promise<number> {
-    await this.start()
-    return this.#database.pruneArchive(options)
+    return this.#op(async () => {
+      return this.#database.pruneArchive(options)
+    })
   }
 
   /**
-   * Truncate all archive data (jobs, steps, spans).
+   * Truncate all archive data (jobs and steps).
    * This is a destructive operation - use with caution.
    *
    * @returns Promise resolving when complete
    */
   async truncateArchive(): Promise<void> {
-    await this.start()
-    return this.#database.truncateArchive()
+    return this.#op(async () => {
+      return this.#database.truncateArchive()
+    })
   }
 
   // ============================================================================
@@ -1082,132 +1123,133 @@ export class Client<
    *
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
-  async start() {
-    if (this.#stopping || this.#stopped) {
-      return false
-    }
-
-    if (this.#started) {
-      return true
-    }
-
-    if (this.#starting) {
-      return this.#starting
-    }
-
-    this.#starting = (async () => {
-      const dbStarted = await this.#database.start()
-      if (!dbStarted) {
-        return false
-      }
-
-      // Initial heartbeat to register this instance as alive
-      await this.#database.heartbeat()
-      this.#scheduleHeartbeat()
-
-      if (this.#actions) {
-        if (this.#options.recoverJobsOnStart) {
-          await this.#database.recoverJobs({
-            checksums: Object.values(this.#actions).map((action) => action.checksum),
-            staleTimeoutMs: this.#options.heartbeatTimeout,
-          })
+  async start(): Promise<boolean> {
+    const started = await this.#lifecycle.start(
+      this,
+      async () => {
+        if (!(await this.#database.start()) || !this.#lifecycle.accepting) return false
+        await this.#database.heartbeat()
+        if (!this.#lifecycle.accepting) return false
+        if (this.#actions && this.#options.recoverJobsOnStart) {
+          await recoverJobsForClient(
+            this.#database,
+            {
+              checksums: Object.values(this.#actions).map((action) => action.checksum),
+              staleTimeoutMs: this.#options.heartbeatTimeout,
+            },
+            this.#heldJobIds(),
+          )
+          if (!this.#lifecycle.accepting) return false
+          this.#discovery?.anchorRecovery()
         }
-
-        // Setup sync pattern
-        if (this.#options.syncPattern === 'pull' || this.#options.syncPattern === 'hybrid') {
-          this.#startPullLoop()
+        this.#scheduleHeartbeat()
+        if (this.#actions) {
+          if (this.#options.syncPattern === 'push' || this.#options.syncPattern === 'hybrid')
+            this.#setupPushListener()
         }
-
-        if (this.#options.syncPattern === 'push' || this.#options.syncPattern === 'hybrid') {
-          this.#setupPushListener()
-        }
-      }
-
-      this.#started = true
-      this.#starting = null
-      return true
-    })()
-
-    return this.#starting
+        return true
+      },
+      () => this.stop(),
+    )
+    // Worker discovery is admitted only once the Client is running.
+    if (started && this.#lifecycle.accepting) this.#discovery?.start()
+    return started
   }
 
   /**
-   * Stop the Duron instance.
-   * Stops the pull loop, aborts all running jobs, waits for queues to drain, and stops the database.
-   *
-   * @returns Promise resolving to `true` if stopped successfully, `false` otherwise
+   * Run a public operation: admitted by the lifecycle (refused once stop began), after
+   * starting the Client, and refused if ordinary work drained meanwhile.
    */
-  async stop() {
-    if (this.#stopped) {
-      return true
-    }
+  #op<T>(work: () => Promise<T>): Promise<T> {
+    return this.#lifecycle.run(async () => {
+      await this.start()
+      this.#lifecycle.assertContinuation()
+      return work()
+    })
+  }
 
+  /** Quiesce synchronously, then preserve public Adapter.stop override dispatch. */
+  async stop(): Promise<boolean> {
     if (this.#stopping) {
+      // Awaited inside a handler or step: the drain must not wait for that caller.
+      this.#lifecycle.excludeCallerFromDrain()
       return this.#stopping
     }
-
-    // Wait for any in-flight start() to complete before proceeding
-    if (this.#starting) {
-      await this.#starting
-    }
-
-    this.#stopping = (async () => {
-      // Stop heartbeat timer
-      if (this.#heartbeatTimer) {
-        clearTimeout(this.#heartbeatTimer)
-        this.#heartbeatTimer = null
-      }
-
-      // Stop pull loop
-      if (this.#pullInterval) {
-        clearTimeout(this.#pullInterval)
-        this.#pullInterval = null
-      }
-
-      // Remove event listeners BEFORE stopping database to prevent use-after-close
-      if (this.#jobStatusListener) {
-        this.#database.off('job-status-changed', this.#jobStatusListener)
-        this.#jobStatusListener = null
-        this.#jobStatusListenerSetup = false
-      }
-      if (this.#pushListener) {
-        this.#database.off('job-available', this.#pushListener)
-        this.#pushListener = null
-        this.#pushListenerSetup = false
-      }
-
-      // Clean up all pending job waits
-      for (const waits of this.#pendingJobWaits.values()) {
-        for (const wait of waits) {
-          if (wait.timeoutId) {
-            clearTimeout(wait.timeoutId)
-          }
-          if (wait.signal && wait.abortHandler) {
-            wait.signal.removeEventListener('abort', wait.abortHandler)
-          }
-          wait.resolve(null)
-        }
-      }
-      this.#pendingJobWaits.clear()
-
-      // Wait for action managers to drain
-      await Promise.all(
-        Array.from(this.#actionManagers.values()).map(async (manager) => {
-          await manager.stop()
-        }),
-      )
-
-      const dbStopped = await this.#database.stop()
-      if (!dbStopped) {
-        return false
-      }
-
-      this.#stopped = true
-      this.#stopping = null
-      return true
-    })()
-
+    this.#stopping = Promise.resolve()
+      .then(() => this.#database.stop())
+      .finally(() => {
+        this.#stopping = null
+      })
+    this.#lifecycle.quiesce()
     return this.#stopping
+  }
+
+  #quiesce(): Promise<void> {
+    const beating = this.#heartbeatTimer !== null
+    if (this.#heartbeatTimer) {
+      clearTimeout(this.#heartbeatTimer)
+      this.#heartbeatTimer = null
+    }
+    this.#discovery?.stop()
+    if (this.#jobStatusListener) {
+      this.#database.off('job-status-changed', this.#jobStatusListener)
+      this.#jobStatusListener = null
+      this.#jobStatusListenerSetup = false
+    }
+    if (this.#pushListener) {
+      this.#database.off('job-available', this.#pushListener)
+      this.#pushListener = null
+      this.#pushListenerSetup = false
+    }
+    this.#waits.stop()
+    const stopped = Promise.all(
+      [...this.#actionManagers.values()].map((manager) => manager.stop()),
+    ).then(() => undefined)
+    if (!beating) return stopped
+    const stopBeating = this.#heartbeatWhileDraining()
+    return stopped.finally(stopBeating)
+  }
+
+  /**
+   * Keep this Client's liveness while stop() drains its jobs: until each job is completed,
+   * failed, cancelled or released. Other workers' recovery requeues the active jobs of a
+   * client whose last heartbeat is older than `heartbeatTimeout`, so without it a drain
+   * longer than that would let another worker run a job whose handler still runs here.
+   * The beats run in the quiesce hook's operation context, which the drain waits for. A beat
+   * is never issued once the drain phase ends (the lifecycle rejects it), so a job whose
+   * handler does not settle within `shutdownTimeout` is left to recovery once database
+   * cleanup removes the liveness record. Returns a function that stops the beats.
+   */
+  #heartbeatWhileDraining(): () => void {
+    const inQuiesce = AsyncLocalStorage.snapshot()
+    let timer: NodeJS.Timeout | null = null
+    let stopped = false
+    // The first beat keeps the cadence of the periodic heartbeat that quiesce cleared.
+    let delay = Math.max(0, this.#heartbeatDueAt - performance.now())
+    const schedule = () => {
+      if (stopped || !this.#lifecycle.ordinaryOpen) return
+      timer = setTimeout(() => {
+        timer = null
+        inQuiesce(() => {
+          if (stopped || !this.#lifecycle.ordinaryOpen) return
+          this.#database.heartbeat().then(schedule, (error: unknown) => {
+            if (this.#lifecycle.ordinaryOpen) {
+              this.#logger.error({ error }, '[Duron] Heartbeat during stop failed')
+            }
+            schedule()
+          })
+        })
+      }, delay)
+      delay = this.#options.heartbeatInterval
+      // The drain itself keeps the process alive while there is work to wait for.
+      timer.unref?.()
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer) clearTimeout(timer)
+      timer = null
+    }
   }
 
   // ============================================================================
@@ -1219,98 +1261,44 @@ export class Client<
    * This listener is shared across all waitForJob calls to avoid multiple listeners.
    */
   #setupJobStatusListener() {
-    if (this.#jobStatusListenerSetup) {
+    if (this.#jobStatusListenerSetup || !this.#lifecycle.accepting) {
       return
     }
 
     this.#jobStatusListenerSetup = true
 
-    this.#jobStatusListener = async (event: {
-      jobId: string
-      status: JobStatus | 'retried'
-      clientId: string
-    }) => {
-      const pendingWaits = this.#pendingJobWaits.get(event.jobId)
-      if (!pendingWaits || pendingWaits.size === 0) {
-        return
-      }
-
-      // Fetch the job once for all pending waits
-      const job = await this.getJobById(event.jobId)
-
-      // Transform to JobResult
-      const result: JobResult | null = job
-        ? {
-            id: job.id,
-            actionName: job.actionName,
-            status: job.status,
-            groupKey: job.groupKey,
-            description: job.description,
-            input: job.input,
-            output: job.output,
-            error: job.error,
-          }
-        : null
-
-      // Resolve all pending waits for this job
-      const waitsToResolve = Array.from(pendingWaits)
-      this.#pendingJobWaits.delete(event.jobId)
-
-      for (const wait of waitsToResolve) {
-        // Clean up timeout and abort signal
-        if (wait.timeoutId) {
-          clearTimeout(wait.timeoutId)
-        }
-        if (wait.signal && wait.abortHandler) {
-          wait.signal.removeEventListener('abort', wait.abortHandler)
-        }
-        wait.resolve(result)
-      }
+    this.#jobStatusListener = async (event) => {
+      this.#waits.hint(event.jobId)
     }
 
     this.#database.on('job-status-changed', this.#jobStatusListener)
   }
 
   /**
-   * Remove a specific wait request from the pending waits.
-   *
-   * @param jobId - The job ID
-   * @param resolve - The resolve function to remove
-   */
-  #removeJobWait(jobId: string, resolve: (result: JobResult | null) => void) {
-    const pendingWaits = this.#pendingJobWaits.get(jobId)
-    if (!pendingWaits) {
-      return
-    }
-
-    // Find and remove the specific wait request
-    for (const wait of pendingWaits) {
-      if (wait.resolve === resolve) {
-        if (wait.timeoutId) {
-          clearTimeout(wait.timeoutId)
-        }
-        if (wait.signal && wait.abortHandler) {
-          wait.signal.removeEventListener('abort', wait.abortHandler)
-        }
-        pendingWaits.delete(wait)
-        break
-      }
-    }
-
-    // Clean up empty sets
-    if (pendingWaits.size === 0) {
-      this.#pendingJobWaits.delete(jobId)
-    }
-  }
-
-  /**
    * Execute a job by finding its action and queuing it with the appropriate ActionManager.
    *
    * @param job - The job to execute
+   * @returns Actual local settlement (queued, running and finalizing work). Never rejects.
    */
-  #executeJob(job: Job) {
+  #executeJob(job: Job, token: FetchToken): Promise<void> {
+    // Cancelled while this claim's reply was pending: suppress only, never write again.
+    const suppressed = this.#cancellation.suppressClaim(job.id, token)
+    if (suppressed) {
+      this.#logger.debug({ jobId: job.id }, `[Duron] Cancelled job ${job.id} not dispatched`)
+      return suppressed
+    }
+
     if (!this.#actions) {
-      return
+      return Promise.resolve()
+    }
+    if (!this.#lifecycle.accepting) {
+      // Claimed, but stop began before dispatch: no handler starts, return it to the queue.
+      return this.#database.releaseJob({ jobId: job.id }).then(
+        () => undefined,
+        (error: unknown) => {
+          this.#logger.warn({ error, jobId: job.id }, `[Duron] Could not release job ${job.id}`)
+        },
+      )
     }
 
     const action = Object.values(this.#actions).find((a) => a.name === job.actionName)
@@ -1323,10 +1311,17 @@ export class Client<
         { jobId: job.id, actionName: job.actionName },
         `[Duron] Action not found for job ${job.id}`,
       )
-      this.#database.failJob({ jobId: job.id, error }).catch((dbError) => {
-        this.#logger.error({ error: dbError, jobId: job.id }, `[Duron] Error failing job ${job.id}`)
-      })
-      return
+      return this.#lifecycle
+        .run(() => this.#database.failJob({ jobId: job.id, error }))
+        .then(
+          () => undefined,
+          (dbError: unknown) => {
+            this.#logger.error(
+              { error: dbError, jobId: job.id },
+              `[Duron] Error failing job ${job.id}`,
+            )
+          },
+        )
     }
 
     // Get or create ActionManager for this action
@@ -1336,21 +1331,75 @@ export class Client<
         action,
         database: this.#database,
         tracer: this.#tracer,
+        tracerProvider: this.#tracerProvider,
         variables: this.#variables,
         logger: this.#logger,
         concurrencyLimit: this.#options.actionConcurrencyLimit,
+        cancellation: this.#cancellation,
       })
       this.#actionManagers.set(action.name, actionManager)
     }
 
-    // Queue job execution
-    actionManager.push(job).catch((err) => {
+    // Queue job execution; fastq may start the worker synchronously inside push.
+    this.#cancellation.markQueued(job.id)
+    const queued = actionManager.push(job)
+    queued.done.catch((err) => {
       // Only log unexpected errors (not cancellation/timeout which are handled elsewhere)
       this.#logger.error(
         { err, jobId: job.id, actionName: action.name },
         `[Duron] Error executing job ${job.id} for action ${action.name}`,
       )
     })
+    return queued.settled
+  }
+
+  /**
+   * Issue one Adapter.fetch, bound to its own token from immediately before the call until its
+   * returned jobs were dispatched or dropped (or the call rejected).
+   */
+  async #claim(batch: number): Promise<ClaimedBatch> {
+    const token = this.#cancellation.issueFetch()
+    let jobs: Job[]
+    try {
+      jobs = await this.#database.fetch({ batch })
+    } catch (error) {
+      this.#cancellation.releaseFetch(token)
+      throw error
+    }
+    return {
+      jobs,
+      dispatch: (job) => this.#hold(job.id, () => this.#executeJob(job, token)),
+      release: () => this.#cancellation.releaseFetch(token),
+    }
+  }
+
+  /** Count `jobId` as held locally from dispatch until its actual local settlement. */
+  #hold(jobId: string, dispatch: () => Promise<void>): Promise<void> {
+    this.#held.set(jobId, (this.#held.get(jobId) ?? 0) + 1)
+    const release = () => {
+      const count = (this.#held.get(jobId) ?? 1) - 1
+      if (count > 0) this.#held.set(jobId, count)
+      else this.#held.delete(jobId)
+    }
+    let settlement: Promise<void>
+    try {
+      settlement = dispatch()
+    } catch (error) {
+      release()
+      throw error
+    }
+    return settlement.finally(release)
+  }
+
+  /**
+   * The job ids recovery must leave alone: every job this Client holds locally (claimed,
+   * queued, running or finalizing, including a timed-out handler that still runs). Recovery
+   * rescues this Client's other own active jobs. `null` (skip the own id entirely) while a
+   * Client claim's reply is pending, because its jobs are not dispatched yet. Worker discovery
+   * runs recovery and claims one after the other, so its recoveries always get the list.
+   */
+  #heldJobIds(): string[] | null {
+    return this.#cancellation.claimPending ? null : [...this.#held.keys()]
   }
 
   /**
@@ -1358,71 +1407,45 @@ export class Client<
    * to avoid overlapping calls if a heartbeat is slow.
    */
   #scheduleHeartbeat() {
-    if (this.#stopped) {
+    if (!this.#lifecycle.accepting) {
       return
     }
 
-    this.#heartbeatTimer = setTimeout(async () => {
-      if (this.#stopped) {
-        return
-      }
-      try {
-        await this.#database.heartbeat()
-      } catch {
-        // Heartbeat failure is non-fatal — recovery will detect staleness
-      }
-      this.#scheduleHeartbeat()
+    this.#heartbeatDueAt = performance.now() + this.#options.heartbeatInterval
+    this.#heartbeatTimer = setTimeout(() => {
+      if (!this.#lifecycle.accepting) return
+      // A root context: each beat schedules the next, so they must not link into a chain.
+      void this.#lifecycle
+        .run(
+          async () => {
+            try {
+              await this.#database.heartbeat()
+            } catch (error) {
+              this.#logger.error({ error }, '[Duron] Periodic heartbeat failed')
+            }
+            this.#scheduleHeartbeat()
+          },
+          { root: true },
+        )
+        .catch((error: unknown) => {
+          this.#logger.error({ error }, '[Duron] Heartbeat callback failed')
+        })
     }, this.#options.heartbeatInterval)
   }
 
   /**
-   * Start the pull loop for periodically fetching jobs.
-   * Only starts if not already running.
-   */
-  #startPullLoop() {
-    if (this.#pullInterval) {
-      return
-    }
-
-    const pull = async () => {
-      if (this.#stopped) {
-        return
-      }
-
-      try {
-        await this.fetch({
-          batchSize: this.#options.batchSize,
-        })
-      } catch (error) {
-        this.#logger.error({ error }, '[Duron] [PullLoop] Error in pull loop')
-      }
-
-      if (!this.#stopped) {
-        this.#pullInterval = setTimeout(pull, this.#options.pullInterval)
-      }
-    }
-
-    // Start immediately
-    pull()
-  }
-
-  /**
    * Setup the push listener for database notifications.
-   * Listens for 'job-available' events and fetches jobs when notified.
+   * Each 'job-available' hint adds one job of demand to worker discovery.
    */
   #setupPushListener() {
-    if (this.#pushListenerSetup) {
+    if (this.#pushListenerSetup || !this.#lifecycle.accepting) {
       return
     }
 
     this.#pushListenerSetup = true
 
     this.#pushListener = () => {
-      this.fetch({
-        batchSize: 1,
-      }).catch((error) => {
-        this.#logger.error({ error }, '[Duron] [PushListener] Error fetching job')
-      })
+      this.#discovery?.request('hint')
     }
 
     this.#database.on('job-available', this.#pushListener)

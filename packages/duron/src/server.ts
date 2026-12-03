@@ -318,14 +318,20 @@ export function createServer<P extends string>({ client, prefix, login }: Create
             }
           }
 
-          const { payload } = await jwtVerify(token, secretKey!).catch(() => {
-            return {
-              payload: null,
-            }
-          })
+          const { payload } = await jwtVerify(token, secretKey!, { algorithms: ['HS256'] }).catch(
+            () => {
+              return {
+                payload: null,
+              }
+            },
+          )
+
+          // Only access tokens authorize requests. A refresh token is accepted only by /refresh.
+          const isAccessToken =
+            payload?.['type'] === 'access' && typeof payload['email'] === 'string'
 
           return {
-            user: payload,
+            user: isAccessToken ? payload : null,
           }
         }
 
@@ -802,7 +808,9 @@ export function createServer<P extends string>({ client, prefix, login }: Create
 
         try {
           // Verify refresh token
-          const { payload } = await jwtVerify(providedRefreshToken, secretKey)
+          const { payload } = await jwtVerify(providedRefreshToken, secretKey, {
+            algorithms: ['HS256'],
+          })
 
           // Type assertion for JWT payload
           interface RefreshTokenPayload {
@@ -816,7 +824,7 @@ export function createServer<P extends string>({ client, prefix, login }: Create
             throw new UnauthorizedError('Invalid token type')
           }
 
-          if (!typedPayload.email) {
+          if (typeof typedPayload.email !== 'string' || !typedPayload.email) {
             throw new UnauthorizedError('Invalid token payload')
           }
 

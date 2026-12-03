@@ -1,6 +1,6 @@
 'use client'
 
-import type { Column, Table } from '@tanstack/react-table'
+import type { Column, RowData, Table } from '@tanstack/react-table'
 import { Check, Filter, MoreVertical, X } from 'lucide-react'
 import * as React from 'react'
 
@@ -18,19 +18,20 @@ import {
 } from '@/components/ui/command'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import type { DataTableFeatures } from '@/lib/data-table-features'
 import { cn } from '@/lib/utils'
 
-interface DataTableToolbarProps<TData> extends React.ComponentProps<'div'> {
-  table: Table<TData>
+interface DataTableToolbarProps<TData extends RowData> extends React.ComponentProps<'div'> {
+  table: Table<DataTableFeatures, TData>
 }
 
-export function DataTableToolbar<TData>({
+export function DataTableToolbar<TData extends RowData>({
   table,
   children,
   className,
   ...props
 }: DataTableToolbarProps<TData>) {
-  const isFiltered = table.getState().columnFilters.length > 0
+  const isFiltered = table.store.state.columnFilters.length > 0
   const [filtersModalOpen, setFiltersModalOpen] = React.useState(false)
   const [optionsModalOpen, setOptionsModalOpen] = React.useState(false)
 
@@ -121,7 +122,7 @@ export function DataTableToolbar<TData>({
           Filters
           {isFiltered && (
             <span className="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-primary text-primary-foreground text-xs">
-              {table.getState().columnFilters.length}
+              {table.store.state.columnFilters.length}
             </span>
           )}
         </Button>
@@ -154,11 +155,13 @@ export function DataTableToolbar<TData>({
     </>
   )
 }
-interface DataTableToolbarFilterProps<TData> {
-  column: Column<TData>
+interface DataTableToolbarFilterProps<TData extends RowData> {
+  column: Column<DataTableFeatures, TData>
 }
 
-function DataTableToolbarFilter<TData>({ column }: DataTableToolbarFilterProps<TData>) {
+function DataTableToolbarFilter<TData extends RowData>({
+  column,
+}: DataTableToolbarFilterProps<TData>) {
   {
     const columnMeta = column.columnDef.meta
 

@@ -3,6 +3,7 @@ import { createRootRoute, HeadContent, Outlet, Scripts } from '@tanstack/react-r
 import { RootProvider } from 'fumadocs-ui/provider/tanstack'
 import type * as React from 'react'
 
+import { GlobalNotFound } from '@/components/not-found'
 import SearchDialog from '@/components/search'
 import appCss from '@/styles/app.css?url'
 
@@ -26,6 +27,7 @@ export const Route = createRootRoute({
     ],
   }),
   component: RootComponent,
+  notFoundComponent: GlobalNotFound,
 })
 
 function RootComponent() {

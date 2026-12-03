@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import {
   type Context,
   context,
@@ -6,6 +8,7 @@ import {
   type SpanOptions,
   SpanStatusCode,
   type Tracer,
+  type TracerProvider,
   trace,
 } from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
@@ -22,7 +25,7 @@ import {
   type StepOptionsInput,
   StepOptionsSchema,
 } from './action.js'
-import type { Adapter, CreateOrRecoverJobStepResult } from './adapters/adapter.js'
+import type { Adapter, CreateOrRecoverJobStepResult, StepFinalization } from './adapters/adapter.js'
 import {
   STEP_STATUS_CANCELLED,
   STEP_STATUS_COMPLETED,
@@ -40,6 +43,7 @@ import {
   serializeError,
   UnhandledChildStepsError,
 } from './errors.js'
+import { type Lifecycle, lifecycleFor } from './lifecycle.js'
 import { validateSchema } from './standard-schema.js'
 
 /**
@@ -77,15 +81,41 @@ function injectParentSpan(ctx: Context, parentSpan: Span | null): Context {
 }
 
 /**
+ * The Duron ids of the job or step that a telemetry context belongs to.
+ * Duron passes them from its own state. It does not read them back from the
+ * span, because `span.attributes` is not part of the OpenTelemetry API and
+ * an application can use any API-compliant tracer provider.
+ */
+interface TelemetryIds {
+  jobId: string
+  stepId?: string
+}
+
+/**
+ * The `duron.job.id` / `duron.step.id` attributes that handler spans inherit,
+ * merged under the caller's attributes (the caller's values win).
+ */
+function withDuronIds(ids: TelemetryIds, options: SpanOptions | undefined): SpanOptions {
+  return {
+    ...options,
+    attributes: {
+      'duron.job.id': ids.jobId,
+      ...(ids.stepId ? { 'duron.step.id': ids.stepId } : {}),
+      ...options?.attributes,
+    },
+  }
+}
+
+/**
  * Create a context-aware tracer wrapper that automatically injects the parent span.
  * This ensures spans created by external libraries (like AI SDK) are properly linked
  * to the current job/step trace hierarchy.
  */
-function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Tracer {
-  // Extract duron.job.id and duron.step.id from parent span attributes for propagation
-  const parentJobId = parentSpan ? (parentSpan as any).attributes?.['duron.job.id'] : undefined
-  const parentStepId = parentSpan ? (parentSpan as any).attributes?.['duron.step.id'] : undefined
-
+function createContextAwareTracer(
+  tracer: Tracer,
+  parentSpan: Span | null,
+  ids: TelemetryIds,
+): Tracer {
   return {
     startSpan(name: string, options?: SpanOptions, ctx?: Context): Span {
       // Always inject our parent span into the context, regardless of what context is passed.
@@ -95,12 +125,7 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
       const baseContext = ctx ?? context.active()
       const effectiveContext = injectParentSpan(baseContext, parentSpan)
       // Propagate duron.job.id and duron.step.id so spans can be queried by job
-      const attributes = {
-        ...(parentJobId ? { 'duron.job.id': parentJobId } : {}),
-        ...(parentStepId ? { 'duron.step.id': parentStepId } : {}),
-        ...options?.attributes,
-      }
-      return tracer.startSpan(name, { ...options, attributes }, effectiveContext)
+      return tracer.startSpan(name, withDuronIds(ids, options), effectiveContext)
     },
     // startActiveSpan has multiple overloads, we need to handle them all
     startActiveSpan<F extends (span: Span) => unknown>(
@@ -131,7 +156,7 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
       const baseContext = ctx ?? context.active()
       const effectiveContext = injectParentSpan(baseContext, parentSpan)
 
-      return tracer.startActiveSpan(name, options ?? {}, effectiveContext, callback)
+      return tracer.startActiveSpan(name, withDuronIds(ids, options), effectiveContext, callback)
     },
   } as Tracer
 }
@@ -139,29 +164,29 @@ function createContextAwareTracer(tracer: Tracer, parentSpan: Span | null): Trac
 /**
  * Create a TelemetryContext that wraps an OTel span.
  */
-function createTelemetryContext(span: Span | null, tracer: Tracer): TelemetryContext {
-  // Extract duron.job.id and duron.step.id from parent span attributes for propagation
-  const parentJobId = span ? (span as any).attributes?.['duron.job.id'] : undefined
-  const parentStepId = span ? (span as any).attributes?.['duron.step.id'] : undefined
-
+function createTelemetryContext(
+  span: Span | null,
+  tracer: Tracer,
+  getTracer: (name: string) => Tracer,
+  ids: TelemetryIds,
+): TelemetryContext {
   return {
     getActiveSpan(): Span | undefined {
       return span ?? undefined
     },
-    getTracer(_name: string): Tracer {
-      // Return a context-aware tracer that automatically links spans to the current trace
-      return createContextAwareTracer(tracer, span)
+    getTracer(name: string): Tracer {
+      // The application's tracer `name`, context-aware: its spans join the current trace
+      return createContextAwareTracer(getTracer(name), span, ids)
     },
     startSpan(name: string, options?: { attributes?: Record<string, any> }): Span {
       // Create a child span linked to the current span (job or step)
-      // Propagate duron.job.id and duron.step.id from parent so spans can be queried by job
-      const attributes = {
-        ...(parentJobId ? { 'duron.job.id': parentJobId } : {}),
-        ...(parentStepId ? { 'duron.step.id': parentStepId } : {}),
-        ...options?.attributes,
-      }
+      // Propagate duron.job.id and duron.step.id so spans can be queried by job
       const parentContext = span ? trace.setSpan(context.active(), span) : context.active()
-      return tracer.startSpan(name, { attributes }, parentContext)
+      return tracer.startSpan(
+        name,
+        withDuronIds(ids, { attributes: options?.attributes }),
+        parentContext,
+      )
     },
     recordMetric(name: string, value: number, attributes?: Record<string, any>): void {
       if (span) {
@@ -184,6 +209,14 @@ export interface TaskStep {
   abortSignal: AbortSignal
   parentStepId: string | null
   parallel: boolean
+  /** Called when the queue's worker starts this task (it may wait for a free slot first). */
+  onStart?: () => void
+}
+
+/** A queued step task with the async context of the code that pushed it. */
+interface QueuedTask {
+  task: TaskStep
+  pusher: <R>(fn: () => R) => R
 }
 
 /**
@@ -290,6 +323,8 @@ export interface StepManagerOptions {
   actionName: string
   adapter: Adapter
   tracer: Tracer
+  /** The application's provider: `TelemetryContext.getTracer(name)` gets its tracer `name`. */
+  tracerProvider?: TracerProvider
   logger: Logger
   concurrencyLimit: number
 }
@@ -302,8 +337,10 @@ export class StepManager {
   #jobId: string
   #actionName: string
   #stepStore: StepStore
+  #lifecycle: Lifecycle
   #tracer: Tracer
-  #queue: fastq.queueAsPromised<TaskStep, any>
+  #getTracer: (name: string) => Tracer
+  #queue: fastq.queueAsPromised<QueuedTask, any>
   #logger: Logger
   // each step name should be executed only once per parent (name + parentStepId)
   #historySteps = new Set<string>()
@@ -311,6 +348,11 @@ export class StepManager {
   #stepSpans = new Map<string, Span>()
   // Store the job span for creating step spans
   #jobSpan!: Span
+  #releasing = false
+  // Final step statuses that a release skipped (see `release` and `takeSkipped`)
+  #skipped: StepFinalization[] = []
+  // Raw step callbacks that have not settled (an abort can settle their step first)
+  #callbacks = new Set<Promise<unknown>>()
   // Factory function to create run functions with the correct parent step ID and abort signal
   #runFnFactory:
     | ((parentStepId: string | null, abortSignal: AbortSignal) => StepHandlerContext['run'])
@@ -330,23 +372,80 @@ export class StepManager {
     this.#actionName = options.actionName
     this.#logger = options.logger
     this.#tracer = options.tracer
+    const provider = options.tracerProvider
+    this.#getTracer = provider ? (name) => provider.getTracer(name) : () => options.tracer
     this.#stepStore = new StepStore(options.adapter)
-    this.#queue = fastq.promise(async (task: TaskStep) => {
-      // Create composite key: name + parentStepId (allows same name under different parents)
-      const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
-      if (this.#historySteps.has(stepKey)) {
-        throw new StepAlreadyExecutedError(task.name, this.#jobId, this.#actionName)
-      }
-      this.#historySteps.add(stepKey)
-      return this.#executeStep(
+    this.#lifecycle = lifecycleFor(options.adapter)
+    // fastq starts a queued task from the settlement of the task that finished, in that task's
+    // async context. Run each task in the context of the code that pushed it instead, so a
+    // queued step never inherits a sibling step's callback context (which would let its
+    // stop() exclude that sibling from the drain).
+    this.#queue = fastq.promise(
+      ({ task, pusher }: QueuedTask) => pusher(() => this.#runTask(task)),
+      options.concurrencyLimit,
+    )
+  }
+
+  async #runTask(task: TaskStep): Promise<any> {
+    task.onStart?.()
+    // Create composite key: name + parentStepId (allows same name under different parents)
+    const stepKey = `${task.parentStepId ?? 'root'}:${task.name}`
+    if (this.#historySteps.has(stepKey)) {
+      throw new StepAlreadyExecutedError(task.name, this.#jobId, this.#actionName)
+    }
+    this.#historySteps.add(stepKey)
+    return this.#lifecycle.run(() =>
+      this.#executeStep(
         task.name,
         task.cb,
         task.options,
         task.abortSignal,
         task.parentStepId,
         task.parallel,
+      ),
+    )
+  }
+
+  /**
+   * The job is being released to the queue (graceful stop): steps that end from now on keep
+   * their stored status (`active`, as recovery keeps them), so a new run of the job runs them
+   * again instead of failing on a step stored as cancelled or failed. Their final statuses are
+   * kept for `takeSkipped`.
+   */
+  release(): void {
+    this.#releasing = true
+  }
+
+  /**
+   * The released job ends anyway (its handler resolved, or it fails): the final statuses
+   * (cancelled or failed) that `release` skipped, to write with the job's completion or
+   * failure (`steps` of `completeJob`/`failJob`), so the finished job keeps no active step and
+   * a job that is not ended keeps its steps unchanged. Empties the list.
+   */
+  takeSkipped(): StepFinalization[] {
+    return this.#skipped.splice(0)
+  }
+
+  /**
+   * Resolves once no step callback of this job runs (`'settled'`), or once one is excluded
+   * from the drain because it awaits `stop()` (`'excluded'`). An aborted step settles before
+   * its callback when the callback ignores the abort: a released job must not run again
+   * elsewhere while that callback still runs here. Never rejects.
+   */
+  async callbacksSettled(): Promise<'settled' | 'excluded'> {
+    while (this.#callbacks.size > 0) {
+      const outcomes = [...this.#callbacks].map((callback) =>
+        this.#lifecycle.settledOrExcluded(callback),
       )
-    }, options.concurrencyLimit)
+      const excluded = new Promise<'excluded'>((resolve) => {
+        for (const outcome of outcomes) {
+          void outcome.then((value) => value === 'excluded' && resolve('excluded'))
+        }
+      })
+      const settled = Promise.all(outcomes).then(() => 'settled' as const)
+      if ((await Promise.race([excluded, settled])) === 'excluded') return 'excluded'
+    }
+    return 'settled'
   }
 
   /**
@@ -395,7 +494,9 @@ export class StepManager {
     abortSignal: AbortSignal,
     logger: Logger,
   ): Promise<ActionHandlerContext<TInput, TVariables>> {
-    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer)
+    const telemetryContext = createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
+      jobId: job.id,
+    })
     return ActionContext.create(this, job, action, variables, abortSignal, logger, telemetryContext)
   }
 
@@ -405,10 +506,15 @@ export class StepManager {
   createStepTelemetryContext(stepId: string): TelemetryContext {
     const stepSpan = this.#stepSpans.get(stepId)
     if (stepSpan) {
-      return createTelemetryContext(stepSpan, this.#tracer)
+      return createTelemetryContext(stepSpan, this.#tracer, this.#getTracer, {
+        jobId: this.#jobId,
+        stepId,
+      })
     }
     // Fallback to job span if step span not found
-    return createTelemetryContext(this.#jobSpan, this.#tracer)
+    return createTelemetryContext(this.#jobSpan, this.#tracer, this.#getTracer, {
+      jobId: this.#jobId,
+    })
   }
 
   /**
@@ -433,7 +539,7 @@ export class StepManager {
         '[StepManager] Potential starvation: child step queued while all concurrency slots are occupied by parent steps. Consider increasing steps.concurrency.',
       )
     }
-    return this.#queue.push(task)
+    return this.#queue.push({ task, pusher: AsyncLocalStorage.snapshot() })
   }
 
   /**
@@ -441,7 +547,8 @@ export class StepManager {
    * Should be called when the job completes or is cancelled.
    */
   async drain(): Promise<void> {
-    await this.#queue.drain()
+    // fastq's `drain` is the hook called when the queue empties; `drained()` waits for it.
+    await this.#queue.drained()
   }
 
   /**
@@ -586,8 +693,15 @@ export class StepManager {
       interface TrackedChildStep {
         promise: Promise<any>
         settled: boolean
+        /** Its queue worker started. A child still queued is never waited for: it starts
+         * only after this parent frees a slot, sees the abort and creates no row. */
+        started: boolean
       }
       const childSteps: TrackedChildStep[] = []
+      // Children whose queue worker started. Waiting for a still-queued child could
+      // deadlock: this parent may hold the slot that child needs (low steps.concurrency).
+      const startedChildren = (children: TrackedChildStep[]) =>
+        children.filter((child) => child.started).map((child) => child.promise)
 
       // Create abort controller for child steps (used when parent returns with pending children)
       const childAbortController = new AbortController()
@@ -614,6 +728,11 @@ export class StepManager {
             ...childOptions,
           })
 
+          const trackedChild: TrackedChildStep = {
+            promise: Promise.resolve(),
+            settled: false,
+            started: false,
+          }
           // Push child step with this step as parent
           const childPromise = this.push({
             name: childName,
@@ -622,13 +741,13 @@ export class StepManager {
             abortSignal: childSignal, // Child uses composed signal
             parentStepId: step!.id, // This step is the parent
             parallel: parsedChildOptions.parallel, // Pass parallel option
+            onStart: () => {
+              trackedChild.started = true
+            },
           })
 
           // Track the child promise
-          const trackedChild: TrackedChildStep = {
-            promise: childPromise,
-            settled: false,
-          }
+          trackedChild.promise = childPromise
           childSteps.push(trackedChild)
 
           // Mark as settled when done (success or failure)
@@ -657,16 +776,42 @@ export class StepManager {
         const spanContext = currentStepSpan
           ? trace.setSpan(context.active(), currentStepSpan)
           : context.active()
-        const callbackPromise = context.with(spanContext, () => cb(stepContext))
+        if (!this.#lifecycle.accepting) {
+          throw new ActionCancelError(this.#actionName, this.#jobId)
+        }
+        stepSignal.throwIfAborted()
+        const callbackPromise = this.#lifecycle.run(
+          () =>
+            context.with(spanContext, () => {
+              // Recheck at actual invocation, after the ledger's queued continuation.
+              if (!this.#lifecycle.accepting) {
+                throw new ActionCancelError(this.#actionName, this.#jobId)
+              }
+              stepSignal.throwIfAborted()
+              return cb(stepContext)
+            }),
+          // User code: a stop() it awaits is excluded from the drain (see Lifecycle.stop).
+          { userCode: true },
+        )
+        this.#callbacks.add(callbackPromise)
+        const untrack = () => this.#callbacks.delete(callbackPromise)
+        callbackPromise.then(untrack, untrack)
 
         let result: any = null
         let aborted = false
         let callbackError: Error | null = null
 
         await Promise.race([
-          abortPromise.promise.then(() => {
-            aborted = true
-          }),
+          // waitForAbort rejects with the abort reason: record the abort, then fall through
+          // to the abort branch below, which waits for the child steps before rethrowing.
+          abortPromise.promise.then(
+            () => {
+              aborted = true
+            },
+            () => {
+              aborted = true
+            },
+          ),
           callbackPromise
             .then((res) => {
               if (res !== undefined && res !== null) {
@@ -686,17 +831,17 @@ export class StepManager {
           if (childSteps.length > 0) {
             // Abort all children with the callback error as reason
             childAbortController.abort(callbackError)
-            // Wait for all children to settle
-            await Promise.allSettled(childSteps.map((c) => c.promise))
+            // Wait for the started children to settle
+            await Promise.allSettled(startedChildren(childSteps))
           }
           throw callbackError
         }
 
         // If aborted, wait for child steps to settle before propagating
         if (aborted) {
-          // Wait for all child steps to settle (they'll be aborted via signal propagation)
+          // Wait for the started child steps to settle (aborted via signal propagation)
           if (childSteps.length > 0) {
-            await Promise.allSettled(childSteps.map((c) => c.promise))
+            await Promise.allSettled(startedChildren(childSteps))
           }
           // Re-throw the abort reason
           throw stepSignal.reason
@@ -725,8 +870,8 @@ export class StepManager {
           })
           childAbortController.abort(unhandledError)
 
-          // Wait for all children to settle (they'll reject with cancellation)
-          await Promise.allSettled(unsettledChildren.map((c) => c.promise))
+          // Wait for the started children to settle (they'll reject with cancellation)
+          await Promise.allSettled(startedChildren(unsettledChildren))
 
           // Now throw the error
           throw unhandledError
@@ -842,11 +987,19 @@ export class StepManager {
           this.#stepSpans.delete(step.id)
         }
 
-        if (isCancelError(error)) {
-          await this.#stepStore.updateStatus(step.id, 'cancelled')
+        const stepId = step.id
+        if (this.#releasing) {
+          // Released job: the step keeps its stored status for the next run.
+          this.#skipped.push(
+            isCancelError(error)
+              ? { stepId, status: STEP_STATUS_CANCELLED }
+              : { stepId, status: STEP_STATUS_FAILED, error: serializeError(error) },
+          )
+        } else if (isCancelError(error)) {
+          await this.#stepStore.updateStatus(stepId, STEP_STATUS_CANCELLED)
         } else {
           await this.#stepStore.updateStatus(
-            step.id,
+            stepId,
             STEP_STATUS_FAILED,
             null,
             serializeError(error),

@@ -1,4 +1,5 @@
 import { openai } from '@ai-sdk/openai'
+import { OpenTelemetry } from '@ai-sdk/otel'
 import { context, trace } from '@opentelemetry/api'
 import { generateText } from 'ai'
 import { defineAction, NonRetriableError } from 'duron/index'
@@ -199,9 +200,10 @@ export const getWeather = defineAction<typeof variables>()({
           model: openai('gpt-4o-mini'),
           temperature: 1,
           abortSignal: stepCtx.signal,
-          experimental_telemetry: {
-            isEnabled: true,
-            tracer: stepCtx.telemetry.getTracer('ai'),
+          // AI SDK 7: OpenTelemetry spans come from @ai-sdk/otel. A per-call integration with the
+          // step's tracer keeps the AI spans under this Duron step.
+          telemetry: {
+            integrations: [new OpenTelemetry({ tracer: stepCtx.telemetry.getTracer('ai') })],
           },
         })
       },

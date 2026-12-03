@@ -10,7 +10,7 @@
   "arrowParens": "always",
   "endOfLine": "lf",
   "ignorePatterns": ["dist", "build", "node_modules", ".wrangler", "**/drizzle", "**/*.gen.ts"],
-  "experimentalSortImports": {
+  "sortImports": {
     "order": "asc",
     "groups": [
       ["side_effect"],

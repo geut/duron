@@ -1,4 +1,20 @@
-import { and, between, desc, eq, gt, gte, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { join } from 'node:path'
+
+import {
+  type SQL,
+  and,
+  between,
+  eq,
+  gt,
+  gte,
+  ilike,
+  inArray,
+  isNull,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm'
 import type { PgAsyncDatabase, PgColumn } from 'drizzle-orm/pg-core'
 import type { AnyRelations } from 'drizzle-orm/relations'
 
@@ -13,6 +29,8 @@ import {
   STEP_STATUS_COMPLETED,
   STEP_STATUS_FAILED,
 } from '../../constants.js'
+import { StopGateError, lifecycleFor } from '../../lifecycle.js'
+import { type WaitReadBudget, registerWaitReadExecutor } from '../../wait-read.js'
 import {
   Adapter,
   type ArchiveStats,
@@ -35,15 +53,25 @@ import {
   type GetJobsOptions,
   type GetJobsResult,
   type Job,
+  type JobSort,
   type JobStatusResult,
   type JobStep,
   type JobStepStatusResult,
   type PruneArchiveOptions,
   type RecoverJobsOptions,
+  type ReleaseJobOptions,
   type RetryJobOptions,
+  type StepFinalization,
   type TimeTravelJobOptions,
 } from '../adapter.js'
 
+import { JOB_COLUMNS, STEP_COLUMNS, columnNames, copiedColumns } from './columns.js'
+import { pruneLockKeyText } from './prune-key.js'
+import {
+  type PruneLockReplacement,
+  PruneScheduler,
+  type PruneSchedulerConfig,
+} from './prune-scheduler.js'
 import createSchema from './schema.js'
 
 export type Schema = ReturnType<typeof createSchema>
@@ -56,17 +84,151 @@ export type { Job, JobStep } from '../adapter.js'
 
 type DrizzleDatabase = PgAsyncDatabase<any, AnyRelations>
 
-export interface PruneSchedulerConfig {
-  olderThan: string | Date | number
-  intervalMs: number
-  batchSize?: number
-  maxBatches?: number
+/**
+ * A jsonb SQL value bound with `column`, so the driver's JSON encoding applies as
+ * in an insert of that column. `null` and `undefined` give SQL NULL.
+ */
+function jsonParam(value: unknown, column: PgColumn): SQL {
+  return value === null || value === undefined
+    ? sql`NULL::jsonb`
+    : sql`${sql.param(value, column)}::jsonb`
+}
+
+/**
+ * How long a claim waits for the claim lock (SQLSTATE 55P03 after it). A claim holds the lock
+ * for one claim statement and its COMMIT: a few ms, about 60 ms at a 50,000-job backlog. So
+ * 1 s covers a queue of more than 15 such claims ahead of it, while a holder that does not
+ * finish costs each waiting claim at most 1 s, well within the default 5 s stop budgets. The holder
+ * itself is ended by {@link CLAIM_IDLE_TIMEOUT}.
+ */
+const CLAIM_LOCK_TIMEOUT = '1s'
+const CLAIM_LOCK_TIMEOUT_MS = 1_000
+
+/**
+ * How long the claim transaction may stay idle between its statements before the server ends
+ * its session (`idle_in_transaction_session_timeout`, SQLSTATE 25P03). The claim rolls back,
+ * so nothing is claimed, and the claim lock is free again. Without it, a worker that stops
+ * between LOCK and COMMIT (process paused, VM suspended, network lost) keeps the lock until
+ * TCP keepalive ends its session (about 2 h by default), and every claim on the schema returns
+ * no jobs until then. The timer runs only while the server waits for the client's next
+ * statement, not while a statement runs or waits for a lock. A normal claim is idle only
+ * between its statements (after the idle SET, after LOCK and after the claim statement, plus
+ * any extra driver round trip), each well under 100 ms, so 5 s is
+ * never reached unless the client stalls for seconds (for example an event loop blocked by
+ * synchronous work in the same process). Such a claim fails with a connection error instead
+ * of claiming late. 5 s bounds a fleet-wide stall to the order of the default stop budgets.
+ */
+const CLAIM_IDLE_TIMEOUT = '5s'
+const CLAIM_IDLE_TIMEOUT_MS = 5_000
+// A lower session setting (an operator's) is kept for both timeouts: see _claimTimeouts.
+
+/**
+ * The scheduled-prune advisory key of `schema`, as SQL: `hashtextextended('duron:prune:' ||
+ * schema, 0)`, a bigint. One key per schema, so Duron schemas in one database, and application
+ * locks on other keys (such as the former constant 42), do not contend.
+ */
+export function pruneLockKey(schema: string): SQL {
+  return sql`hashtextextended(${pruneLockKeyText(schema)}, 0)`
+}
+
+/** The claim transaction's timeouts (`SET LOCAL` values). */
+interface ClaimTimeouts {
+  lock: string
+  /** `undefined`: the idle timeout is not set (PGlite). */
+  idle: string | undefined
+}
+
+/** The lower of a session setting in ms (`0` disables it) and Duron's bound. */
+function lowerTimeout(setting: unknown, boundMs: number, bound: string): string {
+  const ms = Number(setting)
+  return Number.isFinite(ms) && ms > 0 && ms < boundMs ? `${Math.floor(ms)}ms` : bound
+}
+
+/** Retries of a claim after a serialization failure (SQLSTATE 40001). */
+const CLAIM_CONFLICT_RETRIES = 5
+/** Backoff before retry n (1-based): a random 1..min(cap, base * 2^n) ms ("full jitter"). */
+const CLAIM_RETRY_BASE_MS = 5
+const CLAIM_RETRY_CAP_MS = 160
+
+function claimRetryDelay(retry: number): number {
+  const ceiling = Math.min(CLAIM_RETRY_CAP_MS, CLAIM_RETRY_BASE_MS * 2 ** retry)
+  return 1 + Math.floor(Math.random() * ceiling)
+}
+
+/** `error` or its first cause with SQLSTATE 40001 (serialization_failure), if any. */
+function serializationFailure(error: unknown): Error | undefined {
+  return sqlStateError(error, '40001')
+}
+
+/** The driver error with `code` in a (possibly wrapped) error chain. */
+function sqlStateError(error: unknown, code: string): Error | undefined {
+  const seen = new Set<unknown>()
+  let cause = error
+  while (cause instanceof Error && !seen.has(cause)) {
+    seen.add(cause)
+    if ('code' in cause && cause.code === code) return cause
+    cause = cause.cause
+  }
+  return undefined
+}
+
+export type { PruneLockReplacement, PruneSchedulerConfig }
+
+/**
+ * The schema that the built-in migrations create, and that records the applied migrations
+ * (`duron.migrations`).
+ */
+const MIGRATIONS_SCHEMA = 'duron'
+
+/** The migrations folder bundled with the package (`migrations/postgres`). */
+const BUNDLED_MIGRATIONS_FOLDER = join(
+  import.meta.dirname,
+  '..',
+  '..',
+  '..',
+  'migrations',
+  'postgres',
+)
+
+/** The start error for an adapter `schema` other than duron with the built-in migrations. */
+function customSchemaMigrationsMessage(schema: string): string {
+  return (
+    `Duron: the adapter schema is "${schema}", but Duron's built-in migrations only create the ` +
+    `default "duron" schema. Include Duron's tables in your own Drizzle schema with ` +
+    `createSchema('${schema}'), generate the migrations with drizzle-kit, and set ` +
+    'migrateOnStart: false. See ' +
+    'https://duron-docs.pages.dev/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema'
+  )
 }
 
 export interface AdapterOptions<Connection> {
   connection: Connection
+  /**
+   * The PostgreSQL schema of Duron's tables. The built-in migrations create only the `duron`
+   * schema: for another schema, include Duron's tables in your own Drizzle schema with
+   * `createSchema(schema)`, generate their migrations with drizzle-kit, and set
+   * `migrateOnStart: false` (or pass `migrationsFolder`). With the built-in migrations and
+   * another schema, `start()` fails before it changes the database.
+   *
+   * @default 'duron'
+   */
   schema?: string
+  /**
+   * Whether to apply the pending migrations when the adapter starts. The Client has an option
+   * of the same name: migrations run at start only when neither option is `false`.
+   *
+   * @default true
+   */
   migrateOnStart?: boolean
+  /**
+   * A folder of Drizzle migrations to apply at start instead of the bundled ones, for example
+   * migrations generated from `createSchema(schema)`. Its SQL is applied unchanged, and the
+   * applied migrations are recorded in `duron.migrations`: with another `schema`, this creates
+   * a `duron` schema that holds only the `migrations` table. The folder must create every table
+   * the adapter uses, in `schema`.
+   *
+   * @default the package's `migrations/postgres` folder
+   */
   migrationsFolder?: string
   pruneArchive?: PruneSchedulerConfig
 }
@@ -80,11 +242,23 @@ export abstract class PostgresBaseAdapter<
   protected tables: Schema
   protected schema: string = 'duron'
   protected migrateOnStart: boolean = true
+  /** The `migrationsFolder` option: migrations to apply instead of the bundled ones. */
+  protected migrationsFolder: string | undefined
 
-  // Scheduler state
-  private pruneTimer: ReturnType<typeof setInterval> | null = null
-  private pruneConfig: PruneSchedulerConfig | null = null
-  private lastPrunedAt: Date | null = null
+  /** The scheduled archive prune (see prune-scheduler.ts). */
+  private readonly pruneScheduler: PruneScheduler
+  private initialized = false
+  protected ownedClosed = false
+  private readonly claimRetryWakers = new Set<() => void>()
+  /** The claim transaction's timeouts, read once from the session settings (see _claim). */
+  private claimTimeouts: Promise<ClaimTimeouts> | null = null
+  private listenerObligations: Array<{ done: boolean }> = []
+  private readonly waitReadContext = new AsyncLocalStorage<{
+    db: DrizzleDatabase
+    budget: WaitReadBudget
+    prepare: (remaining: number) => Promise<void>
+    active: boolean
+  }>()
 
   // ============================================================================
   // Constructor
@@ -101,11 +275,29 @@ export abstract class PostgresBaseAdapter<
     this.connection = options.connection
     this.schema = options.schema ?? 'duron'
     this.migrateOnStart = options.migrateOnStart ?? true
-    this.pruneConfig = options.pruneArchive ?? null
+    this.migrationsFolder = options.migrationsFolder
+    this.pruneScheduler = new PruneScheduler(options.pruneArchive ?? null, {
+      lifecycle: lifecycleFor(this),
+      logger: () => this.logger,
+      acquire: () => this._acquirePruneLock(),
+      release: () => this._releasePruneLock(),
+      prune: (pruneOptions) => this._pruneArchive(pruneOptions),
+      close: () => this._closePruneLock(),
+      replacement: () => this._pruneLockReplacement(),
+      retire: (error) => this._retirePruning(error),
+      reset: () => this._resetPruneLock(),
+    })
 
     this.tables = createSchema(this.schema)
 
     this._initDb()
+    registerWaitReadExecutor(this, (budget, work) => this._executeWaitRead(budget, work))
+    lifecycleFor(this).onQuiesce(() => {
+      this.pruneScheduler.stop()
+      // Stop ends pending claim-retry delays at once; their claims then surface the conflict.
+      // Each waker deletes itself; deleting the current entry is safe during Set iteration.
+      for (const wake of this.claimRetryWakers) wake()
+    })
   }
 
   /**
@@ -113,9 +305,142 @@ export abstract class PostgresBaseAdapter<
    */
   protected abstract _initDb(): void
 
+  protected _assertSql(): void {
+    const waitRead = this.waitReadContext.getStore()
+    if (waitRead?.active) waitRead.budget.remaining(waitRead.budget.stage)
+    if (this.pruneScheduler.scheduledSqlRetired) {
+      throw new Error('Scheduled prune coordination is retired')
+    }
+    lifecycleFor(this).assertContinuation()
+    if (!this._canCleanup()) throw new StopGateError('sql unavailable')
+  }
+
+  /**
+   * Run `work` in a transaction of the adapter's database, with the SQL gates of
+   * `_assertSql` before BEGIN, at the start of the callback and after it: the driver owns
+   * COMMIT/ROLLBACK outside Drizzle's statement logger, so a callback that completes after
+   * the drain rejects here and rolls back instead of committing. Every built-in transaction
+   * uses it.
+   *
+   * A subclass that opens its own transactions must use `this._transaction()` too: a direct
+   * `this.db.transaction()` does not get these gates, so it can commit after stop drained the
+   * adapter. Nested `tx.transaction()` savepoints run inside the outer callback and are not
+   * gated separately.
+   */
+  protected _transaction<T>(
+    work: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<T>,
+    config?: Parameters<Database['transaction']>[1],
+  ): Promise<T> {
+    this._assertSql()
+    return this.db.transaction(async (tx) => {
+      this._assertSql()
+      const result = await work(tx)
+      this._assertSql()
+      return result
+    }, config) as Promise<T>
+  }
+
+  // Wait-only context; public reads and protected overrides remain real calls.
+  // PGLite/custom fallback gets continuation gates, not execution cancellation.
+  protected _executeWaitRead<T>(budget: WaitReadBudget, work: () => Promise<T>): Promise<T> {
+    return this._withWaitRead(this.db, budget, async () => undefined, work)
+  }
+
+  protected _waitReadsAreBuiltIn(): boolean {
+    return (
+      this.getJobStatus === Adapter.prototype.getJobStatus &&
+      this.getJobById === Adapter.prototype.getJobById &&
+      this._getJobStatus === PostgresBaseAdapter.prototype._getJobStatus &&
+      this._getJobById === PostgresBaseAdapter.prototype._getJobById
+    )
+  }
+
+  protected async _withWaitRead<T>(
+    db: DrizzleDatabase,
+    budget: WaitReadBudget,
+    prepare: (remaining: number) => Promise<void>,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const context = { db, budget, prepare, active: true }
+    try {
+      return await this.waitReadContext.run(context, work)
+    } finally {
+      // Never reuse a transaction from an inherited, already-settled async scope.
+      context.active = false
+    }
+  }
+
+  private async _waitLookupDb(stage: string): Promise<DrizzleDatabase> {
+    const context = this.waitReadContext.getStore()
+    if (!context?.active) return this.db
+    const remaining = context.budget.remaining(`${stage} setup`)
+    await context.prepare(remaining)
+    context.budget.remaining(stage)
+    this._assertSql()
+    return context.db
+  }
+
   // ============================================================================
   // Lifecycle Methods
   // ============================================================================
+
+  /**
+   * Run Duron's migrations (`migrate` gets a transaction to run them on) inside one
+   * transaction that first takes a transaction-level advisory lock keyed by the migrations
+   * schema `migrationsSchema` (`hashtextextended('duron:migrate:' || migrationsSchema, 0)`; the
+   * adapters always pass `duron`, so the key is `'duron:migrate:duron'`). Concurrent cold starts then
+   * migrate one at a time: each later one waits, then sees the migrations the first one
+   * applied (READ COMMITTED: every statement after the lock sees them) and applies nothing.
+   * The transaction sets READ COMMITTED explicitly: with a default isolation of REPEATABLE READ
+   * or SERIALIZABLE, its snapshot would be taken at the lock statement, before the wait, and a
+   * later migrator would apply every migration again. Without the lock, their
+   * `CREATE SCHEMA/TABLE IF NOT EXISTS` and migration DDL race and fail with duplicate-object
+   * errors. The lock is released at COMMIT or ROLLBACK.
+   */
+  protected async _migrateLocked(
+    migrationsSchema: string,
+    migrate: (tx: Parameters<Parameters<Database['transaction']>[0]>[0]) => Promise<unknown>,
+  ): Promise<void> {
+    await this._transaction(
+      async (tx) => {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`duron:migrate:${migrationsSchema}`}, 0))`,
+        )
+        await migrate(tx)
+      },
+      { isolationLevel: 'read committed' },
+    )
+  }
+
+  /**
+   * Apply the pending built-in migrations (or those of the `migrationsFolder` option), unless
+   * the adapter's or the Client's `migrateOnStart` option is `false`. `migrate` is the driver's
+   * Drizzle migrator. The migrations record themselves in `duron.migrations`, under the
+   * advisory lock of `duron` (see _migrateLocked).
+   *
+   * The built-in migrations create only the `duron` schema. With another `schema` and no
+   * `migrationsFolder`, this throws before any SQL runs, so the database is left unchanged.
+   */
+  protected async _migrateOnStart(
+    migrate: (
+      tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+      config: { migrationsFolder: string; migrationsTable: string; migrationsSchema: string },
+    ) => Promise<unknown>,
+  ): Promise<void> {
+    if (!this.migrateOnStart || !this.clientMigrateOnStart) return
+    if (this.migrationsFolder === undefined && this.schema !== MIGRATIONS_SCHEMA) {
+      throw new Error(customSchemaMigrationsMessage(this.schema))
+    }
+    const migrationsFolder = this.migrationsFolder ?? BUNDLED_MIGRATIONS_FOLDER
+    // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+    await this._migrateLocked(MIGRATIONS_SCHEMA, (tx) =>
+      migrate(tx, {
+        migrationsFolder,
+        migrationsTable: 'migrations',
+        migrationsSchema: MIGRATIONS_SCHEMA,
+      }),
+    )
+  }
 
   /**
    * Start the adapter.
@@ -124,6 +449,7 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected async _start() {
+    if (!lifecycleFor(this).accepting) return
     // Prune ancient client liveness rows (garbage collection for instances
     // that died long ago without a graceful release). The threshold is
     // deliberately generous — recovery uses its own much smaller threshold,
@@ -133,30 +459,113 @@ export abstract class PostgresBaseAdapter<
         DELETE FROM ${this.tables.clientsTable}
         WHERE last_seen_at < now() - interval '24 hours'
       `)
-    } catch {
-      // Table may not exist yet (before migration) — skip pruning
+    } catch (error) {
+      if (!(await this._isUninitializedLivenessAbsence(error))) throw error
     }
 
-    await this._listen(`job-status-changed`, (payload: string) => {
-      if (this.listenerCount('job-status-changed') > 0) {
+    if (!lifecycleFor(this).accepting) return
+    // Read the claim timeouts now, so the first claim does not wait for this read.
+    await this._claimTimeouts()
+
+    if (!lifecycleFor(this).accepting) return
+    await this._listenForEvents(`job-status-changed`, (payload: string) => {
+      if (lifecycleFor(this).accepting && this.listenerCount('job-status-changed') > 0) {
         const { jobId, status, clientId } = JSON.parse(payload)
         this.emit('job-status-changed', { jobId, status, clientId })
       }
     })
 
-    await this._listen(`job-available`, (payload: string) => {
-      if (this.listenerCount('job-available') > 0) {
+    if (!lifecycleFor(this).accepting) return
+    await this._listenForEvents(`job-available`, (payload: string) => {
+      if (lifecycleFor(this).accepting && this.listenerCount('job-available') > 0) {
         const { jobId } = JSON.parse(payload)
         this.emit('job-available', { jobId })
       }
     })
 
     // Start archive prune scheduler if configured
-    this._startScheduler()
+    if (!lifecycleFor(this).accepting) return
+    this.pruneScheduler.start()
+    this.initialized = true
+  }
+
+  protected _allowNotification(event: string, data: unknown): boolean {
+    if (lifecycleFor(this).ordinaryOpen) return true
+    this._reportNotificationFailure(
+      event,
+      data,
+      'lifecycle cutoff',
+      new Error('Notification omitted after lifecycle drain'),
+    )
+    return false
+  }
+
+  protected _reportNotificationFailure(
+    event: string,
+    data: unknown,
+    stage: 'preparation' | 'submission' | 'lifecycle cutoff',
+    err: unknown,
+  ): void {
+    const ids =
+      data !== null && typeof data === 'object'
+        ? (data as { jobId?: unknown; clientId?: unknown })
+        : undefined
+    this.logger?.error(
+      {
+        err,
+        backend: this.constructor.name,
+        event,
+        channel: `${this.schema}.${event}`,
+        stage,
+        jobId: typeof ids?.jobId === 'string' ? ids.jobId : undefined,
+        clientId: typeof ids?.clientId === 'string' ? ids.clientId : this.id,
+        mutationResult: 'unchanged',
+        delivery: 'unconfirmed',
+      },
+      stage === 'lifecycle cutoff'
+        ? 'Notification omitted: mutation result unchanged; delivery unconfirmed'
+        : 'Notification attempt failed: mutation result unchanged; delivery unconfirmed',
+    )
+  }
+
+  private async _listenForEvents(
+    event: string,
+    callback: (payload: string) => void,
+  ): Promise<void> {
+    const handle = await this._listen(event, callback)
+    this._registerListenerCleanup(event, async () => {
+      await handle.unlisten()
+    })
+  }
+
+  protected _registerListenerCleanup(event: string, cleanup: () => Promise<void>): void {
+    const obligation = lifecycleFor(this).obligation(
+      `listener ${event}`,
+      'database cleanup',
+      cleanup,
+      () => this._canCleanup(),
+    )
+    // A handle returned late after confirmed owned closure has no live SQL resource.
+    obligation.done = this.ownedClosed
+    this.listenerObligations.push(obligation)
+  }
+
+  protected override _canCleanup(): boolean {
+    return !this.ownedClosed && super._canCleanup()
+  }
+
+  protected override async _close(): Promise<void> {
+    this.ownedClosed = true
+    for (const obligation of this.listenerObligations) obligation.done = true
   }
 
   protected async _stop() {
-    this._stopScheduler()
+    this.pruneScheduler.stop()
+    // A constructed adapter without an identity could never register liveness.
+    if (this.id === undefined) return
+    if (!lifecycleFor(this).drained) {
+      throw new Error('Liveness release withheld because admitted work did not drain')
+    }
 
     // Release liveness record so other instances can recover this
     // instance's jobs immediately instead of waiting for staleness.
@@ -164,8 +573,41 @@ export abstract class PostgresBaseAdapter<
       await this.db
         .delete(this.tables.clientsTable)
         .where(eq(this.tables.clientsTable.client_id, this.id))
-    } catch {
-      // Table may not exist yet (before migration) — skip release
+    } catch (error) {
+      if (!(await this._isUninitializedLivenessAbsence(error))) throw error
+    }
+  }
+
+  // Before migration, a liveness statement fails with SQLSTATE 42P01 (undefined_table).
+  // The SQLSTATE plus a to_regclass probe of the clients table identify that case, not the
+  // message text, which follows the server's lc_messages locale. Any other missing relation
+  // (the probe finds the clients table) is rethrown.
+  private async _isUninitializedLivenessAbsence(error: unknown): Promise<boolean> {
+    if (this.initialized) return false
+    let cause = error
+    const seen = new Set<unknown>()
+    let undefinedTable: Error | undefined
+    while (cause instanceof Error && !seen.has(cause)) {
+      seen.add(cause)
+      if ('code' in cause && cause.code === '42P01') undefinedTable ??= cause
+      cause = cause.cause
+    }
+    if (!undefinedTable) return false
+    try {
+      const [row] = this._map(
+        await this.db.execute<{ missing: boolean }>(
+          sql`SELECT to_regclass(format('%I.%I', ${this.schema}::text, 'clients')) IS NULL AS missing`,
+        ),
+      )
+      return row?.missing === true
+    } catch (probeError) {
+      // The caller rethrows the original 42P01; the probe's own failure is only logged.
+      // Plain fields: pino serializes only `err` as an Error.
+      this.logger?.error(
+        { err: probeError, originalCode: '42P01', originalMessage: undefinedTable.message },
+        'Liveness table probe failed; rethrowing the original error',
+      )
+      return false
     }
   }
 
@@ -173,17 +615,13 @@ export abstract class PostgresBaseAdapter<
    * Renew this instance's liveness record (upsert).
    */
   protected async _heartbeat(): Promise<void> {
-    try {
-      await this.db
-        .insert(this.tables.clientsTable)
-        .values({ client_id: this.id, last_seen_at: new Date() })
-        .onConflictDoUpdate({
-          target: this.tables.clientsTable.client_id,
-          set: { last_seen_at: new Date() },
-        })
-    } catch {
-      // Table may not exist yet (before migration) — skip heartbeat
-    }
+    await this.db
+      .insert(this.tables.clientsTable)
+      .values({ client_id: this.id, last_seen_at: sql`now()` })
+      .onConflictDoUpdate({
+        target: this.tables.clientsTable.client_id,
+        set: { last_seen_at: sql`now()` },
+      })
   }
 
   // ============================================================================
@@ -191,67 +629,54 @@ export abstract class PostgresBaseAdapter<
   // ============================================================================
 
   /**
-   * Generate a consistent advisory lock key from the schema name.
+   * Scheduled pruning coordinates the adapters of one schema: its advisory key is derived
+   * from the schema name (see {@link pruneLockKey}).
    */
-  /**
-   * Returns a fixed advisory lock key for the prune scheduler.
-   * Uses a fixed key (42) since Duron is a single-schema system.
-   * Multiple schemas would each get their own lock via the schema-prefixed table names.
-   */
-  private _advisoryLockKey(): number {
-    return 42
-  }
-
-  /**
-   * Start the archive prune scheduler.
-   */
-  private _startScheduler(): void {
-    const config = this.pruneConfig
-    if (!config) return
-
-    const run = async () => {
-      try {
-        // Try to acquire advisory lock
-        const lockResult = await this.db.execute<{ pg_try_advisory_lock: boolean }>(
-          sql`SELECT pg_try_advisory_lock(${this._advisoryLockKey()})`,
-        )
-
-        if (!lockResult[0]?.pg_try_advisory_lock) {
-          this.logger?.debug('Another process holds the prune lock, skipping')
-          return
-        }
-
-        try {
-          this.logger?.info('Running scheduled archive prune')
-          const deleted = await this._pruneArchive({
-            olderThan: config.olderThan,
-            batchSize: config.batchSize,
-            maxBatches: config.maxBatches,
-          })
-          this.lastPrunedAt = new Date()
-          this.logger?.info({ deletedJobs: deleted }, 'Archive prune completed')
-        } finally {
-          await this.db.execute(sql`SELECT pg_advisory_unlock(${this._advisoryLockKey()})`)
-        }
-      } catch (error) {
-        this.logger?.error(error, 'Error in prune scheduler')
-      }
+  protected async _acquirePruneLock(): Promise<boolean> {
+    const result = await this.db.execute(
+      sql`SELECT pg_try_advisory_lock(${pruneLockKey(this.schema)}) AS acquired`,
+    )
+    const rows = this._map(result)
+    if (rows.length !== 1 || typeof rows[0]?.acquired !== 'boolean') {
+      throw new Error('Malformed scheduled prune acquisition result')
     }
-
-    // Run immediately on start, then on interval
-    run().catch((err) => this.logger?.error(err, 'Initial prune run failed'))
-    this.pruneTimer = setInterval(run, config.intervalMs)
+    return rows[0].acquired
   }
 
-  /**
-   * Stop the archive prune scheduler.
-   */
-  private _stopScheduler(): void {
-    if (this.pruneTimer) {
-      clearInterval(this.pruneTimer)
-      this.pruneTimer = null
+  protected async _releasePruneLock(): Promise<void> {
+    const result = await this.db.execute(
+      sql`SELECT pg_advisory_unlock(${pruneLockKey(this.schema)}) AS released`,
+    )
+    const rows = this._map(result)
+    if (rows.length !== 1 || rows[0]?.released !== true) {
+      throw new Error('False or malformed scheduled prune unlock result')
     }
   }
+
+  /** Retire scheduled pruning after a coordination fault (see PruneScheduler.retire). */
+  protected _retirePruning(error: unknown): void {
+    this.pruneScheduler.retire(error)
+  }
+
+  protected async _closePruneLock(): Promise<void> {
+    // PGLite has no isolated resource: its engine stays available until normal stop.
+  }
+
+  /**
+   * Whether coordination can start again with a new isolated lock after a retirement whose
+   * lock client closed successfully (see `PruneLockReplacement`). The loss of an established
+   * isolated lock session qualifies: the server released that session's advisory lock when it
+   * ended. A replacement lock that failed its bootstrap never requested the lock: it is
+   * retried after a backoff, except when its backend identity was not proven. A bootstrap
+   * failure of the first lock and uncertain or malformed coordination results keep the
+   * scheduler retired, and so does PGLite, which coordinates on its shared engine.
+   */
+  protected _pruneLockReplacement(): PruneLockReplacement {
+    return 'none'
+  }
+
+  /** Drop the closed isolated lock so the next acquisition builds a new one. */
+  protected _resetPruneLock(): void {}
 
   // ============================================================================
   // Job Methods
@@ -270,6 +695,7 @@ export abstract class PostgresBaseAdapter<
     checksum,
     concurrencyLimit,
     concurrencyStepLimit,
+    actionConcurrencyLimit,
     description,
   }: CreateJobOptions) {
     const [result] = await this.db
@@ -284,6 +710,7 @@ export abstract class PostgresBaseAdapter<
         timeout_ms: timeoutMs,
         concurrency_limit: concurrencyLimit,
         concurrency_step_limit: concurrencyStepLimit,
+        action_concurrency_limit: actionConcurrencyLimit ?? null,
       })
       .returning({ id: this.tables.jobsActiveTable.id })
 
@@ -295,17 +722,91 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
+   * Build the statement that copies an active job row into the archive with its
+   * terminal status. The copy is SQL-native so stored values stay exact: a round
+   * trip through JavaScript would cut timestamps to milliseconds and round jsonb
+   * numbers. `finished_at` and `updated_at` become the database time (`now()`, the
+   * transaction's start time, like the other timestamps); `output` and
+   * `error` are replaced only when given (`null` or `undefined` stores SQL NULL).
+   * Replacement values keep the driver's JSON encoding (see jsonParam).
+   * Callers must already hold the job row lock (see _cancelJob).
+   */
+  #archiveJobRow(
+    jobId: string,
+    status: typeof JOB_STATUS_COMPLETED | typeof JOB_STATUS_FAILED | typeof JOB_STATUS_CANCELLED,
+    replace: { output?: unknown; error?: unknown } = {},
+  ): SQL {
+    const archive = this.tables.jobsArchiveTable
+    return sql`
+      INSERT INTO ${archive} (${columnNames(JOB_COLUMNS)})
+      SELECT ${copiedColumns(JOB_COLUMNS, {
+        status: sql`${status}`,
+        ...('output' in replace ? { output: jsonParam(replace.output, archive.output) } : {}),
+        ...('error' in replace ? { error: jsonParam(replace.error, archive.error) } : {}),
+        finished_at: sql`now()`,
+        updated_at: sql`now()`,
+      })}
+      FROM ${this.tables.jobsActiveTable}
+      WHERE id = ${jobId}
+    `
+  }
+
+  /**
+   * Build the statement that copies the active steps matching `where` into the archive,
+   * with `job_finished_at` set to the database time (`now()`).
+   */
+  #archiveSteps(where: SQL): SQL {
+    return sql`
+      INSERT INTO ${this.tables.jobStepsArchiveTable} (
+        ${columnNames(STEP_COLUMNS)}, job_finished_at
+      )
+      SELECT ${copiedColumns(STEP_COLUMNS)}, now()
+      FROM ${this.tables.jobStepsActiveTable}
+      WHERE ${where}
+    `
+  }
+
+  /** `_completeJob` and `_failJob` write `options.steps` in their transaction. */
+  protected override get _finishesStepsWithJob(): boolean {
+    return true
+  }
+
+  /**
+   * Write the final statuses of active steps of a job (see `StepFinalization`), inside the
+   * transaction that ends the job. Callers must already hold the job row lock (job row
+   * before steps, as elsewhere). A step that is no longer active is not changed.
+   */
+  async #finalizeSteps(
+    tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+    jobId: string,
+    steps: StepFinalization[] | undefined,
+  ): Promise<void> {
+    const table = this.tables.jobStepsActiveTable
+    for (const { stepId, status, error } of steps ?? []) {
+      await tx
+        .update(table)
+        .set({
+          status,
+          ...(status === STEP_STATUS_FAILED ? { error } : {}),
+          finished_at: sql`now()`,
+          updated_at: sql`now()`,
+        })
+        .where(
+          and(eq(table.id, stepId), eq(table.job_id, jobId), eq(table.status, STEP_STATUS_ACTIVE)),
+        )
+    }
+  }
+
+  /**
    * Internal method to mark a job as completed.
    *
    * @returns Promise resolving to `true` if completed, `false` otherwise
    */
-  protected async _completeJob({ jobId, output }: CompleteJobOptions) {
-    return this.db.transaction(async (tx) => {
-      const finishedAt = new Date()
-
-      // 1. Check job exists and meets conditions before archiving
+  protected async _completeJob({ jobId, output, steps }: CompleteJobOptions) {
+    return this._transaction(async (tx) => {
+      // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -315,38 +816,22 @@ export abstract class PostgresBaseAdapter<
             gt(this.tables.jobsActiveTable.expires_at, sql`now()`),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
       }
 
-      // 2. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_COMPLETED,
-        output,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      // 2. Final statuses of active steps, in this transaction (after the job row lock)
+      await this.#finalizeSteps(tx, jobId, steps)
 
-      // 3. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, ${finishedAt.toISOString()}
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      // 3. Insert job into archive FIRST (required for FK constraints)
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_COMPLETED, { output }))
 
-      // 4. Delete job from active (cascade deletes steps)
+      // 4. Archive steps using INSERT ... SELECT (SQL-native, no JS round-trip)
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
+
+      // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
 
       return true
@@ -358,13 +843,11 @@ export abstract class PostgresBaseAdapter<
    *
    * @returns Promise resolving to `true` if failed, `false` otherwise
    */
-  protected async _failJob({ jobId, error }: FailJobOptions) {
-    return this.db.transaction(async (tx) => {
-      const finishedAt = new Date()
-
-      // 1. Check job exists before archiving
+  protected async _failJob({ jobId, error, steps }: FailJobOptions) {
+    return this._transaction(async (tx) => {
+      // 1. Lock the job row first (see _cancelJob), with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -373,38 +856,22 @@ export abstract class PostgresBaseAdapter<
             eq(this.tables.jobsActiveTable.client_id, this.id),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
       }
 
-      // 2. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_FAILED,
-        error,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      // 2. Final statuses of active steps, in this transaction (after the job row lock)
+      await this.#finalizeSteps(tx, jobId, steps)
 
-      // 3. Archive steps using INSERT ... SELECT
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, ${finishedAt.toISOString()}
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      // 3. Insert job into archive FIRST (required for FK constraints)
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_FAILED, { error }))
 
-      // 4. Delete job from active (cascade deletes steps)
+      // 4. Archive steps using INSERT ... SELECT
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
+
+      // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
 
       return true
@@ -414,15 +881,23 @@ export abstract class PostgresBaseAdapter<
   /**
    * Internal method to cancel a job.
    *
+   * Cancel, complete and fail lock the job row in a standalone first statement
+   * with their unchanged guards; step creation takes FOR KEY SHARE on the same
+   * row. Under READ COMMITTED the later statements then see every step committed
+   * before the lock. A creator that reaches the row after the lock waits; once the
+   * cancellation commits it gets `null` instead of a foreign key error (until a
+   * later restoration, such as time travel, re-inserts the job). A creator already
+   * holding the row makes the cancellation wait and its step is archived. A call
+   * that waited rechecks its guard on the latest row version using its frozen
+   * transaction `now()`.
+   *
    * @returns Promise resolving to `true` if cancelled, `false` otherwise
    */
   protected async _cancelJob({ jobId }: CancelJobOptions) {
-    return this.db.transaction(async (tx) => {
-      const finishedAt = new Date()
-
-      // 1. Check job exists before updating steps
+    return this._transaction(async (tx) => {
+      // 1. Lock the job row first, with the unchanged guard
       const [job] = await tx
-        .select()
+        .select({ id: this.tables.jobsActiveTable.id })
         .from(this.tables.jobsActiveTable)
         .where(
           and(
@@ -433,6 +908,7 @@ export abstract class PostgresBaseAdapter<
             ),
           ),
         )
+        .for('update')
 
       if (!job) {
         return false
@@ -443,41 +919,53 @@ export abstract class PostgresBaseAdapter<
         .update(this.tables.jobStepsActiveTable)
         .set({
           status: STEP_STATUS_CANCELLED,
-          finished_at: finishedAt,
-          updated_at: finishedAt,
+          finished_at: sql`now()`,
+          updated_at: sql`now()`,
         })
         .where(eq(this.tables.jobStepsActiveTable.job_id, jobId))
 
       // 3. Insert job into archive FIRST (required for FK constraints)
-      await tx.insert(this.tables.jobsArchiveTable).values({
-        ...job,
-        status: JOB_STATUS_CANCELLED,
-        finished_at: finishedAt,
-        updated_at: finishedAt,
-      })
+      await tx.execute(this.#archiveJobRow(jobId, JOB_STATUS_CANCELLED))
 
       // 4. Archive steps using INSERT ... SELECT
-      await tx.execute(sql`
-        INSERT INTO ${this.tables.jobStepsArchiveTable} (
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, job_finished_at
-        )
-        SELECT
-          id, job_id, parent_step_id, parallel, name, status, output, error,
-          started_at, finished_at, timeout_ms, expires_at, retries_limit,
-          retries_count, delayed_ms, history_failed_attempts, created_at,
-          updated_at, ${finishedAt.toISOString()}
-        FROM ${this.tables.jobStepsActiveTable}
-        WHERE job_id = ${jobId}
-      `)
+      await tx.execute(this.#archiveSteps(sql`job_id = ${jobId}`))
 
       // 5. Delete job from active (cascade deletes steps)
       await tx.delete(this.tables.jobsActiveTable).where(eq(this.tables.jobsActiveTable.id, jobId))
 
       return true
     })
+  }
+
+  /**
+   * Internal method to return an active job of this client id to the queue: the requeue of
+   * recovery (status `created`; start, expiry, finish, output and error cleared), with the
+   * owner cleared too. Its steps are kept, so a new run reuses completed steps and runs
+   * active ones again, as after recovery. An expired job is left for recovery, which archives
+   * it as failed. One statement: the row lock orders it with cancel, complete and fail.
+   *
+   * @returns Promise resolving to `true` if released, `false` otherwise
+   */
+  protected override async _releaseJob({ jobId }: ReleaseJobOptions): Promise<boolean> {
+    const rows = this._map(
+      await this.db.execute<{ id: string }>(sql`
+        UPDATE ${this.tables.jobsActiveTable} j
+        SET status = ${JOB_STATUS_CREATED},
+            started_at = NULL,
+            expires_at = NULL,
+            finished_at = NULL,
+            output = NULL,
+            error = NULL,
+            client_id = NULL,
+            updated_at = now()
+        WHERE j.id = ${jobId}
+          AND j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id = ${this.id}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+        RETURNING j.id
+      `),
+    )
+    return rows.length > 0
   }
 
   /**
@@ -501,7 +989,8 @@ export abstract class PostgresBaseAdapter<
           j.timeout_ms,
           j.created_at,
           j.concurrency_limit,
-          j.concurrency_step_limit
+          j.concurrency_step_limit,
+          j.action_concurrency_limit
         FROM ${this.tables.jobsArchiveTable} j
         WHERE j.id = ${jobId}
           AND j.status IN (${JOB_STATUS_COMPLETED}, ${JOB_STATUS_CANCELLED}, ${JOB_STATUS_FAILED})
@@ -532,7 +1021,8 @@ export abstract class PostgresBaseAdapter<
           status,
           timeout_ms,
           concurrency_limit,
-          concurrency_step_limit
+          concurrency_step_limit,
+          action_concurrency_limit
         )
         SELECT
           ls.action_name,
@@ -554,8 +1044,22 @@ export abstract class PostgresBaseAdapter<
             ),
             ls.concurrency_limit
           ),
-          ls.concurrency_step_limit
+          ls.concurrency_step_limit,
+          -- The action limit of the action's latest unexpired job (NULL is a value: no limit),
+          -- or the source's when the action has none
+          CASE
+            WHEN latest_action.found THEN latest_action.action_concurrency_limit
+            ELSE ls.action_concurrency_limit
+          END
         FROM locked_source ls
+        LEFT JOIN LATERAL (
+          SELECT true AS found, j.action_concurrency_limit
+          FROM ${this.tables.jobsActiveTable} j
+          WHERE j.action_name = ls.action_name
+            AND (j.expires_at IS NULL OR j.expires_at > now())
+          ORDER BY j.created_at DESC, j.id DESC
+          LIMIT 1
+        ) latest_action ON true
         WHERE NOT EXISTS (SELECT 1 FROM existing_retry)
         RETURNING id
       )
@@ -582,7 +1086,8 @@ export abstract class PostgresBaseAdapter<
    * 1. Validate job is in terminal state (completed/failed/cancelled)
    * 2. Find the target step and all its ancestors (using parent_step_id)
    * 3. Determine which steps to keep:
-   *    - Steps completed BEFORE the target step (by created_at)
+   *    - Steps completed BEFORE the target step (strictly earlier created_at; a step created
+   *      at the same timestamp as the target is not before it)
    *    - Branch siblings that are completed (independent)
    * 4. Delete steps that should not be kept
    * 5. Reset ancestor steps to active status (they need to re-run)
@@ -592,41 +1097,51 @@ export abstract class PostgresBaseAdapter<
    * @returns Promise resolving to `true` if time travel succeeded, `false` otherwise
    */
   protected async _timeTravelJob({ jobId, stepId }: TimeTravelJobOptions): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
-      // First, check if the job is in the archive and restore it if needed
-      const archivedJob = await tx
-        .select()
-        .from(this.tables.jobsArchiveTable)
+    // A failed validation rolls the whole transaction back, including the restore from the
+    // archive, so a `false` result never leaves a terminal job stranded in active storage.
+    const rejected = Symbol('time travel rejected')
+    try {
+      return await this._timeTravelJobInTransaction(jobId, stepId, rejected)
+    } catch (error) {
+      if (error === rejected) return false
+      throw error
+    }
+  }
+
+  private _timeTravelJobInTransaction(
+    jobId: string,
+    stepId: string,
+    rejected: symbol,
+  ): Promise<boolean> {
+    return this._transaction(async (tx) => {
+      // Lock the archived job first (a no-op when it is not archived): a concurrent prune
+      // cannot delete it between the job copy and the step copy below.
+      await tx.execute(sql`
+        SELECT 1 FROM ${this.tables.jobsArchiveTable} WHERE id = ${jobId} FOR UPDATE
+      `)
+      // If the job is archived, restore it and its steps to the active tables. The copy is
+      // SQL-native so timestamps keep their microseconds: the "created before the target" rule
+      // below compares created_at, and a millisecond round trip through Date would tie steps
+      // created in the same millisecond. Each statement is a no-op for a job that is not
+      // archived. ON CONFLICT DO NOTHING handles concurrent time travel of the same job.
+      await tx.execute(sql`
+        INSERT INTO ${this.tables.jobsActiveTable} (${columnNames(JOB_COLUMNS)})
+        SELECT ${copiedColumns(JOB_COLUMNS)}
+        FROM ${this.tables.jobsArchiveTable}
+        WHERE id = ${jobId}
+        ON CONFLICT DO NOTHING
+      `)
+      await tx.execute(sql`
+        INSERT INTO ${this.tables.jobStepsActiveTable} (${columnNames(STEP_COLUMNS)})
+        SELECT ${copiedColumns(STEP_COLUMNS)}
+        FROM ${this.tables.jobStepsArchiveTable}
+        WHERE job_id = ${jobId}
+        ON CONFLICT DO NOTHING
+      `)
+      // Delete the archived job and its steps (cascade via FK on steps)
+      await tx
+        .delete(this.tables.jobsArchiveTable)
         .where(eq(this.tables.jobsArchiveTable.id, jobId))
-        .limit(1)
-
-      if (archivedJob.length > 0) {
-        // Restore job from archive to active
-        // Use ON CONFLICT DO NOTHING to handle concurrent time-travel gracefully
-        const job = archivedJob[0]!
-        await tx
-          .insert(this.tables.jobsActiveTable)
-          .values({ ...job })
-          .onConflictDoNothing()
-
-        // Restore steps from archive to active
-        const archivedSteps = await tx
-          .select()
-          .from(this.tables.jobStepsArchiveTable)
-          .where(eq(this.tables.jobStepsArchiveTable.job_id, jobId))
-
-        if (archivedSteps.length > 0) {
-          await tx
-            .insert(this.tables.jobStepsActiveTable)
-            .values(archivedSteps.map((s) => ({ ...s })))
-            .onConflictDoNothing()
-        }
-
-        // Delete archived job and steps (cascade via FK on steps)
-        await tx
-          .delete(this.tables.jobsArchiveTable)
-          .where(eq(this.tables.jobsArchiveTable.id, jobId))
-      }
 
       const result = this._map(
         await tx.execute<{ success: boolean }>(sql`
@@ -647,16 +1162,18 @@ export abstract class PostgresBaseAdapter<
             AND s.job_id = ${jobId}
             AND EXISTS (SELECT 1 FROM locked_job)
         ),
-      -- Find all ancestor steps recursively (from target up to root)
+      -- Find ancestors within this job only; stop at any foreign parent
       ancestors AS (
         SELECT s.id, s.parent_step_id, 0 AS depth
         FROM ${this.tables.jobStepsActiveTable} s
         WHERE s.id = (SELECT parent_step_id FROM target_step)
+          AND s.job_id = ${jobId}
           AND EXISTS (SELECT 1 FROM target_step)
         UNION ALL
         SELECT s.id, s.parent_step_id, a.depth + 1
         FROM ${this.tables.jobStepsActiveTable} s
         INNER JOIN ancestors a ON s.id = a.parent_step_id
+        WHERE s.job_id = ${jobId}
       ),
       -- Steps to keep: completed steps created before target + completed parallel siblings of target and ancestors + their descendants
       parallel_siblings AS (
@@ -710,10 +1227,11 @@ export abstract class PostgresBaseAdapter<
         -- All parallel siblings and their descendants
         SELECT id FROM parallel_descendants
       ),
-      -- Calculate time offset: shift preserved steps to start from "now"
+      -- One elapsed delta from the transaction-frozen SQL time and earliest retained start.
+      -- UTC intermediates avoid calendar-day/DST shifts.
       time_offset AS (
         SELECT
-          now() - MIN(s.started_at) AS offset_interval
+          (now() AT TIME ZONE 'UTC') - (MIN(s.started_at) AT TIME ZONE 'UTC') AS offset_interval
         FROM ${this.tables.jobStepsActiveTable} s
         WHERE s.id IN (SELECT id FROM steps_to_keep)
       ),
@@ -721,10 +1239,10 @@ export abstract class PostgresBaseAdapter<
       shift_preserved_times AS (
         UPDATE ${this.tables.jobStepsActiveTable}
         SET
-          started_at = started_at + (SELECT offset_interval FROM time_offset),
+          started_at = ((started_at AT TIME ZONE 'UTC') + (SELECT offset_interval FROM time_offset)) AT TIME ZONE 'UTC',
           finished_at = CASE
             WHEN finished_at IS NOT NULL
-            THEN finished_at + (SELECT offset_interval FROM time_offset)
+            THEN ((finished_at AT TIME ZONE 'UTC') + (SELECT offset_interval FROM time_offset)) AT TIME ZONE 'UTC'
             ELSE NULL
           END,
           updated_at = now()
@@ -741,7 +1259,7 @@ export abstract class PostgresBaseAdapter<
           AND id != (SELECT id FROM target_step)
         RETURNING id
       ),
-      -- Reset ancestor steps to active
+      -- Reset ancestor steps to active, confined to the requested job
       reset_ancestors AS (
         UPDATE ${this.tables.jobStepsActiveTable}
         SET
@@ -756,6 +1274,7 @@ export abstract class PostgresBaseAdapter<
           history_failed_attempts = '{}'::jsonb,
           updated_at = now()
         WHERE id IN (SELECT id FROM ancestors)
+          AND job_id = ${jobId}
         RETURNING id
       ),
       -- Reset target step to active
@@ -795,7 +1314,9 @@ export abstract class PostgresBaseAdapter<
     `),
       )
 
-      return result.length > 0 && result[0]!.success === true
+      if (result.length > 0 && result[0]!.success === true) return true
+      // Roll back: the restore above must not outlive a rejected time travel.
+      throw rejected
     })
   }
 
@@ -852,78 +1373,281 @@ export abstract class PostgresBaseAdapter<
 
   /**
    * Internal method to fetch jobs from the database respecting concurrency limits per group.
-   * Uses the concurrency limit from the latest job created for each groupKey.
-   * Uses advisory locks to ensure thread-safe job fetching.
+   * Uses the concurrency limit from the latest job created for each action name and group key.
+   *
+   * Each claim runs the row-locking claim query (see `_claimQuery`) in its own SERIALIZABLE
+   * transaction, so concurrent claimants cannot both commit admissions from a stale
+   * group count. Claimed jobs are returned only after COMMIT succeeds. SQL `now()` is
+   * the transaction's BEGIN time (before any wait for the claim lock).
+   *
+   * Before its claim statement, the transaction locks the schema's empty `claim_lock` table
+   * (EXCLUSIVE mode), so the claims of all workers on this schema run one at a time.
+   * LOCK TABLE takes no snapshot: the claim statement's snapshot starts after the previous
+   * claim committed and sees its jobs, so built-in claims do not conflict with each other
+   * (concurrent claims used to abort each other with 40001). A claim waits at most
+   * {@link CLAIM_LOCK_TIMEOUT} for any lock in its transaction (`SET LOCAL lock_timeout`);
+   * after it (SQLSTATE 55P03, for example while another claim's connection is stuck, or while
+   * DDL locks a job table) the transaction rolls back and the fetch returns no jobs, logged at
+   * debug level, without a retry: an ordinary empty claim for the caller, not a failure. The
+   * claim transaction also sets `idle_in_transaction_session_timeout`
+   * ({@link CLAIM_IDLE_TIMEOUT}), so the server ends a claim session that stalls with the
+   * claim lock held, and the other claims continue.
+   *
+   * A serialization failure (SQLSTATE 40001, from the claim statement or COMMIT) always
+   * rolls the whole transaction back, so the claim is retried up to
+   * {@link CLAIM_CONFLICT_RETRIES} (5) times, each in a new transaction after an
+   * exponential full-jitter delay: a random 1..min(160, 5 * 2^n) ms before retry n, so at
+   * most 10, 20, 40, 80 and 160 ms (310 ms in total). Retried conflicts are logged at
+   * debug level. After the last retry, the
+   * original 40001 error propagates. It also propagates without a retry once the stop
+   * gate has closed (the lifecycle no longer accepts work), checked before and after the
+   * delay, so stop never sees a new claim transaction begin. Other statement and COMMIT
+   * errors propagate without retry.
    *
    * @returns Promise resolving to an array of fetched jobs
    */
   protected async _fetch({ batch }: FetchOptions) {
-    const result = this._map(
-      await this.db.execute<Job>(sql`
-      WITH group_concurrency AS (
-        -- Get the concurrency limit from the latest job for each group
-        SELECT DISTINCT ON (j.group_key, j.action_name)
-          j.group_key as group_key,
-          j.action_name as action_name,
-          j.concurrency_limit as concurrency_limit
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this._claim(batch)
+      } catch (error) {
+        const lockTimeout = sqlStateError(error, '55P03')
+        if (lockTimeout) {
+          this.logger?.debug(
+            { err: lockTimeout, timeout: CLAIM_LOCK_TIMEOUT },
+            'A lock of the claim transaction was not available in time (SQLSTATE 55P03): no jobs claimed',
+          )
+          return []
+        }
+        const conflict = serializationFailure(error)
+        const lifecycle = lifecycleFor(this)
+        if (attempt > CLAIM_CONFLICT_RETRIES || !conflict || !lifecycle.accepting) throw error
+        const delay = claimRetryDelay(attempt)
+        // Log the driver's 40001 error, not a wrapper that repeats the claim SQL.
+        this.logger?.debug(
+          { err: conflict, attempt, retries: CLAIM_CONFLICT_RETRIES, delay },
+          'Retrying claim conflict (SQLSTATE 40001)',
+        )
+        await this._claimRetryDelay(delay)
+        // Stop began during the delay (which it ends early): surface the conflict instead
+        // of claiming again.
+        if (!lifecycle.accepting) throw error
+      }
+    }
+  }
+
+  /** Wait `delay` ms, or less when stop begins (quiesce wakes the waiter). */
+  private _claimRetryDelay(delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      // Stop may have begun since the pre-delay check (for example from the retry log).
+      if (!lifecycleFor(this).accepting) return resolve()
+      const wake = () => {
+        clearTimeout(timer)
+        this.claimRetryWakers.delete(wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, delay)
+      this.claimRetryWakers.add(wake)
+    })
+  }
+
+  /**
+   * The claim transaction's `idle_in_transaction_session_timeout` ({@link CLAIM_IDLE_TIMEOUT}),
+   * or `undefined` to not set it (PGlite: one in-process session, so no other claim can wait
+   * for a stalled one, and the timeout would end its only session).
+   */
+  protected _claimIdleTimeout(): string | undefined {
+    return CLAIM_IDLE_TIMEOUT
+  }
+
+  /**
+   * The claim transaction's `lock_timeout` and `idle_in_transaction_session_timeout`: Duron's
+   * bounds ({@link CLAIM_LOCK_TIMEOUT}, {@link CLAIM_IDLE_TIMEOUT}), or the session's own
+   * setting when it is lower (and not 0, which disables it), so a claim never raises an
+   * operator's limit. `SET LOCAL` takes constants and the claim transaction cannot read the
+   * setting before LOCK TABLE without taking its snapshot, so the session settings (server,
+   * database, role and connection options, the same on every pooled connection) are read once,
+   * at startup (or before the first claim, if that read failed). A failed read is not cached.
+   */
+  private _claimTimeouts(): Promise<ClaimTimeouts> {
+    this.claimTimeouts ??= this.db
+      .execute<{ name: string; setting: string }>(sql`
+        SELECT name, setting FROM pg_settings
+        WHERE name IN ('lock_timeout', 'idle_in_transaction_session_timeout')`)
+      .then(
+        (result) => {
+          const rows: { name: string; setting: string }[] = this._map(result)
+          const setting = (name: string) => rows.find((row) => row.name === name)?.setting
+          const idle = this._claimIdleTimeout()
+          return {
+            lock: lowerTimeout(setting('lock_timeout'), CLAIM_LOCK_TIMEOUT_MS, CLAIM_LOCK_TIMEOUT),
+            idle:
+              idle === undefined
+                ? undefined
+                : lowerTimeout(
+                    setting('idle_in_transaction_session_timeout'),
+                    CLAIM_IDLE_TIMEOUT_MS,
+                    idle,
+                  ),
+          }
+        },
+        (error: unknown) => {
+          this.claimTimeouts = null
+          throw error
+        },
+      )
+    return this.claimTimeouts
+  }
+
+  /** One claim attempt in its own SERIALIZABLE transaction, after the claim lock. */
+  private async _claim(batch: number): Promise<Job[]> {
+    const timeouts = await this._claimTimeouts()
+    let claim: Promise<Job[]> | undefined
+    try {
+      return await this._transaction(
+        (tx) => {
+          // No statement before the claim statement takes a snapshot: its snapshot begins
+          // after the lock is granted. Both settings are LOCAL to this transaction.
+          const idleTimeout = timeouts.idle
+          claim = tx
+            .execute(sql.raw(`SET LOCAL lock_timeout = '${timeouts.lock}'`))
+            .then(() =>
+              idleTimeout
+                ? tx.execute(
+                    sql.raw(`SET LOCAL idle_in_transaction_session_timeout = '${idleTimeout}'`),
+                  )
+                : undefined,
+            )
+            .then(() => tx.execute(sql`LOCK TABLE ${this.tables.claimLockTable} IN EXCLUSIVE MODE`))
+            .then(() => tx.execute<Job>(this._claimQuery(batch)))
+            .then((rows) => this._map(rows))
+          return claim
+        },
+        { isolationLevel: 'serializable' },
+      )
+    } finally {
+      // A driver can reject the transaction on connection close (postgres.js does)
+      // before this callback settles. That does not discharge the claim's own work.
+      await claim?.catch(() => undefined)
+    }
+  }
+
+  /**
+   * The claim statement. It selects first and locks last, so a claim locks only the jobs it
+   * takes, not the eligible backlog:
+   *
+   * - `group_stats` and `group_concurrency` find, for each action name and group key, the
+   *   active count and the concurrency limit of the latest unexpired job (ties: the highest
+   *   id), with a hash aggregation instead of a sort of the whole table.
+   * - `candidate_jobs` reads, without locks, each group below its limit and keeps its oldest
+   *   `limit - active` created jobs (its free slots). A full group, or the jobs of a group
+   *   beyond its free slots, therefore never take batch room from a younger job of another
+   *   group (no head-of-line blocking).
+   * - `next_job` locks those candidates in global creation order with FOR UPDATE SKIP
+   *   LOCKED and stops at `batch` locked rows (PostgreSQL applies the LIMIT after the row
+   *   locks). A candidate that another transaction holds (built-in claims run one at a
+   *   time, see `_fetch`, so for example a cancel, a time travel or a claimant without the
+   *   claim lock) is skipped and the next candidate is tried. A skipped candidate still uses
+   *   its group slot: no job beyond the group's free slots replaces it in this claim.
+   *
+   * The reads still scan the active table; the row locks (and their WAL) are proportional to
+   * the batch. Group limits rely on the claim lock and the SERIALIZABLE transaction (see
+   * `_fetch`).
+   */
+  private _claimQuery(batch: number): SQL {
+    return sql`
+      WITH group_stats AS (
+        -- One pass over the unexpired jobs of each group: its active count and the
+        -- creation time of its latest job (hash aggregation, no sort of the table)
+        SELECT
+          j.group_key,
+          j.action_name,
+          max(j.created_at) as latest_created_at,
+          COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) as active_count
         FROM ${this.tables.jobsActiveTable} j
-        WHERE j.group_key IS NOT NULL
+        WHERE j.expires_at IS NULL OR j.expires_at > now()
+        GROUP BY j.group_key, j.action_name
+      ),
+      group_concurrency AS (
+        -- The concurrency limit of the latest unexpired job of each group (ties: highest id),
+        -- with that job's action limit and position (for action_capacity)
+        SELECT DISTINCT ON (gs.group_key, gs.action_name)
+          gs.group_key,
+          gs.action_name,
+          j.concurrency_limit,
+          gs.active_count,
+          j.action_concurrency_limit,
+          j.created_at AS latest_created_at,
+          j.id AS latest_id
+        FROM group_stats gs
+        INNER JOIN ${this.tables.jobsActiveTable} j
+          ON j.group_key = gs.group_key
+          AND j.action_name = gs.action_name
+          AND j.created_at = gs.latest_created_at
           AND (j.expires_at IS NULL OR j.expires_at > now())
-        ORDER BY j.group_key, j.action_name, j.created_at DESC, j.id DESC
+        ORDER BY gs.group_key, gs.action_name, j.id DESC
+      ),
+      action_limits AS (
+        -- Each action's active count (the sum over its groups; window functions run before
+        -- DISTINCT ON) and the action limit of its latest unexpired job: the latest of its
+        -- groups' latest jobs (ties: highest id). A NULL limit is no action limit.
+        SELECT DISTINCT ON (gc.action_name)
+          gc.action_name,
+          sum(gc.active_count) OVER (PARTITION BY gc.action_name) AS active_count,
+          gc.action_concurrency_limit
+        FROM group_concurrency gc
+        ORDER BY gc.action_name, gc.latest_created_at DESC, gc.latest_id DESC
       ),
       eligible_groups AS (
-        -- Find all groups with their active counts that are below their concurrency limit
-        SELECT
-          gc.group_key,
-          gc.action_name,
-          gc.concurrency_limit,
-          COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) as active_count
+        -- The groups below their concurrency limit, of actions below their action limit
+        SELECT gc.group_key, gc.action_name, gc.concurrency_limit, gc.active_count
         FROM group_concurrency gc
-        LEFT JOIN ${this.tables.jobsActiveTable} j
-          ON j.group_key = gc.group_key
-          AND j.action_name = gc.action_name
-          AND (j.expires_at IS NULL OR j.expires_at > now())
-        GROUP BY gc.group_key, gc.action_name, gc.concurrency_limit
-        HAVING COUNT(*) FILTER (WHERE j.status = ${JOB_STATUS_ACTIVE}) < gc.concurrency_limit
+        INNER JOIN action_limits al ON al.action_name = gc.action_name
+        WHERE gc.active_count < gc.concurrency_limit
+          AND (al.action_concurrency_limit IS NULL
+            OR al.active_count < al.action_concurrency_limit)
+      ),
+      group_candidates AS (
+        -- The oldest created jobs of each eligible group that fit in its free slots
+        SELECT c.id, c.created_at, eg.action_name
+        FROM eligible_groups eg
+        CROSS JOIN LATERAL (
+          SELECT j.id, j.created_at
+          FROM ${this.tables.jobsActiveTable} j
+          WHERE j.group_key = eg.group_key
+            AND j.action_name = eg.action_name
+            AND j.status = ${JOB_STATUS_CREATED}
+          ORDER BY j.created_at ASC, j.id ASC
+          LIMIT eg.concurrency_limit - eg.active_count
+        ) c
       ),
       candidate_jobs AS (
-        -- Lock candidate jobs first (before applying window functions)
-        SELECT
-          j.id,
-          j.action_name,
-          j.group_key as job_group_key,
-          j.created_at
-        FROM ${this.tables.jobsActiveTable} j
-        INNER JOIN eligible_groups eg
-          ON j.group_key = eg.group_key
-          AND j.action_name = eg.action_name
-        WHERE j.status = ${JOB_STATUS_CREATED}
-        FOR UPDATE OF j SKIP LOCKED
-      ),
-      ranked_jobs AS (
-        -- Rank jobs within each group after locking
-        SELECT
-          cj.id,
-          cj.action_name,
-          cj.job_group_key,
-          cj.created_at,
-          ROW_NUMBER() OVER (
-            PARTITION BY cj.job_group_key, cj.action_name
-            ORDER BY cj.created_at ASC, cj.id ASC
-          ) as job_rank
-        FROM candidate_jobs cj
+        -- The oldest group candidates of each action that fit in its free action slots
+        SELECT ranked.id, ranked.created_at
+        FROM (
+          SELECT
+            gcand.id,
+            gcand.created_at,
+            gcand.action_name,
+            row_number() OVER (
+              PARTITION BY gcand.action_name ORDER BY gcand.created_at ASC, gcand.id ASC
+            ) AS action_rank
+          FROM group_candidates gcand
+        ) ranked
+        INNER JOIN action_limits al ON al.action_name = ranked.action_name
+        WHERE al.action_concurrency_limit IS NULL
+          OR ranked.action_rank <= al.action_concurrency_limit - al.active_count
       ),
       next_job AS (
-        -- Select only jobs that fit within the concurrency limit per group
-        -- Ordered globally by created_at to respect job creation order
-        SELECT rj.id, rj.action_name, rj.job_group_key
-        FROM ranked_jobs rj
-        INNER JOIN eligible_groups eg
-          ON rj.job_group_key = eg.group_key
-          AND rj.action_name = eg.action_name
-        WHERE rj.job_rank <= (eg.concurrency_limit - eg.active_count)
-        ORDER BY rj.created_at ASC, rj.id ASC
+        -- Lock candidates in global creation order, skipping rows other transactions
+        -- hold, until the batch is full: only the claimed rows are locked
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        INNER JOIN candidate_jobs cj ON cj.id = j.id
+        WHERE j.status = ${JOB_STATUS_CREATED}
+        ORDER BY cj.created_at ASC, cj.id ASC
         LIMIT ${batch}
+        FOR UPDATE OF j SKIP LOCKED
       )
       UPDATE ${this.tables.jobsActiveTable} j
       SET status = ${JOB_STATUS_ACTIVE},
@@ -932,11 +1656,7 @@ export abstract class PostgresBaseAdapter<
           client_id = ${this.id},
           updated_at = now()
       FROM next_job nj
-      INNER JOIN eligible_groups eg
-        ON nj.job_group_key = eg.group_key
-        AND nj.action_name = eg.action_name
       WHERE j.id = nj.id
-        AND eg.active_count < eg.concurrency_limit
       RETURNING
         j.id,
         j.action_name as "actionName",
@@ -953,25 +1673,35 @@ export abstract class PostgresBaseAdapter<
         j.created_at as "createdAt",
         j.updated_at as "updatedAt",
         j.concurrency_limit as "concurrencyLimit",
-        j.concurrency_step_limit as "concurrencyStepLimit"
-    `),
-    )
-
-    return result
+        j.concurrency_step_limit as "concurrencyStepLimit",
+        j.action_concurrency_limit as "actionConcurrencyLimit"
+    `
   }
 
   /**
    * Internal method to recover stuck jobs (jobs that were active but the process that owned them is no longer running).
    * Uses the clients liveness table to detect dead owners: a client whose heartbeat is older than staleTimeoutMs (or missing) is considered dead.
+   * In a recovery of this adapter's Client, its own id is included too, except for the jobs
+   * the Client holds locally, so own jobs a previous process left, or that a rejected write
+   * left active, are rescued while held jobs are never touched. A direct call skips the own id
+   * when a Client uses this adapter, and includes it entirely otherwise (see
+   * `recovery-scope.ts`). Expired archival and then requeue each run in their own transaction (see
+   * `_recoverLockedJobs`).
    *
    * @returns Promise resolving to the number of jobs recovered
    */
   protected async _recoverJobs(options: RecoverJobsOptions): Promise<number> {
     const { checksums, staleTimeoutMs = 15_000 } = options
+    const heldJobIds = this._heldJobIds(options)
 
     // Find owners of active jobs that are dead: no liveness row or stale heartbeat.
-    // This instance's own id is always included to recover jobs left behind
-    // by a previous run of the same client.
+    // This instance's own id is added below, apart from its held jobs (null: skipped).
+    const includeOwn = heldJobIds !== null
+    // Applied to the lock statements; the re-checks keep only locked ids.
+    const notHeld =
+      heldJobIds && heldJobIds.length > 0
+        ? sql`AND NOT (j.client_id = ${this.id} AND j.id::text = ANY(${sql.param(heldJobIds)}::text[]))`
+        : sql``
     const deadOwners: { client_id: string }[] = this._map(
       await this.db.execute<{ client_id: string }>(sql`
         SELECT DISTINCT j.client_id
@@ -987,13 +1717,27 @@ export abstract class PostgresBaseAdapter<
       `),
     )
 
-    const unresponsiveClientIds: string[] = [this.id, ...deadOwners.map((row) => row.client_id)]
+    const unresponsiveClientIds: string[] = [
+      ...(includeOwn ? [this.id] : []),
+      ...deadOwners.map((row) => row.client_id),
+    ]
+    if (unresponsiveClientIds.length === 0) return 0
 
     let recoveredCount = 0
 
     // Archive expired active jobs from unresponsive clients
-    const expiredJobs = this._map(
-      await this.db.execute<{ id: string }>(sql`
+    recoveredCount += await this._recoverLockedJobs(
+      sql`
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.expires_at IS NOT NULL
+          AND j.expires_at <= now()
+          AND j.client_id IN ${unresponsiveClientIds}
+          ${notHeld}
+        FOR UPDATE OF j SKIP LOCKED
+      `,
+      (lockedIds) => sql`
         WITH locked_expired_jobs AS (
           SELECT j.*
           FROM ${this.tables.jobsActiveTable} j
@@ -1001,37 +1745,22 @@ export abstract class PostgresBaseAdapter<
             AND j.expires_at IS NOT NULL
             AND j.expires_at <= now()
             AND j.client_id IN ${unresponsiveClientIds}
+            AND j.id = ANY(${lockedIds})
           FOR UPDATE OF j SKIP LOCKED
         ),
         archived_jobs AS (
-          INSERT INTO ${this.tables.jobsArchiveTable} (
-            id, action_name, group_key, description, checksum, input, output, error,
-            status, timeout_ms, expires_at, started_at, finished_at, client_id,
-            concurrency_limit, concurrency_step_limit, created_at, updated_at
-          )
-          SELECT
-            id, action_name, group_key, description, checksum, input, output,
-            jsonb_build_object('message', 'Job expired after exceeding timeout'),
-            ${JOB_STATUS_FAILED},
-            timeout_ms, expires_at, started_at, now(), client_id,
-            concurrency_limit, concurrency_step_limit, created_at, now()
+          INSERT INTO ${this.tables.jobsArchiveTable} (${columnNames(JOB_COLUMNS)})
+          SELECT ${copiedColumns(JOB_COLUMNS, {
+            status: sql`${JOB_STATUS_FAILED}`,
+            error: sql`jsonb_build_object('message', 'Job expired after exceeding timeout')`,
+            finished_at: sql`now()`,
+            updated_at: sql`now()`,
+          })}
           FROM locked_expired_jobs
           RETURNING id, checksum
         ),
         archived_steps AS (
-          INSERT INTO ${this.tables.jobStepsArchiveTable} (
-            id, job_id, parent_step_id, parallel, name, status, output, error,
-            started_at, finished_at, timeout_ms, expires_at, retries_limit,
-            retries_count, delayed_ms, history_failed_attempts, created_at,
-            updated_at, job_finished_at
-          )
-          SELECT
-            id, job_id, parent_step_id, parallel, name, status, output, error,
-            started_at, finished_at, timeout_ms, expires_at, retries_limit,
-            retries_count, delayed_ms, history_failed_attempts, created_at,
-            updated_at, now()
-          FROM ${this.tables.jobStepsActiveTable}
-          WHERE job_id IN (SELECT id FROM archived_jobs)
+          ${this.#archiveSteps(sql`job_id IN (SELECT id FROM archived_jobs)`)}
         ),
         deleted_jobs AS (
           DELETE FROM ${this.tables.jobsActiveTable} j
@@ -1039,50 +1768,88 @@ export abstract class PostgresBaseAdapter<
           RETURNING id
         )
         SELECT id FROM deleted_jobs
-      `),
+      `,
     )
 
-    recoveredCount += expiredJobs.length
-
-    if (unresponsiveClientIds.length > 0) {
-      const result = this._map(
-        await this.db.execute<{ id: string }>(sql`
-        WITH locked_jobs AS (
-          SELECT j.id
-          FROM ${this.tables.jobsActiveTable} j
-          WHERE j.status = ${JOB_STATUS_ACTIVE}
-            AND j.client_id IN ${unresponsiveClientIds}
-            AND (j.expires_at IS NULL OR j.expires_at > now())
-          FOR UPDATE OF j SKIP LOCKED
-        ),
-        updated_jobs AS (
-          UPDATE ${this.tables.jobsActiveTable} j
-          SET status = ${JOB_STATUS_CREATED},
-              started_at = NULL,
-              expires_at = NULL,
-              finished_at = NULL,
-              output = NULL,
-              error = NULL,
-              updated_at = now()
-          WHERE EXISTS (SELECT 1 FROM locked_jobs lj WHERE lj.id = j.id)
-          RETURNING id, checksum
-        ),
-        deleted_steps AS (
-          DELETE FROM ${this.tables.jobStepsActiveTable} s
-          WHERE EXISTS (
-            SELECT 1 FROM updated_jobs uj
-            WHERE uj.id = s.job_id
-            AND uj.checksum NOT IN ${checksums}
-          )
+    // Requeue unexpired active jobs from unresponsive clients
+    recoveredCount += await this._recoverLockedJobs(
+      sql`
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id IN ${unresponsiveClientIds}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+          ${notHeld}
+        FOR UPDATE OF j SKIP LOCKED
+      `,
+      (lockedIds) => sql`
+      WITH locked_jobs AS (
+        SELECT j.id
+        FROM ${this.tables.jobsActiveTable} j
+        WHERE j.status = ${JOB_STATUS_ACTIVE}
+          AND j.client_id IN ${unresponsiveClientIds}
+          AND (j.expires_at IS NULL OR j.expires_at > now())
+          AND j.id = ANY(${lockedIds})
+        FOR UPDATE OF j SKIP LOCKED
+      ),
+      updated_jobs AS (
+        UPDATE ${this.tables.jobsActiveTable} j
+        SET status = ${JOB_STATUS_CREATED},
+            started_at = NULL,
+            expires_at = NULL,
+            finished_at = NULL,
+            output = NULL,
+            error = NULL,
+            updated_at = now()
+        WHERE EXISTS (SELECT 1 FROM locked_jobs lj WHERE lj.id = j.id)
+        RETURNING id, checksum
+      ),
+      deleted_steps AS (
+        DELETE FROM ${this.tables.jobStepsActiveTable} s
+        WHERE EXISTS (
+          SELECT 1 FROM updated_jobs uj
+          WHERE uj.id = s.job_id
+          AND uj.checksum NOT IN ${checksums}
         )
-        SELECT id FROM updated_jobs
-      `),
       )
-
-      recoveredCount += result.length
-    }
+      SELECT id FROM updated_jobs
+    `,
+    )
 
     return recoveredCount
+  }
+
+  /**
+   * Run one recovery phase in its own transaction. The first statement locks the
+   * phase's jobs; the second runs the phase's modifying statement on those IDs only.
+   * Under READ COMMITTED the second statement takes a new snapshot after the job
+   * locks, so it sees every step committed before them. Both statements use the
+   * transaction's BEGIN-time now().
+   *
+   * @returns Promise resolving to the number of rows the modifying statement returned
+   */
+  private async _recoverLockedJobs(
+    lockJobs: SQL,
+    modifyLockedJobs: (lockedIds: SQL) => SQL,
+  ): Promise<number> {
+    let phase: Promise<number> | undefined
+    try {
+      return await this._transaction((tx) => {
+        phase = (async () => {
+          const locked: { id: string }[] = this._map(await tx.execute<{ id: string }>(lockJobs))
+          if (locked.length === 0) return 0
+          // One uuid[] parameter, issued immediately after the lock statement:
+          // no other await between the two statements.
+          const lockedIds = sql`${sql.param(locked.map((row) => row.id))}::uuid[]`
+          return this._map(await tx.execute<{ id: string }>(modifyLockedJobs(lockedIds))).length
+        })()
+        return phase
+      })
+    } finally {
+      // A driver can reject the transaction on connection close before this
+      // callback settles. That does not discharge the phase's own work.
+      await phase?.catch(() => undefined)
+    }
   }
 
   // ============================================================================
@@ -1112,6 +1879,7 @@ export abstract class PostgresBaseAdapter<
         WHERE j.id = ${jobId}
           AND j.status = ${JOB_STATUS_ACTIVE}
           AND (j.expires_at IS NULL OR j.expires_at > now())
+        FOR KEY SHARE OF j
       ),
       step_existed AS (
         SELECT EXISTS(
@@ -1280,11 +2048,12 @@ export abstract class PostgresBaseAdapter<
         delayed_ms: delayMs,
         retries_count: sql`${jobStepsTable.retries_count} + 1`,
         expires_at: sql`now() + (${jobStepsTable.timeout_ms} || ' milliseconds')::interval + (${delayMs} || ' milliseconds')::interval`,
+        // The error JSON parameter is typed text: postgres.js would JSON-encode a jsonb-typed string again.
         history_failed_attempts: sql`COALESCE(${jobStepsTable.history_failed_attempts}, '{}'::jsonb) || jsonb_build_object(
           extract(epoch from now())::text,
           jsonb_build_object(
             'failedAt', now(),
-            'error', ${JSON.stringify(error)}::jsonb,
+            'error', ${JSON.stringify(error)}::text::jsonb,
             'delayedMs', ${delayMs}::integer
           )
         )`,
@@ -1361,7 +2130,8 @@ export abstract class PostgresBaseAdapter<
       END
     `.as('duration_ms')
 
-    const [job] = await this.db
+    const db = await this._waitLookupDb('detail lookup')
+    const [job] = await db
       .select({
         id: jobsTable.id,
         actionName: jobsTable.action_name,
@@ -1379,6 +2149,7 @@ export abstract class PostgresBaseAdapter<
         updatedAt: jobsTable.updated_at,
         concurrencyLimit: jobsTable.concurrency_limit,
         concurrencyStepLimit: jobsTable.concurrency_step_limit,
+        actionConcurrencyLimit: jobsTable.action_concurrency_limit,
         clientId: jobsTable.client_id,
         durationMs,
       })
@@ -1391,7 +2162,7 @@ export abstract class PostgresBaseAdapter<
 
   /**
    * Internal method to get all steps for a job with optional fuzzy search.
-   * Steps are always ordered by created_at ASC.
+   * Steps are always ordered by created_at ASC, ties by id.
    * Steps do not include output data.
    */
   protected async _getJobSteps(options: GetJobStepsOptions): Promise<GetJobStepsResult> {
@@ -1467,8 +2238,8 @@ export abstract class PostgresBaseAdapter<
         ) s
         ${
           fuzzySearch && fuzzySearch.length > 0
-            ? sql`WHERE s.name ILIKE ${`%${fuzzySearch}%`}
-              OR to_tsvector('english', s.output::text) @@ plainto_tsquery('english', ${fuzzySearch})`
+            ? sql`WHERE (s.name ILIKE ${`%${fuzzySearch}%`}
+              OR to_tsvector('english', s.output::text) @@ plainto_tsquery('english', ${fuzzySearch}))`
             : sql``
         }
         ${
@@ -1476,7 +2247,7 @@ export abstract class PostgresBaseAdapter<
             ? sql`${fuzzySearch && fuzzySearch.length > 0 ? sql`AND` : sql`WHERE`} date_trunc('milliseconds', s."updatedAt") > ${options.updatedAfter.toISOString()}::timestamptz`
             : sql``
         }
-        ORDER BY s."createdAt" ASC
+        ORDER BY s."createdAt" ASC, s.id ASC
       `),
     )
 
@@ -1675,152 +2446,109 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
-   * Internal method to get jobs with pagination, filtering, and sorting.
-   * Does not include step information or job output.
+   * Get globally ordered matching jobs, including output but not steps.
+   * Only the requested page payload and a separate count return from the database;
+   * this does not bound database filtering/sorting work or provide a shared snapshot.
    */
   protected async _getJobs(options?: GetJobsOptions): Promise<GetJobsResult> {
     const page = options?.page ?? 1
     const pageSize = options?.pageSize ?? 10
     const filters = options?.filters ?? {}
 
-    // Determine which table(s) to query based on status filter
-    const activeStatuses = [JOB_STATUS_CREATED, JOB_STATUS_ACTIVE]
     const archiveStatuses = [JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_CANCELLED]
     const statusFilter = filters.status
     const statuses = Array.isArray(statusFilter) ? statusFilter : statusFilter ? [statusFilter] : []
-
-    const queryActive =
-      statuses.length === 0 || statuses.some((s) => (activeStatuses as string[]).includes(s))
     const queryArchive =
       statuses.length === 0 || statuses.some((s) => (archiveStatuses as string[]).includes(s))
 
-    // Query active table
-    let activeJobs: any[] = []
-    let activeTotal = 0
-    if (queryActive) {
-      const jobsTable = this.tables.jobsActiveTable
-      const where = this._buildJobsWhereClause(filters)
-      activeTotal = await this.db.$count(jobsTable, where)
+    // Active storage can still hold terminal jobs that an older version stranded after a
+    // false time-travel restoration (a false result now rolls back), so query it for every status.
+    const activeTable = this.tables.jobsActiveTable
+    const archiveTable = this.tables.jobsArchiveTable
+    const activeWhere = this._buildJobsWhereClause(filters)
+    const archiveWhere = this._buildArchiveJobsWhereClause(filters)
+    const selectJobs = (
+      table: Schema['jobsActiveTable'] | Schema['jobsArchiveTable'],
+      where: SQL | undefined,
+    ) =>
+      this.db
+        .select({
+          id: table.id,
+          actionName: table.action_name,
+          groupKey: table.group_key,
+          description: table.description,
+          input: table.input,
+          output: table.output,
+          error: table.error,
+          status: table.status,
+          timeoutMs: table.timeout_ms,
+          expiresAt: table.expires_at,
+          startedAt: table.started_at,
+          finishedAt: table.finished_at,
+          createdAt: table.created_at,
+          updatedAt: table.updated_at,
+          concurrencyLimit: table.concurrency_limit,
+          concurrencyStepLimit: table.concurrency_step_limit,
+          actionConcurrencyLimit: table.action_concurrency_limit,
+          clientId: table.client_id,
+          durationMs: sql<number | null>`
+        CASE WHEN ${table.started_at} IS NOT NULL AND ${table.finished_at} IS NOT NULL
+          THEN EXTRACT(EPOCH FROM (${table.finished_at} - ${table.started_at})) * 1000
+          ELSE NULL END
+      `.as('duration_ms'),
+        })
+        .from(table)
+        .where(where)
 
-      if (activeTotal > 0) {
-        const durationMs = sql<number | null>`
-          CASE
-            WHEN ${jobsTable.started_at} IS NOT NULL AND ${jobsTable.finished_at} IS NOT NULL
-            THEN EXTRACT(EPOCH FROM (${jobsTable.finished_at} - ${jobsTable.started_at})) * 1000
-            ELSE NULL
-          END
-        `.as('duration_ms')
+    const active = selectJobs(activeTable, activeWhere)
+    const matching = (
+      queryArchive ? active.unionAll(selectJobs(archiveTable, archiveWhere)) : active
+    ).as('matching_jobs')
+    const activeIds = this.db.select({ id: activeTable.id }).from(activeTable).where(activeWhere)
+    const matchingIds = (
+      queryArchive
+        ? activeIds.unionAll(
+            this.db.select({ id: archiveTable.id }).from(archiveTable).where(archiveWhere),
+          )
+        : activeIds
+    ).as('matching_job_ids')
 
-        activeJobs = await this.db
-          .select({
-            id: jobsTable.id,
-            actionName: jobsTable.action_name,
-            groupKey: jobsTable.group_key,
-            description: jobsTable.description,
-            input: jobsTable.input,
-            output: jobsTable.output,
-            error: jobsTable.error,
-            status: jobsTable.status,
-            timeoutMs: jobsTable.timeout_ms,
-            expiresAt: jobsTable.expires_at,
-            startedAt: jobsTable.started_at,
-            finishedAt: jobsTable.finished_at,
-            createdAt: jobsTable.created_at,
-            updatedAt: jobsTable.updated_at,
-            concurrencyLimit: jobsTable.concurrency_limit,
-            concurrencyStepLimit: jobsTable.concurrency_step_limit,
-            clientId: jobsTable.client_id,
-            durationMs,
-          })
-          .from(jobsTable)
-          .where(where)
-          .orderBy(desc(jobsTable.created_at))
-          .limit(pageSize)
-          .offset((page - 1) * pageSize)
+    // A separate scalar count survives empty pages. This does not add a shared snapshot.
+    const [count] = await this.db
+      .select({ total: sql<number>`count(*)`.mapWith(Number) })
+      .from(matchingIds)
+    // No sort, or an empty sort array, uses the default sort (as the server does).
+    const sortInput = options?.sort ?? []
+    const sorts: JobSort[] = Array.isArray(sortInput) ? [...sortInput] : [sortInput]
+    if (sorts.length === 0) sorts.push({ field: 'startedAt', order: 'desc' })
+    // Sort keys are the stored columns so the per-table (column, id) indexes can serve them
+    // (Merge Append over index scans of jobs_active and jobs_archive):
+    // - timestamps sort by their stored (microsecond) precision;
+    // - text sorts by byte order (`COLLATE "C"`, Unicode code point order for UTF-8),
+    //   independent of the database locale;
+    // - duration is computed, so it has no index; its key is the public Number precision.
+    // asc places NULLs last and desc first; a btree index scans forward or backward for these.
+    const order = sorts.map((sort) => {
+      const column = matching[sort.field === 'duration' ? 'durationMs' : sort.field]
+      let key = sql`${column}`
+      if (sort.field === 'description' || sort.field === 'actionName' || sort.field === 'status') {
+        key = sql`${column} COLLATE "C"`
+      } else if (sort.field === 'duration') {
+        key = sql`${column}::double precision`
       }
-    }
-
-    // Query archive table
-    let archiveJobs: any[] = []
-    let archiveTotal = 0
-    if (queryArchive) {
-      const archiveTable = this.tables.jobsArchiveTable
-      // Build where clause for archive (similar to active but using archive table)
-      const archiveWhere = this._buildArchiveJobsWhereClause(filters)
-      archiveTotal = await this.db.$count(archiveTable, archiveWhere)
-
-      if (archiveTotal > 0) {
-        const durationMs = sql<number | null>`
-          CASE
-            WHEN ${archiveTable.started_at} IS NOT NULL AND ${archiveTable.finished_at} IS NOT NULL
-            THEN EXTRACT(EPOCH FROM (${archiveTable.finished_at} - ${archiveTable.started_at})) * 1000
-            ELSE NULL
-          END
-        `.as('duration_ms')
-
-        archiveJobs = await this.db
-          .select({
-            id: archiveTable.id,
-            actionName: archiveTable.action_name,
-            groupKey: archiveTable.group_key,
-            description: archiveTable.description,
-            input: archiveTable.input,
-            output: archiveTable.output,
-            error: archiveTable.error,
-            status: archiveTable.status,
-            timeoutMs: archiveTable.timeout_ms,
-            expiresAt: archiveTable.expires_at,
-            startedAt: archiveTable.started_at,
-            finishedAt: archiveTable.finished_at,
-            createdAt: archiveTable.created_at,
-            updatedAt: archiveTable.updated_at,
-            concurrencyLimit: archiveTable.concurrency_limit,
-            concurrencyStepLimit: archiveTable.concurrency_step_limit,
-            clientId: archiveTable.client_id,
-            durationMs,
-          })
-          .from(archiveTable)
-          .where(archiveWhere)
-          .orderBy(desc(archiveTable.created_at))
-          .limit(pageSize)
-          .offset((page - 1) * pageSize)
-      }
-    }
-
-    // Combine results
-    const allJobs = [...activeJobs, ...archiveJobs]
-    const total = activeTotal + archiveTotal
-
-    // Sort combined results
-    const sortInput = options?.sort ?? { field: 'startedAt', order: 'desc' }
-    const sorts = Array.isArray(sortInput) ? sortInput : [sortInput]
-
-    allJobs.sort((a, b) => {
-      for (const sort of sorts) {
-        const field = sort.field
-        const order = sort.order.toUpperCase() === 'ASC' ? 1 : -1
-        const aVal = a[field]
-        const bVal = b[field]
-
-        if (aVal === null && bVal === null) continue
-        if (aVal === null) return order
-        if (bVal === null) return -order
-
-        if (aVal < bVal) return -order
-        if (aVal > bVal) return order
-      }
-      return 0
+      return sql`${key} ${sql.raw(sort.order === 'asc' ? 'ASC NULLS LAST' : 'DESC NULLS FIRST')}`
     })
+    // The id tie-break follows the direction of the last sort key, so one (column, id) index
+    // serves both directions. The order stays total and deterministic, so pages are stable.
+    const tieBreak = (sorts.at(-1)?.order ?? 'asc') === 'asc' ? 'ASC' : 'DESC'
+    const jobs = await this.db
+      .select()
+      .from(matching)
+      .orderBy(...order, sql`${matching.id} ${sql.raw(tieBreak)}`)
+      .offset((page - 1) * pageSize)
+      .limit(pageSize)
 
-    // Apply pagination
-    const paginatedJobs = allJobs.slice(0, pageSize)
-
-    return {
-      jobs: paginatedJobs,
-      total,
-      page,
-      pageSize,
-    }
+    return { jobs, total: count!.total, page, pageSize }
   }
 
   /**
@@ -1891,7 +2619,8 @@ export abstract class PostgresBaseAdapter<
    */
   protected async _getJobStatus(jobId: string): Promise<JobStatusResult | null> {
     // Try active table first
-    const [activeJob] = await this.db
+    const activeDb = await this._waitLookupDb('active status lookup')
+    const [activeJob] = await activeDb
       .select({
         status: this.tables.jobsActiveTable.status,
         updatedAt: this.tables.jobsActiveTable.updated_at,
@@ -1905,7 +2634,8 @@ export abstract class PostgresBaseAdapter<
     }
 
     // Try archive table
-    const [archiveJob] = await this.db
+    const archiveDb = await this._waitLookupDb('archive status lookup')
+    const [archiveJob] = await archiveDb
       .select({
         status: this.tables.jobsArchiveTable.status,
         updatedAt: this.tables.jobsArchiveTable.updated_at,
@@ -2084,8 +2814,9 @@ export abstract class PostgresBaseAdapter<
             )`
           } else {
             // For non-string values, use exact containment
-            // Note: JSON.stringify is safe here because drizzle-orm parameterizes the value
-            return sql`${arrayPath} @> ${JSON.stringify([arrayValue])}::jsonb`
+            // Note: JSON.stringify is safe here because drizzle-orm parameterizes the value.
+            // Type the parameter as text: postgres.js would JSON-encode a jsonb-typed string again.
+            return sql`${arrayPath} @> ${JSON.stringify([arrayValue])}::text::jsonb`
           }
         })
 
@@ -2266,7 +2997,7 @@ export abstract class PostgresBaseAdapter<
       stepsCount: Number(stepsResult[0]?.count ?? 0),
       oldestJobDate: oldestDate,
       totalSizeBytes: null,
-      lastPrunedAt: this.lastPrunedAt,
+      lastPrunedAt: this.pruneScheduler.lastPrunedAt,
     }
   }
 }

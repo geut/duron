@@ -1,4 +1,4 @@
-import { sendEmail } from '@shared-actions/index'
+import { sendEmail, variables } from '@shared-actions/index'
 import { serve } from 'bun'
 import { duron } from 'duron'
 import { getHTML } from 'duron-dashboard/get-html'
@@ -12,6 +12,8 @@ const client = duron({
   actions: {
     sendEmail,
   },
+  // sendEmail's handler calls ctx.var.sendEmail, so the variables it was defined with are required.
+  variables,
   logger: 'info',
 })
 

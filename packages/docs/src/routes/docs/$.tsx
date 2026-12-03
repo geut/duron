@@ -12,19 +12,45 @@ import { baseOptions } from '@/lib/layout.shared'
 import { source } from '@/lib/source'
 
 export const Route = createFileRoute('/docs/$')({
+  // An unknown page is served the SPA shell, whose route area is an empty Suspense boundary
+  // (see routes/index.tsx). This boundary matches it while the loader runs during hydration.
+  wrapInSuspense: true,
   component: Page,
   loader: async ({ params }) => {
     const slugs = params._splat?.split('/') ?? []
+    // In the static build, the loader server function reads data prerendered per page. An
+    // unknown page has none, and the host's SPA fallback would return HTML instead of JSON,
+    // so check the page list first.
+    if (!(await knownPagePaths()).has(slugs.join('/'))) throw notFound()
     const data = await loader({ data: slugs })
     await clientLoader.preload(data.path)
     return data
   },
 })
 
+const getPagePaths = createServerFn({
+  method: 'GET',
+})
+  .middleware([staticFunctionMiddleware])
+  .handler(async () => source.getPages().map((page) => page.slugs.join('/')))
+
+let pagePaths: Promise<Set<string>> | undefined
+
+function knownPagePaths() {
+  pagePaths ??= getPagePaths().then(
+    (paths) => new Set(paths),
+    (error: unknown) => {
+      pagePaths = undefined
+      throw error
+    },
+  )
+  return pagePaths
+}
+
 const loader = createServerFn({
   method: 'GET',
 })
-  .inputValidator((slugs: string[]) => slugs)
+  .validator((slugs: string[]) => slugs)
   .middleware([staticFunctionMiddleware])
   .handler(async ({ data: slugs }) => {
     const page = source.getPage(slugs)
@@ -36,7 +62,8 @@ const loader = createServerFn({
     }
   })
 
-const clientLoader = browserCollections.docs.createClientLoader({
+// Props is `object`: the page component is rendered without props (`<Content />`).
+const clientLoader = browserCollections.docs.createClientLoader<object>({
   component({ toc, frontmatter, default: MDX }) {
     return (
       <DocsPage toc={toc}>
@@ -57,7 +84,7 @@ const clientLoader = browserCollections.docs.createClientLoader({
 function Page() {
   const data = Route.useLoaderData()
   const Content = clientLoader.getComponent(data.path)
-  const tree = useMemo(() => transformPageTree(data.tree as PageTree.Folder), [data.tree])
+  const tree = useMemo(() => transformPageTree(data.tree as PageTree.Root), [data.tree])
 
   return (
     <DocsLayout {...baseOptions()} tree={tree}>

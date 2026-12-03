@@ -4,62 +4,125 @@ description: Add observability to your job queue with OpenTelemetry tracing
 icon: Activity
 ---
 
-Duron provides built-in OpenTelemetry support for tracing job and step execution. Spans are exported to external systems via standard OpenTelemetry exporters.
+Duron provides built-in OpenTelemetry support for tracing job and step execution. Duron depends only on `@opentelemetry/api`. Your application owns the OpenTelemetry SDK: it creates the tracer provider, with its own Resource, span processors and exporters, and passes it to Duron.
+
+This follows the OpenTelemetry guidance for libraries. You choose the SDK version, and Duron never brings a second copy of the SDK into your application.
 
 ## Configuration
 
-Configure telemetry when creating a Duron client:
+Create a tracer provider in your application and pass it as `telemetry.tracerProvider`:
 
 ```ts
+import { resourceFromAttributes } from '@opentelemetry/resources'
+import { BatchSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace'
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
+import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions'
 import { duron } from 'duron'
 import { postgresAdapter } from 'duron/adapters/postgres'
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
+
+const tracerProvider = new TracerProvider({
+  resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: 'my-service' }),
+  spanProcessors: [
+    new BatchSpanProcessor({
+      exporter: new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' }),
+    }),
+  ],
+})
 
 const client = duron({
   database: postgresAdapter({
     connection: process.env.DATABASE_URL,
   }),
   actions: {/* your actions */},
-  telemetry: {
-    traceExporter: new OTLPTraceExporter({
-      url: 'http://localhost:4318/v1/traces',
-    }),
-  },
+  telemetry: { tracerProvider },
 })
 ```
 
 ### Configuration Options
 
-| Option          | Type                             | Description                                                   |
-| --------------- | -------------------------------- | ------------------------------------------------------------- |
-| `traceExporter` | `SpanExporter \| SpanExporter[]` | Export spans to external systems (OTLP, Jaeger, etc.)         |
-| `serviceName`   | `string`                         | Service name for OpenTelemetry resource (default: `'duron'`)  |
-| `batchDelayMs`  | `number`                         | Delay in milliseconds between batch exports (default: `5000`) |
+| Option           | Type             | Description                                                                                             |
+| ---------------- | ---------------- | ------------------------------------------------------------------------------------------------------- |
+| `tracerProvider` | `TracerProvider` | The provider Duron gets its tracer from (`tracerProvider.getTracer('duron')`). Required in `telemetry`. |
 
-### Single Exporter
+`TracerProvider` is the interface from `@opentelemetry/api`. Any provider works: `TracerProvider` from `@opentelemetry/sdk-trace` (SDK 3), `NodeTracerProvider` from `@opentelemetry/sdk-trace-node` (SDK 2), or the provider that `NodeSDK` registers globally.
+
+Without the `telemetry` option, telemetry is disabled. Duron uses a no-op tracer and does **not** fall back to the global tracer provider. To use a global provider, pass it explicitly:
 
 ```ts
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
+import { trace } from '@opentelemetry/api'
+import { NodeSDK } from '@opentelemetry/sdk-node'
 
-telemetry: {
-  traceExporter: new OTLPTraceExporter({
-    url: 'http://localhost:4318/v1/traces',
-  }),
-}
+const sdk = new NodeSDK({/* serviceName, traceExporter, ... */})
+sdk.start()
+
+const client = duron({
+  // ...
+  telemetry: { tracerProvider: trace.getTracerProvider() },
+})
 ```
 
-### Multiple Exporters
+### Service name and Resource
 
-Send spans to multiple backends simultaneously:
+Duron does not create a Resource. The spans carry the Resource of the provider that you pass, so set `service.name` and any other resource attributes on your provider. Duron's spans use the instrumentation scope `duron`.
+
+### Exporters, batching and shutdown
+
+Exporters, span processors and batching options (`scheduledDelayMillis`, and others) are part of your provider. To send spans to several backends, add one span processor per exporter. Duron does not flush or shut down the provider: call `tracerProvider.shutdown()` when your application stops, so that buffered spans are exported.
+
+### Multiple clients
+
+Each Duron client uses only the provider passed to it. Two clients with different providers export their spans separately, with their own Resources.
+
+### Context propagation
+
+Duron links its job, step and custom spans explicitly, so its trace hierarchy is correct without a global context manager. Libraries that read `context.active()` (for example, HTTP or database instrumentations) need a context manager registered by your application, for example `AsyncLocalStorageContextManager` from `@opentelemetry/context-async-hooks`, or `NodeSDK`.
+
+## Migration from `traceExporter`
+
+The options `traceExporter`, `serviceName` and `batchDelayMs` are removed. Duron no longer creates a tracer provider. Create the provider in your application and pass it as `tracerProvider`.
+
+An un-migrated config does not silently disable tracing: if `telemetry` is set without a `tracerProvider` (an object with `getTracer()`), or contains one of the removed options, the `Client` constructor throws a `TypeError` that links to this section.
+
+Before:
 
 ```ts
-telemetry: {
-  traceExporter: [
-    new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' }),
-    new JaegerExporter({ endpoint: 'http://localhost:14268/api/traces' }),
+const client = duron({
+  database,
+  actions,
+  telemetry: {
+    traceExporter: new OTLPTraceExporter(),
+    serviceName: 'my-service',
+    batchDelayMs: 1000,
+  },
+})
+```
+
+After:
+
+```ts
+import { resourceFromAttributes } from '@opentelemetry/resources'
+import { BatchSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace'
+import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions'
+
+const tracerProvider = new TracerProvider({
+  resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: 'my-service' }),
+  spanProcessors: [
+    new BatchSpanProcessor({ exporter: new OTLPTraceExporter(), scheduledDelayMillis: 1000 }),
   ],
-}
+})
+
+const client = duron({ database, actions, telemetry: { tracerProvider } })
+
+// On shutdown
+await client.stop()
+await tracerProvider.shutdown()
 ```
+
+Differences:
+
+- The default service name was `duron`. Now the service name comes from your provider's Resource. Without one, the SDK default applies (`unknown_service:<process>`).
+- An array of exporters becomes one span processor per exporter.
+- Without the `telemetry` option, Duron does not use a globally registered provider.
 
 ## Telemetry Context
 
@@ -155,21 +218,21 @@ const result = await ctx.step('annotated', async ({ telemetry }) => {
 Use `getTracer()` to get an OpenTelemetry tracer for external library integration. The tracer automatically links spans to the current job/step trace:
 
 ```ts
-import { generateText } from 'ai'
 import { openai } from '@ai-sdk/openai'
+import { OpenTelemetry } from '@ai-sdk/otel'
+import { generateText } from 'ai'
 
 const aiAction = defineAction()({
   name: 'ai-generation',
   input: z.object({ prompt: z.string() }),
   handler: async (ctx) => {
     const response = await ctx.step('generate', async ({ telemetry }) => {
-      // Pass the tracer to AI SDK - spans are automatically linked
+      // Pass the tracer to the AI SDK's OpenTelemetry integration - spans are automatically linked
       const result = await generateText({
         prompt: ctx.input.prompt,
         model: openai('gpt-4o-mini'),
-        experimental_telemetry: {
-          isEnabled: true,
-          tracer: telemetry.getTracer('ai'),
+        telemetry: {
+          integrations: [new OpenTelemetry({ tracer: telemetry.getTracer('ai') })],
         },
       })
 
@@ -181,7 +244,7 @@ const aiAction = defineAction()({
 })
 ```
 
-The tracer returned by `getTracer()` is context-aware and automatically injects the parent span, so external libraries don't need to manually handle context propagation.
+The tracer returned by `getTracer(name)` is context-aware and automatically injects the parent span, so external libraries don't need to manually handle context propagation. It is your provider's tracer `name` (`tracerProvider.getTracer(name)`), so its spans carry that instrumentation scope; `startSpan()` uses Duron's tracer (scope `duron`).
 
 ### Using startSpan
 
@@ -270,21 +333,22 @@ try {
 
 ## Installation
 
-Duron includes the OpenTelemetry SDK packages as dependencies. You only need to install an exporter:
+`@opentelemetry/api` is a peer dependency of Duron (`^1.9.0`). Your application installs it once, so Duron and your SDK share the same API instance. Install the SDK and the exporter that you want:
 
 ```bash
+bun add @opentelemetry/api @opentelemetry/sdk-trace @opentelemetry/resources @opentelemetry/semantic-conventions
+
 # For OTLP export
 bun add @opentelemetry/exporter-trace-otlp-http
-
-# For Jaeger
-bun add @opentelemetry/exporter-jaeger
 ```
+
+Duron is tested with `@opentelemetry/api` 1.10 and `@opentelemetry/sdk-trace` 3. SDK 2 (`@opentelemetry/sdk-trace-node`, which requires `@opentelemetry/api` lower than 1.10) also works.
 
 ## Architecture Notes
 
 Duron's telemetry implementation:
 
-- **Does not globally register** the tracer provider, avoiding conflicts with other telemetry in your application
+- **Depends only on `@opentelemetry/api`**: the application owns the SDK, the Resource and the exporters
+- **Does not globally register** a tracer provider and does not read the global one: each client uses only the provider passed to it
 - Uses a **context-aware tracer wrapper** that automatically links spans to the correct trace hierarchy
-- Exports spans with `duron.job.id` attribute for job association
-- Supports multiple exporters for sending spans to different backends
+- Exports spans with `duron.job.id` attribute for job association. Spans created with `ctx.telemetry.startSpan()` or the tracer from `getTracer()` (`startSpan` and `startActiveSpan`) also get `duron.job.id`, and `duron.step.id` inside a step. Duron sets these from its own state and does not read SDK-specific span properties, so they work with any provider that implements the `@opentelemetry/api` interfaces

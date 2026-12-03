@@ -12,6 +12,8 @@ function runDeleteJobsSafetyTests(adapterFactory: AdapterFactory) {
   describe(`Delete Jobs Safety Tests with ${adapterFactory.name}`, () => {
     let client: Client<any, any>
     let deleteDb: () => Promise<void>
+    // Holds every running handler, so a claimed job stays active until the test releases it.
+    let handlers: PromiseWithResolvers<void>
 
     const testAction = defineAction()({
       name: 'test-action',
@@ -23,14 +25,14 @@ function runDeleteJobsSafetyTests(adapterFactory: AdapterFactory) {
         result: z.string(),
       }),
       handler: async (ctx) => {
-        // Simulate slow processing so jobs stay active longer
-        await new Promise((resolve) => setTimeout(resolve, 200))
+        await handlers.promise
         return { result: `Processed: ${ctx.input.message}` }
       },
     })
 
     beforeEach(
       async () => {
+        handlers = Promise.withResolvers<void>()
         const adapterInstance = await adapterFactory.create({})
         deleteDb = adapterInstance.deleteDb
 
@@ -52,6 +54,7 @@ function runDeleteJobsSafetyTests(adapterFactory: AdapterFactory) {
     )
 
     afterEach(async () => {
+      handlers?.resolve()
       if (client) {
         await client.stop()
       }
@@ -60,74 +63,47 @@ function runDeleteJobsSafetyTests(adapterFactory: AdapterFactory) {
       }
     })
 
+    // Claims one queued job; its handler holds it active.
+    async function claimOne(): Promise<string> {
+      const claimed = await client.fetch({ batchSize: 1 })
+      expect(claimed).toHaveLength(1)
+      expect((await client.getJobById(claimed[0]!.id))?.status).toBe(JOB_STATUS_ACTIVE)
+      return claimed[0]!.id
+    }
+
     describe('Finding #3: Bulk DELETE cannot destroy running jobs', () => {
       it('should not delete active jobs when DELETE /jobs is called with no filters', async () => {
-        // Create multiple jobs - some will be active (processing), some created (queued)
         const jobIds: string[] = []
-        for (let i = 0; i < 5; i++) {
-          const id = await client.runAction('testAction', {
-            message: `job ${i}`,
-          })
-          jobIds.push(id)
+        for (let i = 0; i < 3; i++) {
+          jobIds.push(await client.runAction('testAction', { message: `job ${i}` }))
         }
+        const activeId = await claimOne()
 
-        // Wait a tiny bit for some jobs to start processing (become active)
-        await new Promise((resolve) => setTimeout(resolve, 50))
+        // Delete ALL jobs with no filters (the dangerous case): only the queued ones go.
+        expect(await client.deleteJobs({})).toBe(2)
 
-        // Verify we have jobs in the system
-        const adapter = (client as any).database
-        const beforeDelete = await adapter.getJobs({ filters: {} })
-        expect(beforeDelete.jobs.length).toBeGreaterThanOrEqual(1)
-
-        // Try to delete ALL jobs with no filters (the dangerous case)
-        await client.deleteJobs({})
-
-        // Some jobs may have been deleted (non-active ones), but active ones must survive
-        const afterDelete = await adapter.getJobs({ filters: {} })
-
-        // Verify all originally created jobs that are still active remain
-        for (const jobId of jobIds) {
-          const job = afterDelete.jobs.find((j: any) => j.id === jobId)
-          // If the job is still active, it MUST NOT have been deleted
-          if (job && job.status === JOB_STATUS_ACTIVE) {
-            expect(job.id).toBe(jobId) // Active job survived
-          }
+        expect((await client.getJobById(activeId))?.status).toBe(JOB_STATUS_ACTIVE)
+        for (const jobId of jobIds.filter((id) => id !== activeId)) {
+          expect(await client.getJobById(jobId)).toBeNull()
         }
       })
 
       it('should not delete active jobs even when status filter explicitly includes active', async () => {
-        // Create a job
-        const jobId = await client.runAction('testAction', {
-          message: 'active job',
-        })
+        await client.runAction('testAction', { message: 'active job' })
+        const activeId = await claimOne()
 
-        // Wait for it to become active
-        await new Promise((resolve) => setTimeout(resolve, 50))
+        expect(await client.deleteJobs({ filters: { status: ['active'] } })).toBe(0)
 
-        const adapter = (client as any).database
-
-        // Verify the job is active
-        const job = await adapter.getJobById(jobId)
-        expect(job).toBeDefined()
-
-        // Even if someone tries to delete with status: ['active'], it should be blocked
-        // The guard should always protect active jobs
-        await client.deleteJobs({
-          filters: {
-            status: ['active'],
-          },
-        })
-
-        // The job should still exist
-        const afterJob = await adapter.getJobById(jobId)
-        expect(afterJob).toBeDefined()
-        expect(afterJob!.id).toBe(jobId)
+        expect((await client.getJobById(activeId))?.status).toBe(JOB_STATUS_ACTIVE)
       })
     })
   })
 }
 
 describe('Delete Jobs Safety Tests', () => {
-  runDeleteJobsSafetyTests(postgresFactory)
   runDeleteJobsSafetyTests(pgliteFactory)
+  // oxlint-disable-next-line useLiteralKeys
+  if (process.env['POSTGRES_TEST'] === 'true') {
+    runDeleteJobsSafetyTests(postgresFactory)
+  }
 })

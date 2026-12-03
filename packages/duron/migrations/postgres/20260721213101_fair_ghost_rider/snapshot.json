@@ -1,70 +1,464 @@
 {
-  "version": "8",
+  "type": "base",
+  "version": "10",
   "dialect": "postgres",
   "id": "2669b14e-39af-408d-bed1-71acb119e105",
   "prevIds": ["00000000-0000-0000-0000-000000000000"],
+  "footprints": [
+    {
+      "statementType": "create_schema",
+      "statementTarget": ["schema", "duron"],
+      "writes": ["s|sch|duron", "n|sch|duron", "e|sch|duron"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "clients"],
+      "writes": [
+        "s|tbl|duron.clients",
+        "n|tbl|duron.clients",
+        "e|tbl|duron.clients",
+        "n|rel|duron.clients",
+        "n|type|duron.clients",
+        "n|rel|duron.clients_pkey"
+      ],
+      "reads": ["n|sch|duron"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "job_steps_active"],
+      "writes": [
+        "s|tbl|duron.job_steps_active",
+        "n|tbl|duron.job_steps_active",
+        "e|tbl|duron.job_steps_active",
+        "n|rel|duron.job_steps_active",
+        "n|type|duron.job_steps_active",
+        "n|rel|duron.job_steps_active_pkey",
+        "n|rel|duron.unique_job_step_active_name_parent"
+      ],
+      "reads": ["n|sch|duron"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "job_steps_archive"],
+      "writes": [
+        "s|tbl|duron.job_steps_archive",
+        "n|tbl|duron.job_steps_archive",
+        "e|tbl|duron.job_steps_archive",
+        "n|rel|duron.job_steps_archive",
+        "n|type|duron.job_steps_archive",
+        "n|rel|duron.job_steps_archive_pkey"
+      ],
+      "reads": ["n|sch|duron"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "jobs_active"],
+      "writes": [
+        "s|tbl|duron.jobs_active",
+        "n|tbl|duron.jobs_active",
+        "e|tbl|duron.jobs_active",
+        "n|rel|duron.jobs_active",
+        "n|type|duron.jobs_active",
+        "n|rel|duron.jobs_active_pkey"
+      ],
+      "reads": ["n|sch|duron"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "duron", "jobs_archive"],
+      "writes": [
+        "s|tbl|duron.jobs_archive",
+        "n|tbl|duron.jobs_archive",
+        "e|tbl|duron.jobs_archive",
+        "n|rel|duron.jobs_archive",
+        "n|type|duron.jobs_archive",
+        "n|rel|duron.jobs_archive_pkey"
+      ],
+      "reads": ["n|sch|duron"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_active", "idx_job_steps_active_job_id"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_active_job_id",
+        "n|idx|duron.idx_job_steps_active_job_id",
+        "e|idx|duron.idx_job_steps_active_job_id",
+        "n|rel|duron.idx_job_steps_active_job_id"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_active",
+        "n|sch|duron",
+        "n|col|duron.job_steps_active.job_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_active", "idx_job_steps_active_status"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_active_status",
+        "n|idx|duron.idx_job_steps_active_status",
+        "e|idx|duron.idx_job_steps_active_status",
+        "n|rel|duron.idx_job_steps_active_status"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_active",
+        "n|sch|duron",
+        "n|col|duron.job_steps_active.status"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_active", "idx_job_steps_active_name"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_active_name",
+        "n|idx|duron.idx_job_steps_active_name",
+        "e|idx|duron.idx_job_steps_active_name",
+        "n|rel|duron.idx_job_steps_active_name"
+      ],
+      "reads": ["n|tbl|duron.job_steps_active", "n|sch|duron", "n|col|duron.job_steps_active.name"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_active", "idx_job_steps_active_expires_at"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_active_expires_at",
+        "n|idx|duron.idx_job_steps_active_expires_at",
+        "e|idx|duron.idx_job_steps_active_expires_at",
+        "n|rel|duron.idx_job_steps_active_expires_at"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_active",
+        "n|sch|duron",
+        "n|col|duron.job_steps_active.expires_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "duron",
+        "job_steps_active",
+        "idx_job_steps_active_parent_step_id"
+      ],
+      "writes": [
+        "s|idx|duron.idx_job_steps_active_parent_step_id",
+        "n|idx|duron.idx_job_steps_active_parent_step_id",
+        "e|idx|duron.idx_job_steps_active_parent_step_id",
+        "n|rel|duron.idx_job_steps_active_parent_step_id"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_active",
+        "n|sch|duron",
+        "n|col|duron.job_steps_active.parent_step_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_archive", "idx_job_steps_archive_job_id"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_archive_job_id",
+        "n|idx|duron.idx_job_steps_archive_job_id",
+        "e|idx|duron.idx_job_steps_archive_job_id",
+        "n|rel|duron.idx_job_steps_archive_job_id"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_archive",
+        "n|sch|duron",
+        "n|col|duron.job_steps_archive.job_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "duron",
+        "job_steps_archive",
+        "idx_job_steps_archive_job_finished_at"
+      ],
+      "writes": [
+        "s|idx|duron.idx_job_steps_archive_job_finished_at",
+        "n|idx|duron.idx_job_steps_archive_job_finished_at",
+        "e|idx|duron.idx_job_steps_archive_job_finished_at",
+        "n|rel|duron.idx_job_steps_archive_job_finished_at"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_archive",
+        "n|sch|duron",
+        "n|col|duron.job_steps_archive.job_finished_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "job_steps_archive", "idx_job_steps_archive_name"],
+      "writes": [
+        "s|idx|duron.idx_job_steps_archive_name",
+        "n|idx|duron.idx_job_steps_archive_name",
+        "e|idx|duron.idx_job_steps_archive_name",
+        "n|rel|duron.idx_job_steps_archive_name"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_archive",
+        "n|sch|duron",
+        "n|col|duron.job_steps_archive.name"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_action_name"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_action_name",
+        "n|idx|duron.idx_jobs_active_action_name",
+        "e|idx|duron.idx_jobs_active_action_name",
+        "n|rel|duron.idx_jobs_active_action_name"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.action_name"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_status"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_status",
+        "n|idx|duron.idx_jobs_active_status",
+        "e|idx|duron.idx_jobs_active_status",
+        "n|rel|duron.idx_jobs_active_status"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.status"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_group_key"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_group_key",
+        "n|idx|duron.idx_jobs_active_group_key",
+        "e|idx|duron.idx_jobs_active_group_key",
+        "n|rel|duron.idx_jobs_active_group_key"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.group_key"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_expires_at"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_expires_at",
+        "n|idx|duron.idx_jobs_active_expires_at",
+        "e|idx|duron.idx_jobs_active_expires_at",
+        "n|rel|duron.idx_jobs_active_expires_at"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.expires_at"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_client_id"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_client_id",
+        "n|idx|duron.idx_jobs_active_client_id",
+        "e|idx|duron.idx_jobs_active_client_id",
+        "n|rel|duron.idx_jobs_active_client_id"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.client_id"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_checksum"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_checksum",
+        "n|idx|duron.idx_jobs_active_checksum",
+        "e|idx|duron.idx_jobs_active_checksum",
+        "n|rel|duron.idx_jobs_active_checksum"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron", "n|col|duron.jobs_active.checksum"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_active", "idx_jobs_active_action_group"],
+      "writes": [
+        "s|idx|duron.idx_jobs_active_action_group",
+        "n|idx|duron.idx_jobs_active_action_group",
+        "e|idx|duron.idx_jobs_active_action_group",
+        "n|rel|duron.idx_jobs_active_action_group"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_active",
+        "n|sch|duron",
+        "n|col|duron.jobs_active.action_name",
+        "n|col|duron.jobs_active.group_key"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_group_key"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_group_key",
+        "n|idx|duron.idx_jobs_archive_group_key",
+        "e|idx|duron.idx_jobs_archive_group_key",
+        "n|rel|duron.idx_jobs_archive_group_key"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron", "n|col|duron.jobs_archive.group_key"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_action_name"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_action_name",
+        "n|idx|duron.idx_jobs_archive_action_name",
+        "e|idx|duron.idx_jobs_archive_action_name",
+        "n|rel|duron.idx_jobs_archive_action_name"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron", "n|col|duron.jobs_archive.action_name"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_finished_at"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_finished_at",
+        "n|idx|duron.idx_jobs_archive_finished_at",
+        "e|idx|duron.idx_jobs_archive_finished_at",
+        "n|rel|duron.idx_jobs_archive_finished_at"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron", "n|col|duron.jobs_archive.finished_at"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_action_group"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_action_group",
+        "n|idx|duron.idx_jobs_archive_action_group",
+        "e|idx|duron.idx_jobs_archive_action_group",
+        "n|rel|duron.idx_jobs_archive_action_group"
+      ],
+      "reads": [
+        "n|tbl|duron.jobs_archive",
+        "n|sch|duron",
+        "n|col|duron.jobs_archive.action_name",
+        "n|col|duron.jobs_archive.group_key"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_input_fts"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_input_fts",
+        "n|idx|duron.idx_jobs_archive_input_fts",
+        "e|idx|duron.idx_jobs_archive_input_fts",
+        "n|rel|duron.idx_jobs_archive_input_fts"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "duron", "jobs_archive", "idx_jobs_archive_output_fts"],
+      "writes": [
+        "s|idx|duron.idx_jobs_archive_output_fts",
+        "n|idx|duron.idx_jobs_archive_output_fts",
+        "e|idx|duron.idx_jobs_archive_output_fts",
+        "n|rel|duron.idx_jobs_archive_output_fts"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron"]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "duron", "job_steps_active"],
+      "writes": [
+        "s|fk|duron.job_steps_active.job_steps_active_job_id_jobs_active_id_fkey",
+        "n|fk|duron.job_steps_active.job_steps_active_job_id_jobs_active_id_fkey",
+        "e|fk|duron.job_steps_active.job_steps_active_job_id_jobs_active_id_fkey",
+        "n|con|duron.job_steps_active.job_steps_active_job_id_jobs_active_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_active",
+        "n|sch|duron",
+        "n|tbl|duron.jobs_active",
+        "n|sch|duron",
+        "n|col|duron.job_steps_active.job_id",
+        "n|col|duron.jobs_active.id",
+        "e|uniqueness|duron.jobs_active.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "duron", "job_steps_archive"],
+      "writes": [
+        "s|fk|duron.job_steps_archive.job_steps_archive_job_id_jobs_archive_id_fkey",
+        "n|fk|duron.job_steps_archive.job_steps_archive_job_id_jobs_archive_id_fkey",
+        "e|fk|duron.job_steps_archive.job_steps_archive_job_id_jobs_archive_id_fkey",
+        "n|con|duron.job_steps_archive.job_steps_archive_job_id_jobs_archive_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|duron.job_steps_archive",
+        "n|sch|duron",
+        "n|tbl|duron.jobs_archive",
+        "n|sch|duron",
+        "n|col|duron.job_steps_archive.job_id",
+        "n|col|duron.jobs_archive.id",
+        "e|uniqueness|duron.jobs_archive.id"
+      ]
+    }
+  ],
   "ddl": [
     {
       "name": "duron",
       "entityType": "schemas"
     },
     {
-      "isRlsEnabled": false,
+      "schema": "duron",
       "name": "clients",
-      "entityType": "tables",
-      "schema": "duron"
+      "isRlsEnabled": false,
+      "entityType": "tables"
     },
     {
-      "isRlsEnabled": false,
+      "schema": "duron",
       "name": "job_steps_active",
-      "entityType": "tables",
-      "schema": "duron"
+      "isRlsEnabled": false,
+      "entityType": "tables"
     },
     {
-      "isRlsEnabled": false,
+      "schema": "duron",
       "name": "job_steps_archive",
-      "entityType": "tables",
-      "schema": "duron"
+      "isRlsEnabled": false,
+      "entityType": "tables"
     },
     {
-      "isRlsEnabled": false,
+      "schema": "duron",
       "name": "jobs_active",
-      "entityType": "tables",
-      "schema": "duron"
-    },
-    {
       "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "duron",
       "name": "jobs_archive",
-      "entityType": "tables",
-      "schema": "duron"
+      "isRlsEnabled": false,
+      "entityType": "tables"
     },
     {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "clients",
       "name": "client_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "clients"
-    },
-    {
-      "type": "timestamp with time zone",
+      "type": "text",
       "typeSchema": null,
       "notNull": true,
       "dimensions": 0,
-      "default": "now()",
+      "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "clients",
       "name": "last_seen_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "clients"
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": true,
@@ -72,12 +466,12 @@
       "default": "gen_random_uuid()",
       "generated": null,
       "identity": null,
-      "name": "id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "job_id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": true,
@@ -85,12 +479,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "job_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "parent_step_id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": false,
@@ -98,12 +492,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "parent_step_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "parallel",
       "type": "boolean",
       "typeSchema": null,
       "notNull": true,
@@ -111,12 +505,12 @@
       "default": "false",
       "generated": null,
       "identity": null,
-      "name": "parallel",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "name",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -124,12 +518,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "name",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "status",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -137,25 +531,12 @@
       "default": "'active'",
       "generated": null,
       "identity": null,
-      "name": "status",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "output",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
       "type": "jsonb",
       "typeSchema": null,
       "notNull": false,
@@ -163,12 +544,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "error",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "error",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "started_at",
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -176,38 +570,12 @@
       "default": "now()",
       "generated": null,
       "identity": null,
-      "name": "started_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "finished_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "timeout_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -215,25 +583,38 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "timeout_ms",
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "expires_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
-      "type": "integer",
+      "type": "timestamp with time zone",
       "typeSchema": null,
-      "notNull": true,
+      "notNull": false,
       "dimensions": 0,
-      "default": "0",
+      "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "retries_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -241,12 +622,25 @@
       "default": "0",
       "generated": null,
       "identity": null,
-      "name": "retries_count",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "retries_count",
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "0",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "delayed_ms",
       "type": "integer",
       "typeSchema": null,
       "notNull": false,
@@ -254,12 +648,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "delayed_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "history_failed_attempts",
       "type": "jsonb",
       "typeSchema": null,
       "notNull": true,
@@ -267,25 +661,12 @@
       "default": "'{}'",
       "generated": null,
       "identity": null,
-      "name": "history_failed_attempts",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "created_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -293,25 +674,25 @@
       "default": "now()",
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "updated_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
-      "type": "uuid",
+      "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
       "dimensions": 0,
-      "default": null,
+      "default": "now()",
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
       "type": "uuid",
       "typeSchema": null,
       "notNull": true,
@@ -319,12 +700,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "job_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "job_id",
+      "type": "uuid",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "parent_step_id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": false,
@@ -332,12 +726,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "parent_step_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "parallel",
       "type": "boolean",
       "typeSchema": null,
       "notNull": true,
@@ -345,12 +739,12 @@
       "default": "false",
       "generated": null,
       "identity": null,
-      "name": "parallel",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "name",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -358,12 +752,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "name",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "status",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -371,25 +765,12 @@
       "default": "'active'",
       "generated": null,
       "identity": null,
-      "name": "status",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "output",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
       "type": "jsonb",
       "typeSchema": null,
       "notNull": false,
@@ -397,12 +778,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "error",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "error",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "started_at",
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -410,38 +804,12 @@
       "default": "now()",
       "generated": null,
       "identity": null,
-      "name": "started_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "finished_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "timeout_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -449,25 +817,38 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "timeout_ms",
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "expires_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
-      "type": "integer",
+      "type": "timestamp with time zone",
       "typeSchema": null,
-      "notNull": true,
+      "notNull": false,
       "dimensions": 0,
-      "default": "0",
+      "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "retries_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -475,12 +856,25 @@
       "default": "0",
       "generated": null,
       "identity": null,
-      "name": "retries_count",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "retries_count",
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "0",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "delayed_ms",
       "type": "integer",
       "typeSchema": null,
       "notNull": false,
@@ -488,12 +882,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "delayed_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "history_failed_attempts",
       "type": "jsonb",
       "typeSchema": null,
       "notNull": true,
@@ -501,25 +895,12 @@
       "default": "'{}'",
       "generated": null,
       "identity": null,
-      "name": "history_failed_attempts",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "created_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -527,25 +908,38 @@
       "default": "now()",
       "generated": null,
       "identity": null,
-      "name": "updated_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "updated_at",
       "type": "timestamp with time zone",
       "typeSchema": null,
-      "notNull": false,
+      "notNull": true,
       "dimensions": 0,
-      "default": null,
+      "default": "now()",
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "job_finished_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": true,
@@ -553,25 +947,12 @@
       "default": "gen_random_uuid()",
       "generated": null,
       "identity": null,
-      "name": "id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "action_name",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -579,12 +960,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "group_key",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "group_key",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "description",
       "type": "text",
       "typeSchema": null,
       "notNull": false,
@@ -592,12 +986,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "description",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "status",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -605,12 +999,12 @@
       "default": "'created'",
       "generated": null,
       "identity": null,
-      "name": "status",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "checksum",
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -618,12 +1012,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "checksum",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "input",
       "type": "jsonb",
       "typeSchema": null,
       "notNull": true,
@@ -631,25 +1025,12 @@
       "default": "'{}'",
       "generated": null,
       "identity": null,
-      "name": "input",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "output",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "jsonb",
       "typeSchema": null,
       "notNull": false,
@@ -657,12 +1038,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "error",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "error",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "timeout_ms",
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -670,25 +1064,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "timeout_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "expires_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -696,12 +1077,12 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "started_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -709,12 +1090,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "finished_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "client_id",
       "type": "text",
       "typeSchema": null,
       "notNull": false,
@@ -722,25 +1116,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "client_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "concurrency_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -748,25 +1129,25 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "concurrency_step_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
-      "type": "timestamp with time zone",
+      "type": "integer",
       "typeSchema": null,
       "notNull": true,
       "dimensions": 0,
-      "default": "now()",
+      "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "created_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -774,12 +1155,25 @@
       "default": "now()",
       "generated": null,
       "identity": null,
-      "name": "updated_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "id",
       "type": "uuid",
       "typeSchema": null,
       "notNull": true,
@@ -787,25 +1181,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "action_name",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -813,12 +1194,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "group_key",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "group_key",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "description",
       "type": "text",
       "typeSchema": null,
       "notNull": false,
@@ -826,25 +1220,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "description",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "status",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -852,12 +1233,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "checksum",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "checksum",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "input",
       "type": "jsonb",
       "typeSchema": null,
       "notNull": true,
@@ -865,25 +1259,12 @@
       "default": "'{}'",
       "generated": null,
       "identity": null,
-      "name": "input",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "output",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "jsonb",
       "typeSchema": null,
       "notNull": false,
@@ -891,12 +1272,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "error",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "error",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "timeout_ms",
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -904,25 +1298,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "timeout_ms",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "expires_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -930,12 +1311,12 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "started_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -943,12 +1324,25 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "finished_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "client_id",
       "type": "text",
       "typeSchema": null,
       "notNull": false,
@@ -956,25 +1350,12 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "client_id",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "concurrency_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "integer",
       "typeSchema": null,
       "notNull": true,
@@ -982,25 +1363,25 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "concurrency_step_limit",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
-      "type": "timestamp with time zone",
+      "type": "integer",
       "typeSchema": null,
       "notNull": true,
       "dimensions": 0,
-      "default": "now()",
+      "default": null,
       "generated": null,
       "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "jobs_archive",
       "name": "created_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": true,
@@ -1008,12 +1389,25 @@
       "default": "now()",
       "generated": null,
       "identity": null,
-      "name": "updated_at",
-      "entityType": "columns",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "columns"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "idx_job_steps_active_job_id",
       "nameExplicit": true,
       "columns": [
         {
@@ -1028,13 +1422,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_active_job_id",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "idx_job_steps_active_status",
       "nameExplicit": true,
       "columns": [
         {
@@ -1049,13 +1442,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_active_status",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "idx_job_steps_active_name",
       "nameExplicit": true,
       "columns": [
         {
@@ -1070,13 +1462,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_active_name",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "idx_job_steps_active_expires_at",
       "nameExplicit": true,
       "columns": [
         {
@@ -1091,13 +1482,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_active_expires_at",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "idx_job_steps_active_parent_step_id",
       "nameExplicit": true,
       "columns": [
         {
@@ -1112,13 +1502,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_active_parent_step_id",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "idx_job_steps_archive_job_id",
       "nameExplicit": true,
       "columns": [
         {
@@ -1133,13 +1522,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_archive_job_id",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "idx_job_steps_archive_job_finished_at",
       "nameExplicit": true,
       "columns": [
         {
@@ -1154,13 +1542,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_archive_job_finished_at",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "idx_job_steps_archive_name",
       "nameExplicit": true,
       "columns": [
         {
@@ -1175,13 +1562,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_job_steps_archive_name",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_action_name",
       "nameExplicit": true,
       "columns": [
         {
@@ -1196,13 +1582,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_action_name",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_status",
       "nameExplicit": true,
       "columns": [
         {
@@ -1217,13 +1602,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_status",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_group_key",
       "nameExplicit": true,
       "columns": [
         {
@@ -1238,13 +1622,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_group_key",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_expires_at",
       "nameExplicit": true,
       "columns": [
         {
@@ -1259,13 +1642,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_expires_at",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_client_id",
       "nameExplicit": true,
       "columns": [
         {
@@ -1280,13 +1662,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_client_id",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_checksum",
       "nameExplicit": true,
       "columns": [
         {
@@ -1301,13 +1682,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_checksum",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_active",
+      "name": "idx_jobs_active_action_group",
       "nameExplicit": true,
       "columns": [
         {
@@ -1329,13 +1709,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_active_action_group",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_active"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_group_key",
       "nameExplicit": true,
       "columns": [
         {
@@ -1350,13 +1729,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_archive_group_key",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_action_name",
       "nameExplicit": true,
       "columns": [
         {
@@ -1371,13 +1749,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_archive_action_name",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_finished_at",
       "nameExplicit": true,
       "columns": [
         {
@@ -1392,13 +1769,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_archive_finished_at",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_action_group",
       "nameExplicit": true,
       "columns": [
         {
@@ -1420,13 +1796,12 @@
       "where": null,
       "with": "",
       "method": "btree",
-      "concurrently": false,
-      "name": "idx_jobs_archive_action_group",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_input_fts",
       "nameExplicit": true,
       "columns": [
         {
@@ -1441,13 +1816,12 @@
       "where": null,
       "with": "",
       "method": "gin",
-      "concurrently": false,
-      "name": "idx_jobs_archive_input_fts",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "idx_jobs_archive_output_fts",
       "nameExplicit": true,
       "columns": [
         {
@@ -1462,13 +1836,12 @@
       "where": null,
       "with": "",
       "method": "gin",
-      "concurrently": false,
-      "name": "idx_jobs_archive_output_fts",
-      "entityType": "indexes",
-      "schema": "duron",
-      "table": "jobs_archive"
+      "entityType": "indexes"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "job_steps_active_job_id_jobs_active_id_fkey",
       "nameExplicit": false,
       "columns": ["job_id"],
       "schemaTo": "duron",
@@ -1476,12 +1849,12 @@
       "columnsTo": ["id"],
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
-      "name": "job_steps_active_job_id_jobs_active_id_fkey",
-      "entityType": "fks",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "fks"
     },
     {
+      "schema": "duron",
+      "table": "job_steps_archive",
+      "name": "job_steps_archive_job_id_jobs_archive_id_fkey",
       "nameExplicit": false,
       "columns": ["job_id"],
       "schemaTo": "duron",
@@ -1489,88 +1862,84 @@
       "columnsTo": ["id"],
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
-      "name": "job_steps_archive_job_id_jobs_archive_id_fkey",
-      "entityType": "fks",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "entityType": "fks"
     },
     {
-      "columns": ["client_id"],
-      "nameExplicit": false,
-      "name": "clients_pkey",
       "schema": "duron",
       "table": "clients",
+      "name": "clients_pkey",
+      "columns": ["client_id"],
+      "nameExplicit": false,
       "entityType": "pks"
     },
     {
-      "columns": ["id"],
-      "nameExplicit": false,
-      "name": "job_steps_active_pkey",
       "schema": "duron",
       "table": "job_steps_active",
+      "name": "job_steps_active_pkey",
+      "columns": ["id"],
+      "nameExplicit": false,
       "entityType": "pks"
     },
     {
-      "columns": ["id"],
-      "nameExplicit": false,
-      "name": "job_steps_archive_pkey",
       "schema": "duron",
       "table": "job_steps_archive",
+      "name": "job_steps_archive_pkey",
+      "columns": ["id"],
+      "nameExplicit": false,
       "entityType": "pks"
     },
     {
-      "columns": ["id"],
-      "nameExplicit": false,
-      "name": "jobs_active_pkey",
       "schema": "duron",
       "table": "jobs_active",
-      "entityType": "pks"
-    },
-    {
+      "name": "jobs_active_pkey",
       "columns": ["id"],
       "nameExplicit": false,
-      "name": "jobs_archive_pkey",
-      "schema": "duron",
-      "table": "jobs_archive",
       "entityType": "pks"
     },
     {
+      "schema": "duron",
+      "table": "jobs_archive",
+      "name": "jobs_archive_pkey",
+      "columns": ["id"],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_active",
+      "name": "unique_job_step_active_name_parent",
       "nameExplicit": true,
       "columns": ["job_id", "name", "parent_step_id"],
       "nullsNotDistinct": true,
-      "name": "unique_job_step_active_name_parent",
-      "entityType": "uniques",
-      "schema": "duron",
-      "table": "job_steps_active"
+      "entityType": "uniques"
     },
     {
-      "value": "\"status\" IN ('active','completed','failed','cancelled')",
+      "schema": "duron",
+      "table": "job_steps_active",
       "name": "job_steps_active_status_check",
-      "entityType": "checks",
-      "schema": "duron",
-      "table": "job_steps_active"
-    },
-    {
       "value": "\"status\" IN ('active','completed','failed','cancelled')",
+      "entityType": "checks"
+    },
+    {
+      "schema": "duron",
+      "table": "job_steps_archive",
       "name": "job_steps_archive_status_check",
-      "entityType": "checks",
-      "schema": "duron",
-      "table": "job_steps_archive"
+      "value": "\"status\" IN ('active','completed','failed','cancelled')",
+      "entityType": "checks"
     },
     {
-      "value": "\"status\" IN ('created','active','completed','failed','cancelled')",
+      "schema": "duron",
+      "table": "jobs_active",
       "name": "jobs_active_status_check",
-      "entityType": "checks",
-      "schema": "duron",
-      "table": "jobs_active"
+      "value": "\"status\" IN ('created','active','completed','failed','cancelled')",
+      "entityType": "checks"
     },
     {
-      "value": "\"status\" IN ('created','active','completed','failed','cancelled')",
-      "name": "jobs_archive_status_check",
-      "entityType": "checks",
       "schema": "duron",
-      "table": "jobs_archive"
+      "table": "jobs_archive",
+      "name": "jobs_archive_status_check",
+      "value": "\"status\" IN ('created','active','completed','failed','cancelled')",
+      "entityType": "checks"
     }
-  ],
-  "renames": []
+  ]
 }

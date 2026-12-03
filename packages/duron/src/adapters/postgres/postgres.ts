@@ -1,11 +1,15 @@
-import { join } from 'node:path'
-
+import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { migrate } from 'drizzle-orm/postgres-js/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
 import type { Options as PostgresOptions } from 'postgres'
 
-import { type AdapterOptions, PostgresBaseAdapter } from './base.js'
+import { driverEndTimeout, lifecycleFor } from '../../lifecycle.js'
+import type { WaitReadBudget } from '../../wait-read.js'
+
+import { type AdapterOptions, PostgresBaseAdapter, type PruneLockReplacement } from './base.js'
+import { pruneLockKeyText } from './prune-key.js'
+import { PostgresPruneLock } from './prune-lock.js'
 import type createSchema from './schema.js'
 
 // Only the table entries (exclude the `schema` PgSchema object)
@@ -27,6 +31,80 @@ export type DB = ReturnType<typeof drizzle<ReturnType<typeof defineRelations<Dri
  * @template Options - The adapter options type
  */
 export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any> | string> {
+  private pruneLock: PostgresPruneLock | undefined
+  /** The next lock replaces a lost one (see `_resetPruneLock`). */
+  private pruneLockReplaced = false
+
+  protected override async _executeWaitRead<T>(
+    budget: WaitReadBudget,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    // Arbitrary overrides can use this.db themselves. Pinning a transaction around
+    // those calls can deadlock a max:1 pool and would not bound their own SQL.
+    if (!this._waitReadsAreBuiltIn()) return super._executeWaitRead(budget, work)
+    budget.remaining('transaction acquisition')
+    let callback: Promise<T> | undefined
+    try {
+      return await this._transaction((tx) => {
+        callback = (async () => {
+          budget.remaining('transaction setup')
+          // Explicitly keep wait reads READ COMMITTED even with a different inherited
+          // default. Do not supply Drizzle config, which runs before our budget gate.
+          await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`)
+          budget.remaining('transaction setup result')
+          return this._withWaitRead(
+            tx,
+            budget,
+            async (remaining) => {
+              await tx.execute(sql`SELECT set_config('statement_timeout',
+              (CASE WHEN setting::bigint > 0 AND setting::bigint < ${remaining}
+                THEN setting::bigint ELSE ${remaining} END)::text, true)
+              FROM pg_settings WHERE name = 'statement_timeout'`)
+            },
+            work,
+          )
+        })().finally(() => {
+          budget.stage = 'transaction cleanup'
+        })
+        return callback
+      })
+    } finally {
+      // postgres.js can reject begin() on connection close before its callback
+      // finishes. Neither that race nor observer expiry discharges callback work.
+      await callback?.catch(() => undefined)
+    }
+  }
+
+  protected override _acquirePruneLock(): Promise<boolean> {
+    this.pruneLock ??= new PostgresPruneLock(
+      this.connection,
+      lifecycleFor(this),
+      (error) => this._retirePruning(error),
+      this.pruneLockReplaced,
+      pruneLockKeyText(this.schema),
+    )
+    return this.pruneLock.acquire()
+  }
+
+  protected override async _releasePruneLock(): Promise<void> {
+    await this.pruneLock?.release()
+  }
+
+  protected override async _closePruneLock(): Promise<void> {
+    await this.pruneLock?.faultClose()
+  }
+
+  protected override _pruneLockReplacement(): PruneLockReplacement {
+    return this.pruneLock?.replacementKind ?? 'none'
+  }
+
+  protected override _resetPruneLock(): void {
+    // Its session is confirmed closed and its obligations are done: forget them and the lock.
+    this.pruneLock?.dispose()
+    this.pruneLock = undefined
+    this.pruneLockReplaced = true
+  }
+
   /**
    * Initialize the database connection and Drizzle instance.
    */
@@ -49,6 +127,9 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
         },
       },
       relations,
+      // Pinned Drizzle no-cache statement gate, including migration/session SQL.
+      // Keep the driver's debug callback observational, never a query veto.
+      logger: { logQuery: () => this._assertSql() },
     })
   }
 
@@ -63,13 +144,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected override async _start() {
-    if (this.migrateOnStart) {
-      await migrate(this.db, {
-        migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-        migrationsTable: 'migrations',
-        migrationsSchema: 'duron',
-      })
-    }
+    await this._migrateOnStart((tx, config) => migrate(tx as unknown as typeof this.db, config))
     await super._start()
   }
 
@@ -79,10 +154,10 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    *
    * @returns Promise resolving to `true` if stopped successfully, `false` otherwise
    */
-  protected override async _stop() {
-    await this.db.$client.end({
-      timeout: 5_000,
-    })
+  protected override async _close() {
+    if (this.ownedClosed) return
+    await this.db.$client.end({ timeout: driverEndTimeout(lifecycleFor(this)) })
+    await super._close()
   }
 
   // ============================================================================
@@ -97,12 +172,17 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    * @returns Promise resolving to `void`
    */
   protected override async _notify(event: string, data: any): Promise<void> {
+    if (!this._allowNotification(event, data)) return
     this.logger?.debug({ event, data }, `[PostgresAdapter] Notify ${event}`)
-    await this.db.$client
-      .notify(`${this.schema}.${event}`, JSON.stringify(data))
-      .catch((err: Error) => {
-        this.logger?.error({ err, data }, `[PostgresAdapter] Failed to notify ${event}`)
-      })
+    let stage: 'preparation' | 'submission' = 'preparation'
+    try {
+      const channel = `${this.schema}.${event}`
+      const payload = JSON.stringify(data)
+      stage = 'submission'
+      await this.db.$client.notify(channel, payload)
+    } catch (err) {
+      this._reportNotificationFailure(event, data, stage, err)
+    }
   }
 
   /**
@@ -116,8 +196,9 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
     event: string,
     callback: (payload: string) => void,
   ): Promise<{ unlisten: () => void }> {
+    this._assertSql()
     return await this.db.$client.listen(`${this.schema}.${event}`, (payload: string) => {
-      callback(payload)
+      if (lifecycleFor(this).accepting) callback(payload)
     })
   }
 }

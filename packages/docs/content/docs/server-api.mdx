@@ -176,12 +176,27 @@ Authenticate and receive JWT tokens.
 
 #### `GET /jobs`
 
-Get jobs with pagination, filtering, and sorting.
+Get matching jobs from active and archive storage with global sorting and pagination.
+Job records include input, output, and error, but not steps. Restored terminal jobs
+remain visible under their status filters.
+
+SQL adapters apply sort keys in the supplied order, followed by job ID for ties in the
+direction of the last sort key, so pages are stable while the jobs do not change. The
+default sort is `startedAt:desc`. Nulls sort last ascending and first descending; text
+uses byte order (Unicode code point order in a UTF-8 database), independent of the
+database locale; dates sort by their stored microsecond precision; and `duration` sorts
+numeric `durationMs`. Unfiltered sorts by `createdAt`, `startedAt` and `status` use
+indexes; filtered listings may scan and sort the matching jobs instead.
+
+`total` includes all matching jobs even when the page is empty. Count and page are
+separate queries, not a method-wide or cross-request snapshot. At most `pageSize`
+job payloads return from the database; payload size, database work, and latency are
+not bounded by this limit.
 
 **Query Parameters:**
 
 - `page` - Page number (default: 1)
-- `pageSize` - Items per page (default: 20, max: 1000)
+- `pageSize` - Items per page (default: 10, max: 1000)
 - `fStatus` - Filter by status (comma-separated or multiple params)
 - `fActionName` - Filter by action name (comma-separated or multiple params)
 - `fGroupKey` - Filter by group key (comma-separated or multiple params)
@@ -202,36 +217,43 @@ Get jobs with pagination, filtering, and sorting.
 GET /api/jobs?page=1&pageSize=20&fStatus=active,completed&sort=createdAt:desc
 ```
 
-**Response:**
+**Response:** `{ jobs, total, page, pageSize }`. Timestamps are serialized as ISO
+strings (or `null` for nullable timestamps); `durationMs` is a number or `null`.
 
 ```json
 {
-  "data": [
+  "jobs": [
     {
       "id": "uuid",
       "actionName": "sendEmail",
+      "groupKey": "user-123",
       "description": "Send email to user@example.com",
       "status": "completed",
       "input": { "to": "user@example.com" },
       "output": { "success": true },
-      "createdAt": "2024-01-01T00:00:00Z",
-      "startedAt": "2024-01-01T00:00:01Z",
-      "finishedAt": "2024-01-01T00:00:05Z",
-      "updatedAt": "2024-01-01T00:00:05Z"
+      "error": null,
+      "timeoutMs": 60000,
+      "expiresAt": "2024-01-01T00:01:01.000Z",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "startedAt": "2024-01-01T00:00:01.000Z",
+      "finishedAt": "2024-01-01T00:00:05.000Z",
+      "updatedAt": "2024-01-01T00:00:05.000Z",
+      "concurrencyLimit": 1,
+      "concurrencyStepLimit": 1,
+      "actionConcurrencyLimit": null,
+      "clientId": "worker-1",
+      "durationMs": 4000
     }
   ],
-  "pagination": {
-    "page": 1,
-    "pageSize": 20,
-    "total": 100,
-    "totalPages": 5
-  }
+  "page": 1,
+  "pageSize": 20,
+  "total": 100
 }
 ```
 
 #### `GET /jobs/:id`
 
-Get a job by its ID.
+Get a job by its ID (all job fields, as in `GET /jobs`; `404` when it does not exist).
 
 **Response:**
 
@@ -265,7 +287,7 @@ Get job status and updatedAt timestamp.
 
 #### `POST /jobs/:id/cancel`
 
-Cancel a job.
+Cancel a job with [`client.cancelJob()`](/docs/client-api#canceljobjobid). `success` is `true` whenever the call does not fail; it does not tell whether the job was still running or waiting.
 
 **Response:**
 
@@ -278,7 +300,7 @@ Cancel a job.
 
 #### `POST /jobs/:id/retry`
 
-Retry a failed job.
+Retry a failed job. When the job cannot be retried, the response is `500` with an error message.
 
 **Response:**
 
@@ -292,7 +314,7 @@ Retry a failed job.
 
 #### `POST /jobs/:id/time-travel`
 
-Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status.
+Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status. Which steps are kept is described in [`timeTravelJob`](/docs/client-api#timetraveljobjobid-stepid). When the time travel is not possible, the response is `500` with an error message.
 
 **Request Body:**
 
@@ -349,37 +371,43 @@ Delete multiple jobs using the same query parameters as `GET /jobs`. Active jobs
 
 #### `GET /jobs/:id/steps`
 
-Get steps for a job with pagination and search.
+Get all matching steps from active and archive storage, ordered by `createdAt` ascending.
+This endpoint has no pagination.
 
 **Query Parameters:**
 
-- `page` - Page number (default: 1)
-- `pageSize` - Items per page (default: 20, max: 1000)
-- `search` - Fuzzy search in step names
-- `fUpdatedAfter` - Steps updated after this date (ISO string)
+- `search` - Optional search in step names or output. SQL adapters use case-insensitive
+  name matching (including SQL `%` and `_` wildcards) or English full-text output search.
+- `fUpdatedAfter` - Optional ISO date string. Only steps whose `updatedAt`, truncated to
+  milliseconds, is strictly greater than this date are returned, for either search branch.
 
-**Response:**
+**Response:** `{ steps, total }`, where `total` equals the number of returned steps after filtering.
+Output is searchable but omitted from this response; use `GET /steps/:id` to retrieve it.
 
 ```json
 {
-  "data": [
+  "steps": [
     {
       "id": "uuid",
       "jobId": "job-uuid",
+      "parentStepId": null,
+      "parallel": false,
       "name": "fetchUser",
       "status": "completed",
+      "error": null,
+      "timeoutMs": 30000,
+      "expiresAt": "2024-01-01T00:00:31Z",
+      "retriesLimit": 3,
+      "retriesCount": 0,
+      "delayedMs": null,
+      "historyFailedAttempts": {},
       "createdAt": "2024-01-01T00:00:00Z",
       "startedAt": "2024-01-01T00:00:01Z",
       "finishedAt": "2024-01-01T00:00:02Z",
       "updatedAt": "2024-01-01T00:00:02Z"
     }
   ],
-  "pagination": {
-    "page": 1,
-    "pageSize": 20,
-    "total": 5,
-    "totalPages": 1
-  }
+  "total": 1
 }
 ```
 
@@ -395,7 +423,6 @@ Get a step by its ID.
   "jobId": "job-uuid",
   "name": "fetchUser",
   "status": "completed",
-  "input": {},
   "output": { "id": "123", "name": "John" },
   "createdAt": "2024-01-01T00:00:00Z",
   "startedAt": "2024-01-01T00:00:01Z",
@@ -414,6 +441,70 @@ Get step status and updatedAt timestamp.
 {
   "status": "completed",
   "updatedAt": "2024-01-01T00:00:02Z"
+}
+```
+
+### Archive
+
+These endpoints call the Client's [archive methods](/docs/client-api#archive-methods). They require authentication.
+
+#### `GET /archive/stats`
+
+Get archive statistics.
+
+**Response:**
+
+```json
+{
+  "jobsCount": 1200,
+  "stepsCount": 5400,
+  "oldestJobDate": "2024-01-01T00:00:00Z",
+  "totalSizeBytes": 1048576,
+  "lastPrunedAt": "2024-02-01T03:00:00Z"
+}
+```
+
+#### `POST /archive/prune`
+
+Delete archived jobs that finished before a cutoff, with their steps.
+
+**Request Body:**
+
+```json
+{
+  "olderThan": "30d",
+  "batchSize": 1000,
+  "maxBatches": 100
+}
+```
+
+`olderThan` is a duration (`"30d"`, `"12h"`, ...), an ISO date string, or a timestamp in milliseconds. `batchSize` and `maxBatches` are optional.
+
+**Response:**
+
+```json
+{
+  "deletedJobs": 250
+}
+```
+
+#### `POST /archive/truncate`
+
+Delete every archived job and step. The body must confirm the request.
+
+**Request Body:**
+
+```json
+{
+  "confirm": true
+}
+```
+
+**Response:**
+
+```json
+{
+  "success": true
 }
 ```
 
@@ -440,17 +531,18 @@ Get action statistics.
 **Response:**
 
 ```json
-[
-  {
-    "name": "sendEmail",
-    "total": 100,
-    "completed": 95,
-    "failed": 3,
-    "active": 2,
-    "cancelled": 0,
-    "lastJobCreatedAt": "2024-01-01T00:00:00Z"
-  }
-]
+{
+  "actions": [
+    {
+      "name": "sendEmail",
+      "lastJobCreated": "2024-01-01T00:00:00Z",
+      "active": 2,
+      "completed": 95,
+      "failed": 3,
+      "cancelled": 0
+    }
+  ]
+}
 ```
 
 #### `GET /actions/metadata`
@@ -529,6 +621,8 @@ The authentication system uses a two-token approach:
 
 - **Access Token**: Short-lived token used for API requests (default: `'1h'`)
 - **Refresh Token**: Long-lived token used to obtain new access tokens (default: `'7d'`)
+
+The protected endpoints accept only an access token: a refresh token in the `Authorization` header gets `401`. `POST /refresh` accepts only a refresh token.
 
 Token expiration times can be configured via:
 

@@ -1,6 +1,11 @@
 import * as z from 'zod/mini'
 
-import { JOB_STATUSES, STEP_STATUSES } from '../constants.js'
+import {
+  JOB_STATUSES,
+  STEP_STATUS_CANCELLED,
+  STEP_STATUS_FAILED,
+  STEP_STATUSES,
+} from '../constants.js'
 
 // ============================================================================
 // Status Enums
@@ -53,6 +58,8 @@ export const JobSchema = z.object({
   updatedAt: DateSchema,
   concurrencyLimit: z.coerce.number(),
   concurrencyStepLimit: z.coerce.number(),
+  /** The action concurrency limit stored with the job; `null`: no action limit. */
+  actionConcurrencyLimit: z._default(z.nullable(z.number()), null),
   clientId: z.optional(z.nullable(z.string())),
   /** Duration in milliseconds (finishedAt - startedAt). Null if job hasn't finished. */
   durationMs: z._default(z.nullable(z.coerce.number()), null),
@@ -162,6 +169,11 @@ export const CreateJobOptionsSchema = z.object({
   concurrencyLimit: z.number(),
   /** The concurrency limit for steps within this job */
   concurrencyStepLimit: z.number(),
+  /**
+   * The action concurrency limit: the maximum number of running jobs of this action across
+   * all workers. `null` or absent: no action limit.
+   */
+  actionConcurrencyLimit: z.optional(z.nullable(z.number())),
   /** Optional description for the job */
   description: z.optional(z.nullable(z.string())),
 })
@@ -180,11 +192,29 @@ export const FetchOptionsSchema = z.object({
   batch: z.number(),
 })
 
+/**
+ * The final status of an active step of the job, written with the job's completion or
+ * failure (see `CompleteJobOptions.steps`). A step that is no longer active is not changed.
+ */
+export const StepFinalizationSchema = z.object({
+  /** The ID of a step of the job */
+  stepId: z.string(),
+  /** The final status of the step */
+  status: z.enum([STEP_STATUS_CANCELLED, STEP_STATUS_FAILED]),
+  /** The error data of a failed step */
+  error: z.optional(z.any()),
+})
+
 export const CompleteJobOptionsSchema = z.object({
   /** The ID of the job to complete */
   jobId: z.string(),
   /** The job output data */
   output: z.any(),
+  /**
+   * Final statuses of active steps, written in the same transaction as the completion: when
+   * the job is not completed (the guard does not match, or a write fails), no step changes.
+   */
+  steps: z.optional(z.array(StepFinalizationSchema)),
 })
 
 export const FailJobOptionsSchema = z.object({
@@ -192,10 +222,17 @@ export const FailJobOptionsSchema = z.object({
   jobId: z.string(),
   /** The error data */
   error: z.any(),
+  /** Final statuses of active steps, written with the failure (see `CompleteJobOptions`) */
+  steps: z.optional(z.array(StepFinalizationSchema)),
 })
 
 export const CancelJobOptionsSchema = z.object({
   /** The ID of the job to cancel */
+  jobId: z.string(),
+})
+
+export const ReleaseJobOptionsSchema = z.object({
+  /** The ID of the active job (owned by this adapter's client id) to return to the queue */
   jobId: z.string(),
 })
 
@@ -365,9 +402,11 @@ export type JobStepStatusResult = z.infer<typeof JobStepStatusResultSchema>
 export type CreateJobOptions = z.infer<typeof CreateJobOptionsSchema>
 export type RecoverJobsOptions = z.infer<typeof RecoverJobsOptionsSchema>
 export type FetchOptions = z.infer<typeof FetchOptionsSchema>
+export type StepFinalization = z.infer<typeof StepFinalizationSchema>
 export type CompleteJobOptions = z.infer<typeof CompleteJobOptionsSchema>
 export type FailJobOptions = z.infer<typeof FailJobOptionsSchema>
 export type CancelJobOptions = z.infer<typeof CancelJobOptionsSchema>
+export type ReleaseJobOptions = z.infer<typeof ReleaseJobOptionsSchema>
 export type RetryJobOptions = z.infer<typeof RetryJobOptionsSchema>
 export type DeleteJobOptions = z.infer<typeof DeleteJobOptionsSchema>
 export type DeleteJobsOptions = z.infer<typeof DeleteJobsOptionsSchema>

@@ -20,6 +20,8 @@ Jobs go through the following states:
 4. **`failed`** - Job failed with an error
 5. **`cancelled`** - Job was cancelled before completion
 
+A job can also go back from `active` to `created`: when its worker stops gracefully before the job finishes, or when recovery requeues the job of a dead worker. Its next run reuses the steps that already completed. See [How it works: releasing unfinished jobs](/docs/how-it-works#releasing-unfinished-jobs).
+
 ### Creating Jobs
 
 Jobs are created automatically when you call `runAction()`:
@@ -50,6 +52,12 @@ Each job has the following properties:
 - **`updatedAt`** - Timestamp when job was last updated
 - **`clientId`** - ID of the Duron instance that owns the job
 - **`checksum`** - Checksum of the action definition
+- **`timeoutMs`** - Timeout of the job (the action's `expire`)
+- **`expiresAt`** - When the running job expires
+- **`concurrencyLimit`** - Concurrency limit of the job's group
+- **`concurrencyStepLimit`** - Step concurrency limit of the job
+- **`actionConcurrencyLimit`** - The action's [`concurrency`](/docs/actions#concurrency) limit when the job was created, or `null` (no action limit)
+- **`durationMs`** - `finishedAt - startedAt` in milliseconds, or `null` before the job finished
 
 ### Querying Jobs
 
@@ -78,6 +86,8 @@ You can cancel a job:
 ```ts
 await client.cancelJob(jobId)
 ```
+
+A cancelled job is archived with every step marked `cancelled`. `cancelJob` returns `true` only when the job is running on this Client and was aborted in memory; a job this Client has claimed but not started never starts its handler. See [`cancelJob`](/docs/client-api#canceljobjobid) for the local and remote guarantees. For how cancellation interacts with concurrent step writes, completion, claims and recovery on PostgreSQL, and its limits, see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps).
 
 ### Retrying Jobs
 
@@ -539,12 +549,10 @@ Each step has the following properties:
 You can query steps for a job:
 
 ```ts
-// Get steps for a job
+// Get the steps of a job (no pagination; output is omitted)
 const result = await client.getJobSteps({
   jobId,
-  page: 1,
-  pageSize: 20,
-  search: 'fetch', // Fuzzy search in step names
+  search: 'fetch', // Optional: match step names or output
 })
 
 // Get a step by ID
@@ -553,7 +561,7 @@ const step = await client.getJobStepById(stepId)
 
 ### Step Concurrency
 
-Steps within an action respect the `steps.concurrency` limit. By default, up to 100 steps can run concurrently per action.
+The steps of one job respect the action's `steps.concurrency` limit. By default, up to 100 steps of a job can run concurrently.
 
 ```ts
 {

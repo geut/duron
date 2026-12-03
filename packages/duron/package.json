@@ -73,36 +73,51 @@
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.node.json",
+    "build": "rm -rf dist && tsc --project tsconfig.node.json",
     "dev": "tsc --watch --project tsconfig.node.json",
     "prepublishOnly": "bun run build",
-    "test": "bun test --concurrent",
-    "generate:postgres": "bunx --bun drizzle-kit generate --config ./src/adapters/postgres/drizzle.config.ts",
-    "typecheck": "tsc --noEmit"
+    "test": "bun run scripts/test-parallel.ts",
+    "test:serial": "bun test --timeout 10000",
+    "generate:postgres": "bunx --bun drizzle-kit generate --config ./drizzle.config.ts",
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
-    "@opentelemetry/api": "^1.9.0",
-    "@opentelemetry/resources": "^2.4.0",
-    "@opentelemetry/sdk-trace-base": "^2.4.0",
-    "@opentelemetry/sdk-trace-node": "^2.4.0",
-    "@opentelemetry/semantic-conventions": "^1.39.0",
     "@standard-schema/spec": "^1.1.0",
     "@standard-schema/utils": "^0.3.0",
-    "elysia": "^1.4.22",
-    "fastq": "^1.19.1",
-    "jose": "^6.1.2",
-    "p-retry": "^7.1.0",
-    "pino": "^10.1.0",
-    "zod": "^4.5.0"
+    "elysia": "^1.4.32",
+    "fastq": "^1.20.3",
+    "jose": "^6.2.18",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.3.14",
-    "@opentelemetry/core": "^2.4.0",
+    "@electric-sql/pglite": "^0.6.1",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/resources": "^3.1.1",
+    "@opentelemetry/sdk-trace": "^3.1.1",
     "@types/bun": "latest",
-    "@types/node": "^24.0.15",
-    "drizzle-kit": "^1.0.0-rc.4",
-    "drizzle-orm": "^1.0.0-rc.4",
-    "postgres": "^3.4.7",
+    "@types/node": "^26.6.11",
+    "drizzle-kit": "1.0.0-rc.6",
+    "drizzle-orm": "1.0.0-rc.6",
+    "p-retry": "^9.0.0",
+    "postgres": "^4.2.0",
     "typescript": "^7"
+  },
+  "peerDependencies": {
+    "@electric-sql/pglite": "^0.5.17 || ^0.6.0",
+    "@opentelemetry/api": "^1.9.0",
+    "drizzle-orm": "1.0.0-rc.6 || ^1.0.0",
+    "postgres": "^4.1.1"
+  },
+  "peerDependenciesMeta": {
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

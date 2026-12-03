@@ -1,6 +1,6 @@
 'use client'
 
-import type { ColumnSizingState, VisibilityState } from '@tanstack/react-table'
+import type { ColumnSizingState, ColumnVisibilityState } from '@tanstack/react-table'
 import {
   createContext,
   type ReactNode,
@@ -27,7 +27,7 @@ interface MobileLayout {
 
 interface JobsTableConfig {
   /** Column visibility state */
-  columnVisibility: VisibilityState
+  columnVisibility: ColumnVisibilityState
   /** Column sizing state */
   columnSizing: ColumnSizingState
 }
@@ -49,14 +49,14 @@ interface LayoutContextValue {
   setDesktopHorizontalSizes: (sizes: number[]) => void
   setDesktopVerticalSizes: (sizes: number[]) => void
   setMobileVerticalSizes: (sizes: number[]) => void
-  setJobsTableColumnVisibility: (visibility: VisibilityState) => void
+  setJobsTableColumnVisibility: (visibility: ColumnVisibilityState) => void
   setJobsTableColumnSizing: (sizing: ColumnSizingState) => void
 }
 
 const STORAGE_KEY = 'duron-layout-config'
 
 /** Default column visibility for the jobs table */
-const DEFAULT_JOBS_TABLE_COLUMN_VISIBILITY: VisibilityState = {
+const DEFAULT_JOBS_TABLE_COLUMN_VISIBILITY: ColumnVisibilityState = {
   'Client ID': false,
 }
 
@@ -191,7 +191,7 @@ export function LayoutProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  const setJobsTableColumnVisibility = useCallback((visibility: VisibilityState) => {
+  const setJobsTableColumnVisibility = useCallback((visibility: ColumnVisibilityState) => {
     setConfig((prev) => {
       const next = { ...prev, jobsTable: { ...prev.jobsTable, columnVisibility: visibility } }
       saveConfig(next)

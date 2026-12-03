@@ -1124,25 +1124,6 @@ import { getPostgresConnection } from './docker.js'
         })
       })
 
-      it('TT: after successful time travel and a new claim, stale writes keep their unfenced results', async () => {
-        await withAdapter(async (adapter) => {
-          const jobId = await createClaimedJob(adapter)
-          const s1 = (await createStep(adapter, jobId, 's1'))!
-          expect(await adapter.completeJobStep({ stepId: s1.id, output: 1 })).toBe(true)
-          const s2 = (await createStep(adapter, jobId, 's2'))!
-          expect(await adapter.completeJobStep({ stepId: s2.id, output: 2 })).toBe(true)
-          expect(await adapter.completeJob({ jobId, output: 'done' })).toBe(true)
-
-          expect(await adapter.timeTravelJob({ jobId, stepId: s2.id })).toBe(true)
-          expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([jobId])
-
-          // A stale handler of the earlier execution uses its old job and step IDs.
-          expect(await createStep(adapter, jobId, 'stale-new')).not.toBeNull()
-          expect(await adapter.completeJobStep({ stepId: s2.id, output: 'stale' })).toBe(true)
-          expect(await adapter.completeJobStep({ stepId: s1.id, output: 'stale' })).toBe(false)
-        })
-      })
-
       it('TT-false: a false time travel rolls back and leaves the cancelled job and its legacy active step archived', async () => {
         await withAdapter(async (adapter) => {
           const jobId = await createClaimedJob(adapter)

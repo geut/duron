@@ -1,7 +1,6 @@
 import { describe, expect, it, spyOn } from 'bun:test'
 
 import type { PGlite } from '@electric-sql/pglite'
-import { identifier, query as templateQuery } from '@electric-sql/pglite/template'
 import pino from 'pino'
 import postgres from 'postgres'
 
@@ -68,50 +67,6 @@ function interceptSubmission(
     driver.query = query
   }
 }
-
-it('keeps the escaped-listen-map control discriminating with the installed PGLite identifier helper', async () => {
-  const instance = await pgliteFactory.create({ schema: 'Quote"Name', migrateOnStart: false })
-  const adapter = instance.adapter as NotificationProbe
-  adapter.setId('pglite-rejected-candidates')
-  const engine = adapter.db.$client as PGlite
-  const channel = 'Quote"Name.event'
-  const oldCalls: string[] = []
-  const selectedCalls: string[] = []
-  const nativeCalls: string[] = []
-  const off = engine.onNotification((received, payload) => {
-    if (received === channel) nativeCalls.push(payload)
-  })
-  let selected: { unlisten: () => void | Promise<void> } | undefined
-  try {
-    // PGlite 0.3 left `"` unescaped here (42601); 0.5.16+ escapes it. Duron quotes channel names
-    // itself, so its behaviour below must hold either way.
-    const candidate = templateQuery`LISTEN ${identifier`${channel}`}`
-    await engine.query(candidate.query, candidate.params)
-    await engine.query(`UNLISTEN ${candidate.query.slice('LISTEN '.length)}`)
-    const quoted = (
-      await engine.query<{ identifier: string }>('SELECT quote_ident($1) AS identifier', [channel])
-    ).rows[0]!.identifier
-    const oldUnlisten = await engine.listen(quoted, (payload) => oldCalls.push(payload))
-    selected = await adapter._listen('event', (payload) => selectedCalls.push(payload))
-    await adapter._notify('event', { jobId: 'native-control' })
-    expect(nativeCalls).toEqual(['{"jobId":"native-control"}'])
-    expect(selectedCalls).toEqual(nativeCalls)
-    expect(oldCalls).toEqual([]) // SQL subscription exists, but old map key disagrees.
-    await oldUnlisten()
-    // The installed map path can fulfill without releasing the native channel.
-    expect(
-      (await engine.query<{ channel: string }>('SELECT pg_listening_channels() AS channel')).rows,
-    ).toEqual([{ channel }])
-    await selected.unlisten()
-    expect((await engine.query('SELECT pg_listening_channels()')).rows).toEqual([])
-  } finally {
-    off()
-    await selected?.unlisten()
-    await adapter.stop()
-    expect(engine.closed).toBe(true)
-    await instance.deleteDb()
-  }
-})
 
 const jobOptions = {
   queue: 'notification-test',

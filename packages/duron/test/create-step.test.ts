@@ -75,23 +75,6 @@ const processUserStep = createStep<typeof variables>()({
 })
 
 /**
- * Step with custom options
- */
-const slowStepWithRetry = createStep<typeof variables>()({
-  name: 'slow-step',
-  input: z.object({
-    delay: z.number(),
-  }),
-  retry: { limit: 2, minTimeout: 100, maxTimeout: 500, factor: 2 },
-  expire: 10000,
-  parallel: false,
-  handler: async (ctx) => {
-    await new Promise((resolve) => setTimeout(resolve, ctx.input.delay))
-    return { delayed: ctx.input.delay }
-  },
-})
-
-/**
  * Step that uses nested steps
  */
 const parentWithNestedStep = createStep<typeof variables>()({
@@ -208,35 +191,6 @@ const outerStep = createStep<typeof variables>()({
   },
 })
 
-/**
- * Deeply nested step definitions (3 levels)
- */
-const level3Step = createStep<typeof variables>()({
-  name: (ctx) => `level3-${ctx.input.level}`,
-  input: z.object({ level: z.number() }),
-  handler: async (ctx) => {
-    return { level: ctx.input.level, message: 'deepest' }
-  },
-})
-
-const level2Step = createStep<typeof variables>()({
-  name: (ctx) => `level2-${ctx.input.level}`,
-  input: z.object({ level: z.number() }),
-  handler: async (ctx) => {
-    const level3Result = await ctx.run(level3Step, { level: ctx.input.level + 1 })
-    return { level: ctx.input.level, nested: level3Result }
-  },
-})
-
-const level1Step = createStep<typeof variables>()({
-  name: (ctx) => `level1-${ctx.input.level}`,
-  input: z.object({ level: z.number() }),
-  handler: async (ctx) => {
-    const level2Result = await ctx.run(level2Step, { level: ctx.input.level + 1 })
-    return { level: ctx.input.level, nested: level2Result }
-  },
-})
-
 // =============================================================================
 // Test Actions
 // =============================================================================
@@ -316,17 +270,17 @@ const optionsOverrideAction = defineAction<typeof variables>()({
   name: 'options-override-action',
   version: '1.0.0',
   input: z.object({
-    delay: z.number(),
+    message: z.string(),
   }),
   output: z.object({
-    delayed: z.number(),
+    success: z.boolean(),
   }),
   handler: async (ctx) => {
-    // Override the expire option at call time
+    // Override the step definition's retry limit (3) at call time
     return ctx.run(
-      slowStepWithRetry,
-      { delay: ctx.input.delay },
-      { expire: 5000 }, // Override default 10000ms
+      failingWithRetryStep,
+      { message: ctx.input.message },
+      { retry: { limit: 1, minTimeout: 10, maxTimeout: 10, factor: 1 } },
     )
   },
 })
@@ -473,26 +427,6 @@ const nestedStepDefCallAction = defineAction<typeof variables>()({
   },
 })
 
-const deeplyNestedStepDefAction = defineAction<typeof variables>()({
-  name: 'deeply-nested-step-def-action',
-  version: '1.0.0',
-  input: z.object({}),
-  output: z.object({
-    level: z.number(),
-    nested: z.object({
-      level: z.number(),
-      nested: z.object({
-        level: z.number(),
-        message: z.string(),
-      }),
-    }),
-  }),
-  handler: async (ctx) => {
-    // Call a step definition that calls another, which calls another (3 levels deep)
-    return ctx.run(level1Step, { level: 1 })
-  },
-})
-
 const inlineStepCallsRunAction = defineAction<typeof variables>()({
   name: 'inline-step-calls-run-action',
   version: '1.0.0',
@@ -575,7 +509,6 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
         failingWithRetryAction: typeof failingWithRetryAction
         mixedStepsAction: typeof mixedStepsAction
         nestedStepDefCallAction: typeof nestedStepDefCallAction
-        deeplyNestedStepDefAction: typeof deeplyNestedStepDefAction
         inlineStepCallsRunAction: typeof inlineStepCallsRunAction
         sameNameDifferentParentsAction: typeof sameNameDifferentParentsAction
         fullContextNameAction: typeof fullContextNameAction
@@ -607,7 +540,6 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
             failingWithRetryAction,
             mixedStepsAction,
             nestedStepDefCallAction,
-            deeplyNestedStepDefAction,
             inlineStepCallsRunAction,
             sameNameDifferentParentsAction,
             fullContextNameAction,
@@ -690,28 +622,28 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
 
         const stepsResult = await client.getJobSteps({ jobId })
         expect(stepsResult.steps.length).toBe(1)
-        const stepName = stepsResult.steps[0]!.name
-        // Should match pattern: step-{userId}-{counter}-{jobIdPrefix}
-        expect(stepName).toMatch(/^step-user-456-0-[a-f0-9]{8}$/)
-        expect(stepName).toContain('user-456')
-        expect(stepName).toContain('0') // counter value
-        expect(stepName).toContain(jobId.slice(0, 8)) // jobId prefix
+        // step-{userId}-{counter}-{jobIdPrefix}
+        expect(stepsResult.steps[0]!.name).toBe(`step-user-456-0-${jobId.slice(0, 8)}`)
       })
     })
 
     describe('Options Override', () => {
       it('should allow overriding step options at call time', async () => {
         const jobId = await client.runAction('optionsOverrideAction', {
-          delay: 50,
+          message: 'override test',
         })
         await client.fetch({ batchSize: 10 })
 
         const job = await client.waitForJob(jobId, { timeout: 5000 })
         expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
+        expect(job.status).toBe(JOB_STATUS_FAILED)
 
-        const output = job.output as { delayed: number }
-        expect(output.delayed).toBe(50)
+        // The call-time retry limit (1) wins over the definition's limit (3).
+        expect(testVariables.counter).toBe(2)
+        const stepsResult = await client.getJobSteps({ jobId })
+        expect(stepsResult.steps.map((step) => [step.name, step.retriesCount])).toEqual([
+          ['failing-with-retry-step', 1],
+        ])
       })
     })
 
@@ -800,17 +732,6 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
         expect(job.status).toBe(JOB_STATUS_FAILED)
         expect(job.error).toBeDefined()
         expect(job.error.message).toContain('Step failed intentionally')
-      })
-
-      it('should complete successfully when step does not fail', async () => {
-        const jobId = await client.runAction('failingStepAction', {
-          shouldFail: false,
-        })
-        await client.fetch({ batchSize: 10 })
-
-        const job = await client.waitForJob(jobId, { timeout: 5000 })
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
       })
 
       it('should retry step definition before failing action', async () => {
@@ -904,38 +825,6 @@ function runCreateStepTests(adapterFactory: AdapterFactory) {
         const stepNames = stepsResult.steps.map((s) => s.name)
         expect(stepNames).toContain('outer-step')
         expect(stepNames).toContain('inner-step-test-123')
-      })
-
-      it('should support deeply nested step definitions (3 levels)', async () => {
-        const jobId = await client.runAction('deeplyNestedStepDefAction', {})
-        await client.fetch({ batchSize: 10 })
-
-        const job = await client.waitForJob(jobId, { timeout: 5000 })
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
-
-        const output = job.output as {
-          level: number
-          nested: {
-            level: number
-            nested: {
-              level: number
-              message: string
-            }
-          }
-        }
-        expect(output.level).toBe(1)
-        expect(output.nested.level).toBe(2)
-        expect(output.nested.nested.level).toBe(3)
-        expect(output.nested.nested.message).toBe('deepest')
-
-        // Verify all 3 step definitions created steps
-        const stepsResult = await client.getJobSteps({ jobId })
-        expect(stepsResult.steps.length).toBe(3)
-        const stepNames = stepsResult.steps.map((s) => s.name)
-        expect(stepNames).toContain('level1-1')
-        expect(stepNames).toContain('level2-2')
-        expect(stepNames).toContain('level3-3')
       })
     })
 

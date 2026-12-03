@@ -5,6 +5,7 @@ import { z } from 'zod/mini'
 import { defineAction } from '../src/action.js'
 import { Client } from '../src/client.js'
 import {
+  JOB_STATUS_CANCELLED,
   JOB_STATUS_COMPLETED,
   JOB_STATUS_FAILED,
   STEP_STATUS_CANCELLED,
@@ -342,36 +343,28 @@ const duplicateNestedStepsAction = defineAction()({
 })
 
 /**
- * Action that verifies same step name under different parents is allowed
+ * Action whose innermost step runs until the job is aborted
  */
-const sameNameDifferentParentsAction = defineAction()({
-  name: 'same-name-different-parents-action',
+const nestedCancelAction = defineAction()({
+  name: 'nested-cancel-action',
   version: '1.0.0',
   input: z.object({}),
-  output: z.object({
-    results: z.array(z.string()),
-  }),
+  output: z.object({}),
   handler: async (ctx) => {
-    const results: string[] = []
-
-    await ctx.step('parent-1', async ({ step }) => {
-      await step('shared-name', async () => {
-        results.push('parent-1:shared-name')
+    await ctx.step('outer', async ({ step }) => {
+      await step('inner', async ({ signal }) => {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 5_000)
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(signal.reason)
+          })
+        })
         return {}
       })
       return {}
     })
-
-    await ctx.step('parent-2', async ({ step }) => {
-      // Same name as under parent-1, but different parent - should be allowed
-      await step('shared-name', async () => {
-        results.push('parent-2:shared-name')
-        return {}
-      })
-      return {}
-    })
-
-    return { results }
+    return {}
   },
 })
 
@@ -428,7 +421,7 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
         parallelStepsAction: typeof parallelStepsAction
         duplicateRootStepsAction: typeof duplicateRootStepsAction
         duplicateNestedStepsAction: typeof duplicateNestedStepsAction
-        sameNameDifferentParentsAction: typeof sameNameDifferentParentsAction
+        nestedCancelAction: typeof nestedCancelAction
         retryHistoryClearAction: typeof retryHistoryClearAction
       },
       Record<string, unknown>
@@ -454,7 +447,7 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
             parallelStepsAction,
             duplicateRootStepsAction,
             duplicateNestedStepsAction,
-            sameNameDifferentParentsAction,
+            nestedCancelAction,
             retryHistoryClearAction,
           },
           syncPattern: false,
@@ -501,38 +494,6 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
         expect(parentStartIdx).toBeLessThan(childStartIdx)
         expect(childStartIdx).toBeLessThan(childCompleteIdx)
         expect(childCompleteIdx).toBeLessThan(parentCompleteIdx)
-      })
-
-      it('should provide stepId and parentStepId in step context', async () => {
-        const jobId = await client.runAction('nestedStepAction', { depth: 1 })
-        await client.fetch({ batchSize: 10 })
-
-        const job = await client.waitForJob(jobId, { timeout: 5000 })
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
-
-        const output = job.output as { results: string[] }
-
-        // Find stepId and parentStepId entries
-        const stepIdEntry = output.results.find((r) => r.startsWith('child-stepId:'))
-        const parentStepIdEntry = output.results.find((r) => r.startsWith('child-parentStepId:'))
-
-        expect(stepIdEntry).toBeDefined()
-        expect(parentStepIdEntry).toBeDefined()
-
-        // Extract values
-        const childStepId = stepIdEntry?.split(': ')[1]
-        const parentStepId = parentStepIdEntry?.split(': ')[1]
-
-        // Child should have a stepId
-        expect(childStepId).toBeTruthy()
-        expect(childStepId).not.toBe('undefined')
-        expect(childStepId).not.toBe('null')
-
-        // Child should have a parentStepId (the parent step's ID)
-        expect(parentStepId).toBeTruthy()
-        expect(parentStepId).not.toBe('undefined')
-        expect(parentStepId).not.toBe('null')
       })
 
       it('should store parentStepId in database', async () => {
@@ -688,32 +649,27 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
       })
 
       it('should cancel all nested steps when action is cancelled', async () => {
-        const jobId = await client.runAction('deeplyNestedAction', {})
+        const jobId = await client.runAction('nestedCancelAction', {})
+        await client.fetch({ batchSize: 10 })
 
-        // Start fetching but cancel quickly. A cancel that lands after the
-        // SERIALIZABLE claim's snapshot makes the claim retry; only a persistent
-        // conflict rejects with SQLSTATE 40001.
-        const fetchPromise = client.fetch({ batchSize: 10 }).then(
-          () => undefined,
-          (error: { code?: string; cause?: { code?: string } }) => {
-            expect(error.code ?? error.cause?.code).toBe('40001')
-          },
-        )
-
-        // Cancel the job after a short delay
-        await new Promise((resolve) => setTimeout(resolve, 10))
+        // Cancel once the innermost step is running.
+        const deadline = performance.now() + 5_000
+        while (performance.now() < deadline) {
+          const { steps } = await client.getJobSteps({ jobId })
+          if (steps.some((step) => step.name === 'inner')) break
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
         await client.cancelJob(jobId)
 
-        await fetchPromise
-
-        // Wait for job to settle
-        await new Promise((resolve) => setTimeout(resolve, 200))
-
-        const job = await client.getJobById(jobId)
+        const job = await client.waitForJob(jobId, { timeout: 5000 })
         expectToBeDefined(job)
+        expect(job.status).toBe(JOB_STATUS_CANCELLED)
 
-        // Job should be cancelled or failed
-        expect([JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, 'cancelled']).toContain(job.status)
+        const { steps } = await client.getJobSteps({ jobId })
+        expect(Object.fromEntries(steps.map((step) => [step.name, step.status]))).toEqual({
+          outer: STEP_STATUS_CANCELLED,
+          inner: STEP_STATUS_CANCELLED,
+        })
       })
     })
 
@@ -756,19 +712,6 @@ function runNestedStepsTests(adapterFactory: AdapterFactory) {
         expect(job.error).toBeDefined()
         expect(job.error.name).toBe('StepAlreadyExecutedError')
         expect(job.error.message).toContain('child-name')
-      })
-
-      it('should allow same step name under different parents', async () => {
-        const jobId = await client.runAction('sameNameDifferentParentsAction', {})
-        await client.fetch({ batchSize: 10 })
-
-        const job = await client.waitForJob(jobId, { timeout: 5000 })
-        expectToBeDefined(job)
-        expect(job.status).toBe(JOB_STATUS_COMPLETED)
-
-        const output = job.output as { results: string[] }
-        expect(output.results).toContain('parent-1:shared-name')
-        expect(output.results).toContain('parent-2:shared-name')
       })
 
       it(

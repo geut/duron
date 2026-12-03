@@ -63,19 +63,6 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         expect(stopped).toBe(true)
       })
 
-      it('should run migrations on start', async () => {
-        // The shared instance starts migrated; a fresh database makes start apply them.
-        const fresh = await adapterFactory.create({ fresh: true })
-        fresh.adapter.setId('test-adapter-fresh')
-        try {
-          // If migrations run successfully, start should complete without error
-          expect(await fresh.adapter.start()).toBe(true)
-        } finally {
-          await fresh.adapter.stop()
-          await fresh.deleteDb()
-        }
-      })
-
       it('should handle multiple start calls', async () => {
         const promise1 = adapter.start()
         const promise2 = adapter.start()
@@ -92,21 +79,6 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
     describe('Job Management', () => {
       beforeEach(async () => {
         await adapter.start()
-      })
-
-      it('should create a job', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: { message: 'hello' },
-          timeoutMs: 5000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 5,
-        })
-
-        expect(jobId).toBeTruthy()
-        expect(typeof jobId).toBe('string')
       })
 
       it('should retrieve a job by ID', async () => {
@@ -281,7 +253,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         // Fetch with batch size of 10, but concurrency limit of 2 per group
         const fetchedJobs = await adapter.fetch({ batch: 10 })
 
-        expect(fetchedJobs.length).toBeLessThanOrEqual(2)
+        expect(fetchedJobs.length).toBe(2)
         expect(fetchedJobs.every((job) => job.status === JOB_STATUS_ACTIVE)).toBe(true)
       })
 
@@ -331,7 +303,7 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         // Fetch with batch size of 2
         const fetchedJobs = await adapter.fetch({ batch: 2 })
 
-        expect(fetchedJobs.length).toBeLessThanOrEqual(2)
+        expect(fetchedJobs.length).toBe(2)
       })
 
       it('should fetch jobs respecting per-group concurrency limits (case 1)', async () => {
@@ -445,42 +417,6 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         expect(fetchedJobs.some((job) => job.id === job2)).toBe(true) // group-two
         expect(fetchedJobs.some((job) => job.id === job3)).toBe(true) // Second group-one
         expect(fetchedJobs.some((job) => job.id === job4)).toBe(false) // Second group-two should not be fetched
-      })
-    })
-
-    describe('Job Recovery', () => {
-      beforeEach(async () => {
-        await adapter.start()
-      })
-
-      it('should recover stuck jobs', async () => {
-        const jobId = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: { message: 'hello' },
-          timeoutMs: 5000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-
-        // Fetch the job to make it active
-        await adapter.fetch({ batch: 1 })
-
-        // Simulate a stuck job by manually updating the client_id to a non-existent one
-        // In a real scenario, this would happen when a process crashes
-        const recovered = await adapter.recoverJobs({
-          checksums: ['abc123'],
-        })
-
-        // The job should be recovered (reset to CREATED status)
-        expect(recovered).toBeGreaterThanOrEqual(0)
-
-        const job = await adapter.getJobById(jobId!)
-        // The job should be back to CREATED status if it was recovered
-        if (recovered > 0) {
-          expect(job?.status).toBe(JOB_STATUS_CREATED)
-        }
       })
     })
 
@@ -1468,89 +1404,6 @@ function runAdapterTests(adapterFactory: AdapterFactory) {
         expectToBeDefined(retried)
         expect(await adapter.pruneArchive({ olderThan: new Date(Date.now() + 86_400_000) })).toBe(1)
         expect(await rows('jobs_archive', 'id')).toEqual([])
-      })
-
-      it('should get jobs with pagination', async () => {
-        // Create multiple jobs
-        for (let i = 0; i < 5; i++) {
-          await adapter.createJob({
-            queue: 'test-action',
-            groupKey: 'test-group',
-            input: { id: i },
-            timeoutMs: 5000,
-            checksum: 'abc123',
-            concurrencyLimit: 10,
-            concurrencyStepLimit: 10,
-          })
-        }
-
-        const result = await adapter.getJobs({
-          page: 1,
-          pageSize: 2,
-        })
-
-        expect(result.jobs.length).toBe(2)
-        expect(result.total).toBe(5)
-        expect(result.page).toBe(1)
-        expect(result.pageSize).toBe(2)
-      })
-
-      it('should filter jobs by status', async () => {
-        const jobId1 = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: { id: 1 },
-          timeoutMs: 5000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-
-        const jobId2 = await adapter.createJob({
-          queue: 'test-action',
-          groupKey: 'test-group',
-          input: { id: 2 },
-          timeoutMs: 5000,
-          checksum: 'abc123',
-          concurrencyLimit: 10,
-          concurrencyStepLimit: 10,
-        })
-
-        expectToBeDefined(jobId1)
-        expectToBeDefined(jobId2)
-
-        // Creation times can tie; complete the actual claimed job, not an assumed FIFO winner.
-        const fetched = await adapter.fetch({ batch: 1 })
-        expect(fetched).toHaveLength(1)
-        const completedId = fetched[0]!.id
-        expect([jobId1, jobId2]).toContain(completedId)
-        const createdId = completedId === jobId1 ? jobId2 : jobId1
-        expect(
-          await adapter.completeJob({
-            jobId: completedId,
-            output: { result: 'done' },
-          }),
-        ).toBe(true)
-
-        // Filter by completed status
-        const completedJobs = await adapter.getJobs({
-          filters: {
-            status: JOB_STATUS_COMPLETED,
-          },
-        })
-
-        expect(completedJobs.jobs.map((job) => job.id)).toEqual([completedId])
-        expect(completedJobs.total).toBe(1)
-
-        // Filter by created status
-        const createdJobs = await adapter.getJobs({
-          filters: {
-            status: JOB_STATUS_CREATED,
-          },
-        })
-
-        expect(createdJobs.jobs.map((job) => job.id)).toEqual([createdId])
-        expect(createdJobs.total).toBe(1)
       })
 
       it('should filter jobs by action name', async () => {

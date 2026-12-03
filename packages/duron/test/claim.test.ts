@@ -707,6 +707,10 @@ import { getPostgresConnection } from './docker.js'
     return { folder, remove: () => rm(root, { recursive: true, force: true }) }
   }
 
+  // Start applies every pending migration: the claim lock migration and any later one.
+  const allMigrations = async () =>
+    (await readdir(MIGRATIONS)).filter((name) => /^\d{14}_/.test(name)).length
+
   const insertJob = sql`
   INSERT INTO duron.jobs_active (action_name, group_key, checksum, timeout_ms,
     concurrency_limit, concurrency_step_limit)
@@ -730,7 +734,6 @@ import { getPostgresConnection } from './docker.js'
         await migratePglite(old, { migrationsFolder: earlier.folder, ...MIGRATION_CONFIG })
         expect(rowsOf(await old.execute(claimLockExists))[0]!['present']).toBe(false)
         const id = rowsOf(await old.execute(insertJob))[0]!['id'] as string
-        const before = rowsOf(await old.execute(appliedMigrations))[0]!['count'] as number
         await old.$client.close()
 
         const adapter = new PGLiteAdapter({ connection: dataDir, migrateOnStart: true })
@@ -741,7 +744,9 @@ import { getPostgresConnection } from './docker.js'
             adapter as unknown as { db: { execute: (query: unknown) => Promise<unknown> } }
           ).db
           expect(rowsOf(await db.execute(claimLockExists))[0]!['present']).toBe(true)
-          expect(rowsOf(await db.execute(appliedMigrations))[0]!['count']).toBe(before + 1)
+          expect(rowsOf(await db.execute(appliedMigrations))[0]!['count']).toBe(
+            await allMigrations(),
+          )
           expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([id])
         } finally {
           await adapter.stop()
@@ -764,14 +769,15 @@ import { getPostgresConnection } from './docker.js'
           await migratePostgres(old, { migrationsFolder: earlier.folder, ...MIGRATION_CONFIG })
           expect(rowsOf(await old.execute(claimLockExists))[0]!['present']).toBe(false)
           const id = rowsOf(await old.execute(insertJob))[0]!['id'] as string
-          const before = rowsOf(await old.execute(appliedMigrations))[0]!['count'] as number
 
           const adapter = new PostgresAdapter({ connection: CONNECTION_URL, migrateOnStart: true })
           adapter.setId('upgrade-adapter')
           await adapter.start()
           try {
             expect(rowsOf(await old.execute(claimLockExists))[0]!['present']).toBe(true)
-            expect(rowsOf(await old.execute(appliedMigrations))[0]!['count']).toBe(before + 1)
+            expect(rowsOf(await old.execute(appliedMigrations))[0]!['count']).toBe(
+              await allMigrations(),
+            )
             expect((await adapter.fetch({ batch: 1 })).map((job) => job.id)).toEqual([id])
           } finally {
             await adapter.stop()

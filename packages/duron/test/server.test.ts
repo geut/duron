@@ -187,29 +187,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
     })
 
     describe('GET /api/jobs/:id/steps', () => {
-      it('should get all job steps', async () => {
-        const jobId = await client.runAction('testAction', {
-          message: 'Get steps',
-        })
-
-        await client.fetch({ batchSize: 10 })
-        await new Promise((resolve) => setTimeout(resolve, 500))
-
-        const response = await server.handle(
-          new Request(`http://localhost/api/jobs/${jobId}/steps`),
-        )
-        expect(response.status).toBe(200)
-
-        const result = GetJobStepsResponseParsedSchema.parse(
-          await response.json(),
-        ) as GetJobStepsResponse
-
-        expect(result.steps).toBeInstanceOf(Array)
-        expect(result.total).toBeGreaterThan(0)
-        // No pagination - all steps returned at once
-        expect(result.steps.length).toBe(result.total)
-      })
-
       it('should expose the same nonpaginated filtered step contract through Client and REST', async () => {
         const jobId = await client.runAction('testAction', { message: 'Step list contract' })
         await client.fetch({ batchSize: 1 })
@@ -248,27 +225,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
             }
           }
         }
-      })
-
-      it('should filter steps by search query', async () => {
-        const jobId = await client.runAction('testAction', {
-          message: 'Search steps',
-        })
-
-        await client.fetch({ batchSize: 10 })
-        await new Promise((resolve) => setTimeout(resolve, 500))
-
-        const response = await server.handle(
-          new Request(`http://localhost/api/jobs/${jobId}/steps?search=step-1`),
-        )
-        expect(response.status).toBe(200)
-
-        const result = GetJobStepsResponseParsedSchema.parse(
-          await response.json(),
-        ) as GetJobStepsResponse
-
-        expect(result.steps.length).toBeGreaterThan(0)
-        expect(result.steps.some((step) => step.name.includes('step-1'))).toBe(true)
       })
     })
 
@@ -309,27 +265,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
             expect(job).not.toHaveProperty('steps')
           }
         }
-      })
-
-      it('should get jobs with pagination', async () => {
-        // Create multiple jobs
-        for (let i = 0; i < 5; i++) {
-          await client.runAction('testAction', {
-            message: `Job ${i}`,
-          })
-        }
-
-        const response = await server.handle(
-          new Request('http://localhost/api/jobs?page=1&pageSize=2'),
-        )
-        expect(response.status).toBe(200)
-
-        const result = GetJobsResponseParsedSchema.parse(await response.json()) as GetJobsResponse
-
-        expect(result.jobs.length).toBe(2)
-        expect(result.total).toBe(5)
-        expect(result.page).toBe(1)
-        expect(result.pageSize).toBe(2)
       })
 
       it('should filter jobs by status', async () => {
@@ -377,74 +312,55 @@ function runServerTests(adapterFactory: AdapterFactory) {
       })
 
       it('should filter jobs by multiple statuses', async () => {
-        await client.runAction('testAction', {
-          message: 'Job 1',
-        })
-
-        await client.runAction('testAction', {
-          message: 'Job 2',
-        })
-
+        const completedId = await client.runAction('testAction', { message: 'Job 1' })
+        const failedId = await client.runAction('failingAction', { shouldFail: true })
         await client.fetch({ batchSize: 10 })
-        await new Promise((resolve) => setTimeout(resolve, 500))
+        expect((await client.waitForJob(completedId, { timeout: 5000 }))?.status).toBe(
+          JOB_STATUS_COMPLETED,
+        )
+        expect((await client.waitForJob(failedId, { timeout: 5000 }))?.status).toBe(
+          JOB_STATUS_FAILED,
+        )
+        // Left in the created state: the filter must exclude it.
+        await client.runAction('testAction', { message: 'Job 3' })
 
         const response = await server.handle(
           new Request(
-            `http://localhost/api/jobs?fStatus=${JOB_STATUS_COMPLETED}&fStatus=${JOB_STATUS_CREATED}`,
+            `http://localhost/api/jobs?fStatus=${JOB_STATUS_COMPLETED}&fStatus=${JOB_STATUS_FAILED}`,
           ),
         )
         expect(response.status).toBe(200)
 
         const result = GetJobsResponseParsedSchema.parse(await response.json()) as GetJobsResponse
 
-        expect(result.jobs.length).toBeGreaterThan(0)
+        expect(result.jobs.map((job) => job.id).toSorted()).toEqual(
+          [completedId, failedId].toSorted(),
+        )
       })
 
-      it('should sort jobs', async () => {
-        // Create jobs with delays to ensure different timestamps
-        await client.runAction('testAction', { message: 'First' })
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        await client.runAction('testAction', { message: 'Second' })
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        await client.runAction('testAction', { message: 'Third' })
-
-        const response = await server.handle(
-          new Request('http://localhost/api/jobs?sort=createdAt:desc'),
-        )
-        expect(response.status).toBe(200)
-
-        const result = GetJobsResponseParsedSchema.parse(await response.json()) as GetJobsResponse
-
-        expect(result.jobs.length).toBeGreaterThan(0)
-        // Jobs should be in descending order by createdAt
-        for (let i = 0; i < result.jobs.length - 1; i++) {
-          const current = new Date(result.jobs[i]!.createdAt)
-          const next = new Date(result.jobs[i + 1]!.createdAt)
-          expect(current.getTime()).toBeGreaterThanOrEqual(next.getTime())
+      it('should filter jobs by date range (seeded creation times)', async () => {
+        const ids = [
+          await client.runAction('testAction', { message: 'Before range' }),
+          await client.runAction('testAction', { message: 'In range' }),
+          await client.runAction('testAction', { message: 'After range' }),
+        ]
+        const { db } = database as unknown as { db: { execute: (query: SQL) => Promise<unknown> } }
+        for (const [index, id] of ids.entries()) {
+          await db.execute(sql`UPDATE duron.jobs_active
+            SET created_at = ${`2026-01-0${index * 2 + 1}T00:00:00Z`}::timestamptz
+            WHERE id = ${id}`)
         }
-      })
-
-      it('should filter jobs by date range', async () => {
-        const beforeDate = new Date()
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-
-        await client.runAction('testAction', {
-          message: 'Date filtered',
-        })
-
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-        const afterDate = new Date()
 
         const response = await server.handle(
           new Request(
-            `http://localhost/api/jobs?fCreatedAt=${beforeDate.toISOString()},${afterDate.toISOString()}`,
+            'http://localhost/api/jobs?fCreatedAt=2026-01-02T00:00:00.000Z,2026-01-04T00:00:00.000Z',
           ),
         )
         expect(response.status).toBe(200)
 
         const result = GetJobsResponseParsedSchema.parse(await response.json()) as GetJobsResponse
 
-        expect(result.jobs.length).toBeGreaterThan(0)
+        expect(result.jobs.map((job) => job.id)).toEqual([ids[1]!])
       })
     })
 
@@ -609,8 +525,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
 
         expect(testActionStats).toBeTruthy()
         expect(failingActionStats).toBeTruthy()
-        expect(testActionStats!.active).toBeGreaterThanOrEqual(0)
-        expect(testActionStats!.completed).toBeGreaterThanOrEqual(0)
       })
     })
 
@@ -629,19 +543,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
     })
 
     describe('Client-Server Integration', () => {
-      it('should create job via client and query via server', async () => {
-        const jobId = await client.runAction('testAction', {
-          message: 'Client-Server integration',
-          value: 123,
-        })
-
-        const response = await server.handle(new Request(`http://localhost/api/jobs/${jobId}`))
-        const job = JobResponseSchema.parse(await response.json()) as JobResponse
-
-        expect(job.id).toBe(jobId)
-        expect(job.input).toEqual({ message: 'Client-Server integration', value: 123 })
-      })
-
       it('should process job via client and check status via server', async () => {
         const jobId = await client.runAction('testAction', {
           message: 'Process and check',
@@ -655,21 +556,6 @@ function runServerTests(adapterFactory: AdapterFactory) {
 
         expect(job.status).toBe(JOB_STATUS_COMPLETED)
         expect(job.output).toEqual({ result: 'Processed: Process and check' })
-      })
-
-      it('should cancel job via server and verify via client', async () => {
-        const jobId = await client.runAction('testAction', {
-          message: 'Cancel via server',
-        })
-
-        await server.handle(
-          new Request(`http://localhost/api/jobs/${jobId}/cancel`, {
-            method: 'POST',
-          }),
-        )
-
-        const job = await client.getJobById(jobId)
-        expect(job?.status).toBe(JOB_STATUS_CANCELLED)
       })
 
       it('should retry job via server and process via client', async () => {

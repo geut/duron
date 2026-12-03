@@ -120,7 +120,7 @@ bun run build:docs  # docs only
 
 Workflow `.github/workflows/test.yml` (Bun pinned with `BUN_VERSION`, currently 1.4.5) has two jobs:
 
-- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun run test` (parallel runner, PGlite only, no Docker).
+- `test`: `bun install --frozen-lockfile` → `typecheck` → `lint` → `fmt:check` → `build` → `bun run test` (parallel runner, PGlite only, no Docker) → `bun test` in `packages/duron-dashboard` (the `getHTML` test reads the built `dist`; it is skipped without `dist` locally, and fails without it when `CI=true`).
 - `native`: matrix over `postgres:16-alpine` and `postgres:19-alpine` (`DURON_TEST_POSTGRES_IMAGE`), `POSTGRES_TEST=true bun run test`. `test/docker.ts` starts the container on the runner's Docker.
 
 ## Branch Workflow

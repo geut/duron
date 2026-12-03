@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { cp, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { cp, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -170,6 +170,26 @@ const postgresEngine: Engine = {
     }
   },
 }
+
+// For another schema, the bundled SQL is applied with every "duron" identifier replaced
+// (see src/adapters/postgres/migrations.ts). That is only correct while "duron" appears only
+// as the schema of a qualified name or as the CREATE SCHEMA target, not in a literal or comment.
+describe('Bundled migration SQL', () => {
+  it('uses the quoted "duron" token only as a schema', async () => {
+    for (const name of MIGRATION_NAMES) {
+      const migration = await readFile(join(MIGRATIONS, name, 'migration.sql'), 'utf8')
+      const tokens = migration.match(/"duron"/g) ?? []
+      const schemaPositions =
+        migration.match(/"duron"\.(?="[^"]+")|CREATE SCHEMA IF NOT EXISTS "duron";/g) ?? []
+      expect({ name, tokens: schemaPositions.length }).toEqual({ name, tokens: tokens.length })
+      // The unquoted word appears nowhere else (a comment, a literal or an unquoted name).
+      expect({ name, words: migration.match(/duron/g)?.length ?? 0 }).toEqual({
+        name,
+        words: tokens.length,
+      })
+    }
+  })
+})
 
 function runMigrationTests(engine: Engine) {
   describe(`migrateOnStart with ${engine.name}`, () => {

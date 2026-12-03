@@ -824,7 +824,7 @@ export function createServer<P extends string>({ client, prefix, login }: Create
             throw new UnauthorizedError('Invalid token type')
           }
 
-          if (!typedPayload.email) {
+          if (typeof typedPayload.email !== 'string' || !typedPayload.email) {
             throw new UnauthorizedError('Invalid token payload')
           }
 

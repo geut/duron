@@ -257,7 +257,7 @@ The adapter applies Duron's new migrations on startup unless `migrateOnStart` is
 
 **What changed.** With an adapter `schema` other than `duron`, the built-in migrations now create the tables in that schema and record themselves in `<schema>.migrations`, under an advisory lock per schema. Before, they always created the `duron` schema, and startup failed. Databases that use the `duron` schema keep their migrations: nothing is applied again.
 
-**What to do.** Nothing. If you created a custom schema's tables with your own migrations, keep `migrateOnStart: false`. See [Migrations](/docs/adapters#migrations).
+**What to do.** If you created a custom schema's tables with your own migrations, set `migrateOnStart: false` on the adapter (or the Client). Before, the built-in migrations went to a separate `duron` schema and startup worked; now they run against your tables, and startup fails with an error such as `relation "clients" already exists`. Otherwise nothing. See [Migrations](/docs/adapters#migrations).
 
 ### The adapter option `migrationsFolder` applies
 
@@ -287,7 +287,7 @@ Old and new workers can run together during a rolling upgrade. See [Upgrading to
 
 **What changed.** The action option [`concurrency`](/docs/actions#concurrency) was accepted (default `100`) but not applied. It is now the maximum number of running jobs of the action across all workers, and it has no default: an action without it has no limit of its own, as before. The migration adds the nullable column `action_concurrency_limit` to `jobs_active` and `jobs_archive` (no table rewrite). Each job stores its action's limit, and the claim admits a job only when both its group and its action have a free slot. Jobs also have the new field `actionConcurrencyLimit`.
 
-**What to do.** If an action sets `concurrency`, check the value: it now caps that action's running jobs in the whole fleet. Remove it to keep the previous behaviour. During a rolling upgrade, the limit holds only once every worker runs the new version: older workers do not apply it, and the jobs they create have no action limit.
+**What to do.** If an action sets `concurrency`, check the value: it now caps that action's running jobs in the whole fleet. Remove it to keep the previous behaviour. During a rolling upgrade, the limit holds only once every worker runs the new version: older workers do not apply it in their claims, and the jobs they create (or retry) have no action limit. The claim takes the limit of the action's latest unexpired job, so a job created by an old worker lifts the limit for the whole action, also on upgraded workers, until a newer job of that action is created by an upgraded worker.
 
 ### Locked migrations
 
@@ -327,9 +327,9 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 
 ### React is a peer dependency
 
-**What changed.** `duron-dashboard` declares `react` and `react-dom` as peer dependencies (`^19.0.0`) instead of dependencies (`^19.3.1`). The `DuronDashboard` component uses your application's React, so an application on React 19.0 to 19.2 no longer gets a second copy of React (an "invalid hook call" error).
+**What changed.** `duron-dashboard` declares `react` and `react-dom` as optional peer dependencies (`^19.0.0`) instead of dependencies (`^19.3.1`). The `DuronDashboard` component uses your application's React, so an application on React 19.0 to 19.2 no longer gets a second copy of React (an "invalid hook call" error).
 
-**What to do.** If you render `<DuronDashboard>`, install `react` and `react-dom` 19 in your application (most package managers report a missing peer). `getHTML` bundles its own React and needs nothing.
+**What to do.** If you render `<DuronDashboard>`, install `react` and `react-dom` 19 in your application (optional peers are not installed for you). `getHTML` bundles its own React and needs nothing.
 
 ### `getHTML` uses the options of each call
 
@@ -344,6 +344,7 @@ If you extend `Adapter` (or the PostgreSQL or PGlite adapter), review these chan
 - **`_releaseJob(options)`** (new, optional): a graceful `stop()` returns unfinished jobs through it. The default releases nothing: those jobs stay `active` until recovery requeues them, and the Client logs a warning for each one. Before, `stop()` cancelled them.
 - **`_finishesStepsWithJob`** (new protected getter, default `false`): return `true` once your `_completeJob` and `_failJob` write `options.steps` in the transaction that ends the job.
 - **`_heldJobIds(options)`** (new protected helper): tells a custom `_recoverJobs` which jobs of the adapter's own ID its Client holds, so that it leaves them alone.
+- **`clientMigrateOnStart`** (new protected getter, set by the Client with `setMigrateOnStart()`): an adapter that migrates in `_start()` must skip its migrations when it is `false`, or the Client's `migrateOnStart: false` has no effect on it.
 - **`_transaction(work, config?)`** (PostgreSQL and PGlite subclasses): open your own transactions with it instead of `this.db.transaction()`, so that a transaction that ends after `stop()` rolls back.
 - **Locking:** the claim lock, the row locks of cancel/complete/fail and recovery's per-phase locks cover only the built-in methods. An override that does not delegate to the built-in method does not take part.
 

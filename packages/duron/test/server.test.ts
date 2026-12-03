@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
 import { type SQL, sql } from 'drizzle-orm'
+import { SignJWT } from 'jose'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
@@ -597,6 +598,28 @@ function runServerTests(adapterFactory: AdapterFactory) {
           }),
         )
         expect(jobResponse.status).toBe(401)
+      })
+
+      it('rejects a token signed with another algorithm or without the access type', async () => {
+        const app = createAuthServer()
+        const secret = new TextEncoder().encode('test-jwt-secret')
+        const sign = (payload: Record<string, unknown>, alg: string) =>
+          new SignJWT(payload)
+            .setProtectedHeader({ alg })
+            .setIssuedAt()
+            .setExpirationTime('1h')
+            .sign(secret)
+
+        // The control: the same secret and claims with HS256 is accepted.
+        const valid = await sign({ email: credentials.email, type: 'access' }, 'HS256')
+        expect((await getActions(app, valid)).status).toBe(200)
+
+        const hs512 = await sign({ email: credentials.email, type: 'access' }, 'HS512')
+        expect((await getActions(app, hs512)).status).toBe(401)
+        const untyped = await sign({ email: credentials.email }, 'HS256')
+        expect((await getActions(app, untyped)).status).toBe(401)
+        const noEmail = await sign({ email: 42, type: 'access' }, 'HS256')
+        expect((await getActions(app, noEmail)).status).toBe(401)
       })
 
       it('exchanges only a refresh token for a new access token', async () => {

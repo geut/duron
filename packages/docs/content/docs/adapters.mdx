@@ -158,7 +158,7 @@ An empty table without columns. Each claim transaction locks it (`LOCK TABLE ...
 
 ### Migrations
 
-The adapter runs Duron's migrations on startup unless its `migrateOnStart` option or the Client's `migrateOnStart` option is `false` (both default to `true`). The migrations ship in the package's `migrations/postgres` directory. They create the adapter's `schema` (default `duron`) and its tables, and record what was applied in the `<schema>.migrations` table. Each schema has its own tables and migrations, so several Duron schemas can share one database. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
+The adapter runs Duron's migrations on startup unless its `migrateOnStart` option or the Client's `migrateOnStart` option is `false` (both default to `true`). The migrations ship in the package's `migrations/postgres` directory. They create the adapter's `schema` (default `duron`) and its tables, and record what was applied in the `<schema>.migrations` table. Each schema has its own tables and migrations, so several Duron schemas can share one database. For a schema other than `duron`, the adapter writes a copy of the migrations with the schema name to a temporary directory (`os.tmpdir()`) at each start and removes it after; it needs a writable temporary directory, or set `migrateOnStart: false` and run the migrations yourself. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
 
 Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:<schema>', 0)`, for example `'duron:migrate:duron'`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
 
@@ -414,7 +414,9 @@ All these `_<name>` methods are abstract except `_releaseJob`, and so is `_notif
 - `_close()` - releases owned resources (connections) after database cleanup, also when cleanup fails
 - `_canCleanup()` - whether `_stop()` can still run SQL
 
-The adapter also has `setId(id)`, `setLogger(logger)`, the `id` and `logger` getters, and emits `job-available` and `job-status-changed` events. The Client calls `setId` and `setLogger`; do not call them on an adapter that a Client uses.
+The adapter also has `setId(id)`, `setLogger(logger)`, `setMigrateOnStart(migrateOnStart)`, the `id` and `logger` getters, and emits `job-available` and `job-status-changed` events. The Client calls `setId`, `setLogger` and `setMigrateOnStart`; do not call them on an adapter that a Client uses.
+
+The Client passes its [`migrateOnStart`](/docs/client-api#migrateonstart) option with `setMigrateOnStart()`, and the adapter reads it in the protected getter `clientMigrateOnStart` (`true` when no Client set it). An adapter that runs migrations in `_start()` must run them only when `clientMigrateOnStart` is `true` and its own option allows them, so that `false` on either one turns them off. The PostgreSQL and PGLite adapters do this; a custom adapter that ignores `clientMigrateOnStart` ignores the Client option.
 
 ### Claims, locking and recovery
 

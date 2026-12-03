@@ -542,6 +542,87 @@ function runServerTests(adapterFactory: AdapterFactory) {
       })
     })
 
+    describe('Authentication', () => {
+      const credentials = { email: 'admin@example.com', password: 'secret' }
+
+      function createAuthServer() {
+        return createServer({
+          client,
+          login: {
+            jwtSecret: 'test-jwt-secret',
+            onLogin: async ({ email, password }) =>
+              email === credentials.email && password === credentials.password,
+          },
+        })
+      }
+
+      async function login(app: ReturnType<typeof createAuthServer>) {
+        const response = await app.handle(
+          new Request('http://localhost/api/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(credentials),
+          }),
+        )
+        expect(response.status).toBe(200)
+        return (await response.json()) as { accessToken: string; refreshToken: string }
+      }
+
+      function getActions(app: ReturnType<typeof createAuthServer>, token?: string) {
+        return app.handle(
+          new Request('http://localhost/api/actions', {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+          }),
+        )
+      }
+
+      it('rejects a request without a token', async () => {
+        const app = createAuthServer()
+        expect((await getActions(app)).status).toBe(401)
+      })
+
+      it('accepts an access token on a protected route', async () => {
+        const app = createAuthServer()
+        const { accessToken } = await login(app)
+        expect((await getActions(app, accessToken)).status).toBe(200)
+      })
+
+      it('rejects a refresh token on a protected route', async () => {
+        const app = createAuthServer()
+        const { refreshToken } = await login(app)
+        expect((await getActions(app, refreshToken)).status).toBe(401)
+        const jobResponse = await app.handle(
+          new Request(`http://localhost/api/jobs/${crypto.randomUUID()}`, {
+            headers: { authorization: `Bearer ${refreshToken}` },
+          }),
+        )
+        expect(jobResponse.status).toBe(401)
+      })
+
+      it('exchanges only a refresh token for a new access token', async () => {
+        const app = createAuthServer()
+        const { accessToken, refreshToken } = await login(app)
+
+        const refresh = (token: string) =>
+          app.handle(
+            new Request('http://localhost/api/refresh', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ refreshToken: token }),
+            }),
+          )
+
+        const refreshed = await refresh(refreshToken)
+        expect(refreshed.status).toBe(200)
+        const { accessToken: newAccessToken } = (await refreshed.json()) as {
+          accessToken: string
+        }
+        expect((await getActions(app, newAccessToken)).status).toBe(200)
+
+        expect((await refresh(accessToken)).status).toBe(401)
+      })
+    })
+
     describe('Client-Server Integration', () => {
       it('should process job via client and check status via server', async () => {
         const jobId = await client.runAction('testAction', {

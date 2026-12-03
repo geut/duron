@@ -1,5 +1,3 @@
-import { join } from 'node:path'
-
 import { drizzle } from 'drizzle-orm/pglite'
 import { migrate } from 'drizzle-orm/pglite/migrator'
 import { defineRelations } from 'drizzle-orm/relations'
@@ -30,16 +28,7 @@ export class PGLiteAdapter extends PostgresBaseAdapter<DB, string | undefined> {
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected override async _start() {
-    if (this.migrateOnStart) {
-      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
-      await this._migrateLocked('duron', (tx) =>
-        migrate(tx as unknown as typeof this.db, {
-          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-          migrationsTable: 'migrations',
-          migrationsSchema: 'duron',
-        }),
-      )
-    }
+    await this._migrateOnStart((tx, config) => migrate(tx as unknown as typeof this.db, config))
 
     await super._start()
   }

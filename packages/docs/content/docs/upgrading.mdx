@@ -243,7 +243,19 @@ See [`runActionAndWait`](/docs/client-api#runactionandwaitactionname-input-optio
 
 ## Database migrations
 
-The adapter applies Duron's new migrations on startup when its `migrateOnStart` option is `true` (the default; `postgresAdapter({ migrateOnStart })`). The Client option of the same name currently has no effect (a known bug, see [`migrateOnStart`](/docs/client-api#migrateonstart)): if you run migrations yourself and set `duron({ migrateOnStart: false })`, set `migrateOnStart: false` on the adapter too, or the upgrade runs the index migration below on startup and blocks writes while it builds the indexes. Two of the new migrations need attention on existing databases.
+The adapter applies Duron's new migrations on startup unless `migrateOnStart` is `false` (see below). Two of the new migrations need attention on existing databases.
+
+### The Client's `migrateOnStart` applies
+
+**What changed.** `duron({ migrateOnStart: false })` now turns off the migrations at start. Before, only the adapter option (`postgresAdapter({ migrateOnStart })`) did, and the Client option had no effect. Migrations run at start only when neither option is `false`.
+
+**What to do.** If you set `migrateOnStart: false` on the Client but relied on the adapter to migrate, remove it from the Client. See [`migrateOnStart`](/docs/client-api#migrateonstart).
+
+### Built-in migrations for a custom `schema`
+
+**What changed.** With an adapter `schema` other than `duron`, the built-in migrations now create the tables in that schema and record themselves in `<schema>.migrations`, under an advisory lock per schema. Before, they always created the `duron` schema, and startup failed. Databases that use the `duron` schema keep their migrations: nothing is applied again.
+
+**What to do.** Nothing. If you created a custom schema's tables with your own migrations, keep `migrateOnStart: false`. See [Migrations](/docs/adapters#migrations).
 
 ### Job listing indexes (`20261130153037`)
 
@@ -287,6 +299,16 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 
 **What to do.** Nothing, unless your application and database clocks differ: the cutoff of a duration in `pruneArchive({ olderThan: '30d' })` is still computed from the application clock.
 
+## Server
+
+### Only access tokens authorize API requests
+
+**What changed.** With `login`, the protected endpoints of `createServer` accepted any token signed with `jwtSecret`, including a refresh token. They now accept only an access token, and a refresh token gets `401`. `POST /refresh` still accepts only a refresh token. The tokens are verified as `HS256` only.
+
+**Why.** A leaked refresh token (valid 7 days by default) worked as a bearer token for every endpoint.
+
+**What to do.** Nothing if you use the dashboard or send the access token. A client that sends the refresh token as a bearer token must send the access token and call `POST /refresh` when it expires. See [Authentication](/docs/server-api#authentication).
+
 ## Custom adapters
 
 If you extend `Adapter` (or the PostgreSQL or PGlite adapter), review these changes. Details are in [Custom Adapters](/docs/adapters#custom-adapters).
@@ -316,3 +338,4 @@ These are fixes, not breaking changes, but stored data or results can differ fro
 5. Handle `WaitReadTimeoutError` and `WaitReadFailedError` where you matched `Job not found`.
 6. On large job tables, pre-build the listing indexes. With a separate worker role, grant `UPDATE` on `claim_lock`.
 7. Custom adapters: implement `_releaseJob`, and review `_finishesStepsWithJob`, `_heldJobIds` and `_transaction`.
+8. If you set `migrateOnStart: false` on the Client, check that you run the migrations yourself. API clients must send the access token, not the refresh token.

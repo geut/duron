@@ -621,6 +621,8 @@ The authentication system uses a two-token approach:
 - **Access Token**: Short-lived token used for API requests (default: `'1h'`)
 - **Refresh Token**: Long-lived token used to obtain new access tokens (default: `'7d'`)
 
+The protected endpoints accept only an access token: a refresh token in the `Authorization` header gets `401`. `POST /refresh` accepts only a refresh token.
+
 Token expiration times can be configured via:
 
 - `login.expirationTime` - Access token expiration (defaults to `'1h'`)

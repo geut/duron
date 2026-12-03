@@ -149,11 +149,11 @@ See [How it works: worker discovery](/docs/how-it-works#worker-discovery) for cl
 
 ### `migrateOnStart`
 
-**Optional.** Defaults to `true`. The built-in PostgreSQL and PGLite adapters do not read this Client option: set [`migrateOnStart`](/docs/adapters#available-adapters) on the adapter to turn their migrations off.
+**Optional.** Defaults to `true`. Whether the adapter applies Duron's pending migrations when it starts. The adapter has an option of the same name ([`migrateOnStart`](/docs/adapters#available-adapters)): migrations run at start only when neither option is `false`. Set `false` on the Client or on the adapter to turn them off, for example when you run the migrations yourself or connect with a role that cannot change the schema.
 
 ```ts
 {
-  database: postgresAdapter({ connection, migrateOnStart: false }),
+  migrateOnStart: false,
 }
 ```
 

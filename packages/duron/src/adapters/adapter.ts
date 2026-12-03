@@ -149,6 +149,7 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
   #closed = false
   #lifecycle = lifecycleFor(this)
   #logger: Logger | null = null
+  #clientMigrateOnStart = true
 
   constructor() {
     super()
@@ -212,6 +213,25 @@ export abstract class Adapter extends EventEmitter<AdapterEvents> {
       this.#logger?.error(error, 'Error in Adapter.setLogger()')
       throw error
     }
+  }
+
+  /**
+   * Apply the Client's `migrateOnStart` option. With `false`, the adapter does not run
+   * migrations when it starts, whatever its own `migrateOnStart` option is. With `true`, the
+   * adapter's own option decides. Migrations run at start only when neither option is `false`.
+   *
+   * @param migrateOnStart - The Client's `migrateOnStart` option
+   */
+  setMigrateOnStart(migrateOnStart: boolean) {
+    this.#clientMigrateOnStart = migrateOnStart
+  }
+
+  /**
+   * The Client's `migrateOnStart` option (`true` when no Client set it). An adapter that runs
+   * migrations at start runs them only when this is `true` and its own option allows them.
+   */
+  protected get clientMigrateOnStart(): boolean {
+    return this.#clientMigrateOnStart
   }
 
   /**

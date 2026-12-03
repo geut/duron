@@ -258,8 +258,11 @@ export interface BaseOptionsInput {
 
   /**
    * Whether to run database migrations on startup.
-   * When enabled, Duron will automatically apply pending migrations when the adapter starts.
+   * When enabled, Duron applies pending migrations when the adapter starts.
    * Disable this if you manage migrations separately or use a read-only database connection.
+   *
+   * The adapter has an option of the same name. Migrations run at start only when neither
+   * option is `false`: `false` on the Client or on the adapter disables them.
    *
    * @default true
    */
@@ -499,6 +502,7 @@ export class Client<
     this.#database.setId(this.#id)
     markClientAdapter(this.#database)
     this.#database.setLogger(this.#logger)
+    this.#database.setMigrateOnStart(this.#options.migrateOnStart)
     this.#cancellation = new LocalCancellation(this)
     if (this.#actions) {
       const actions = this.#actions

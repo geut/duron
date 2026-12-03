@@ -65,6 +65,7 @@ import {
 } from '../adapter.js'
 
 import { JOB_COLUMNS, STEP_COLUMNS, columnNames, copiedColumns } from './columns.js'
+import { withSchemaMigrations } from './migrations.js'
 import { pruneLockKeyText } from './prune-key.js'
 import {
   type PruneLockReplacement,
@@ -175,7 +176,19 @@ export type { PruneLockReplacement, PruneSchedulerConfig }
 
 export interface AdapterOptions<Connection> {
   connection: Connection
+  /**
+   * The PostgreSQL schema of Duron's tables. The built-in migrations create the tables in this
+   * schema, and record the applied migrations in `<schema>.migrations`.
+   *
+   * @default 'duron'
+   */
   schema?: string
+  /**
+   * Whether to apply the pending migrations when the adapter starts. The Client has an option
+   * of the same name: migrations run at start only when neither option is `false`.
+   *
+   * @default true
+   */
   migrateOnStart?: boolean
   migrationsFolder?: string
   pruneArchive?: PruneSchedulerConfig
@@ -353,6 +366,31 @@ export abstract class PostgresBaseAdapter<
         await migrate(tx)
       },
       { isolationLevel: 'read committed' },
+    )
+  }
+
+  /**
+   * Apply the pending built-in migrations to this adapter's schema, unless the adapter's or
+   * the Client's `migrateOnStart` option is `false`. `migrate` is the driver's Drizzle
+   * migrator. The migrations create the tables in `schema` and record themselves in
+   * `<schema>.migrations`, under the advisory lock of `schema` (see _migrateLocked).
+   */
+  protected async _migrateOnStart(
+    migrate: (
+      tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+      config: { migrationsFolder: string; migrationsTable: string; migrationsSchema: string },
+    ) => Promise<unknown>,
+  ): Promise<void> {
+    if (!this.migrateOnStart || !this.clientMigrateOnStart) return
+    await withSchemaMigrations(this.schema, (migrationsFolder) =>
+      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+      this._migrateLocked(this.schema, (tx) =>
+        migrate(tx, {
+          migrationsFolder,
+          migrationsTable: 'migrations',
+          migrationsSchema: this.schema,
+        }),
+      ),
     )
   }
 

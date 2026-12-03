@@ -25,8 +25,8 @@ const adapter = postgresAdapter({
 **Options:**
 
 - `connection` - PostgreSQL connection string, or a postgres.js options object (for example `{ host, port, database, username, password, max }`). Not a `postgres()` instance: the adapter creates its own clients.
-- `schema` - Database schema name (default: `'duron'`). The built-in migrations create the `duron` schema only: for another schema, manage the tables with your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)).
-- `migrateOnStart` - Whether to run migrations on startup (default: `true`)
+- `schema` - Database schema name (default: `'duron'`). The built-in migrations create the tables in this schema (see [Migrations](#migrations)).
+- `migrateOnStart` - Whether to run migrations on startup (default: `true`). The [Client option](/docs/client-api#migrateonstart) of the same name also applies: migrations run only when neither is `false`.
 - `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ### PGLite Adapter
@@ -46,8 +46,8 @@ const adapter = pgliteAdapter({
 **Options:**
 
 - `connection` - `':memory:'` for in-memory database, or a file path for persistence
-- `schema` - Database schema name (default: `'duron'`; see the PostgreSQL adapter for other schemas)
-- `migrateOnStart` - Whether to run migrations on startup (default: `true`)
+- `schema` - Database schema name (default: `'duron'`)
+- `migrateOnStart` - Whether to run migrations on startup (default: `true`; see the PostgreSQL adapter)
 - `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ## Using Adapters
@@ -155,9 +155,9 @@ An empty table without columns. Each claim transaction locks it (`LOCK TABLE ...
 
 ### Migrations
 
-The adapter runs Duron's migrations on startup when its `migrateOnStart` option is `true` (the default). The migrations ship in the package's `migrations/postgres` directory, create the `duron` schema and its tables, and record what was applied in the `duron.migrations` table. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
+The adapter runs Duron's migrations on startup unless its `migrateOnStart` option or the Client's `migrateOnStart` option is `false` (both default to `true`). The migrations ship in the package's `migrations/postgres` directory. They create the adapter's `schema` (default `duron`) and its tables, and record what was applied in the `<schema>.migrations` table. Each schema has its own tables and migrations, so several Duron schemas can share one database. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
 
-Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:duron', 0)`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
+Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:<schema>', 0)`, for example `'duron:migrate:duron'`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
 
 Contributors generate new migrations from `packages/duron` with:
 
@@ -351,7 +351,6 @@ drizzle-kit migrate
 - Make sure the `schema` option in the adapter matches the schema name you pass to `createSchema()`
 - Always set `migrateOnStart: false` when using this approach
 - Export all six tables (`jobsActiveTable`, `jobsArchiveTable`, `jobStepsActiveTable`, `jobStepsArchiveTable`, `clientsTable` and `claimLockTable`) from your schema file, so that Drizzle Kit creates every table the adapter uses
-- This is also the way to use a schema other than `duron`: the built-in migrations always create their tables in the `duron` schema
 
 ## Custom Adapters
 
@@ -472,10 +471,11 @@ The adapter also opens one connection for notifications and, with `pruneArchive`
 
 ### Environment Isolation
 
-Use a separate database for each environment (development, staging, production). A schema other than `duron` needs your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)): the built-in migrations always create the `duron` schema.
+Use a separate database for each environment (development, staging, production), or a separate schema in one database. The built-in migrations create the tables in the adapter's `schema`.
 
 ```ts
 const adapter = postgresAdapter({
-  connection: process.env.DATABASE_URL!, // a different database per environment
+  connection: process.env.DATABASE_URL!,
+  schema: process.env.NODE_ENV === 'production' ? 'duron' : 'duron_dev',
 })
 ```

@@ -223,7 +223,8 @@ export interface AdapterOptions<Connection> {
   /**
    * A folder of Drizzle migrations to apply at start instead of the bundled ones, for example
    * migrations generated from `createSchema(schema)`. Its SQL is applied unchanged, and the
-   * applied migrations are recorded in `duron.migrations`. The folder must create every table
+   * applied migrations are recorded in `duron.migrations`: with another `schema`, this creates
+   * a `duron` schema that holds only the `migrations` table. The folder must create every table
    * the adapter uses, in `schema`.
    *
    * @default the package's `migrations/postgres` folder
@@ -386,7 +387,8 @@ export abstract class PostgresBaseAdapter<
   /**
    * Run Duron's migrations (`migrate` gets a transaction to run them on) inside one
    * transaction that first takes a transaction-level advisory lock keyed by the migrations
-   * schema (`hashtextextended('duron:migrate:<schema>', 0)`). Concurrent cold starts then
+   * schema `migrationsSchema` (`hashtextextended('duron:migrate:' || migrationsSchema, 0)`; the
+   * adapters always pass `duron`, so the key is `'duron:migrate:duron'`). Concurrent cold starts then
    * migrate one at a time: each later one waits, then sees the migrations the first one
    * applied (READ COMMITTED: every statement after the lock sees them) and applies nothing.
    * The transaction sets READ COMMITTED explicitly: with a default isolation of REPEATABLE READ

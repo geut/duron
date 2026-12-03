@@ -27,7 +27,7 @@ const adapter = postgresAdapter({
 - `connection` - PostgreSQL connection string, or a postgres.js options object (for example `{ host, port, database, username, password, max }`). Not a `postgres()` instance: the adapter creates its own clients.
 - `schema` - Database schema name (default: `'duron'`). The built-in migrations create the `duron` schema only: for another schema, include Duron's tables in your own Drizzle schema and set `migrateOnStart: false` (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)). With another schema and the built-in migrations, `start()` fails before it changes the database.
 - `migrateOnStart` - Whether to run migrations on startup (default: `true`). The [Client option](/docs/client-api#migrateonstart) of the same name also applies: migrations run only when neither is `false`.
-- `migrationsFolder` - A folder of Drizzle migrations to apply on startup instead of the built-in ones, for example migrations generated from `createSchema()` for your `schema`. Its SQL runs unchanged and must create every table the adapter uses. The applied migrations are recorded in `duron.migrations`, whatever the `schema`.
+- `migrationsFolder` - A folder of Drizzle migrations to apply on startup instead of the built-in ones, for example migrations generated from `createSchema()` for your `schema`. Its SQL runs unchanged and must create every table the adapter uses. The applied migrations are recorded in `duron.migrations`, whatever the `schema`: with another `schema`, this creates a `duron` schema that holds only the `migrations` table.
 - `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ### PGLite Adapter

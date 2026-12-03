@@ -319,30 +319,36 @@ function runMigrationTests(engine: Engine) {
       }
     })
 
-    it('runs a job on tables created from createSchema() with migrateOnStart: false', async () => {
-      const database = await engine.empty()
-      try {
-        await database.apply(await createSchemaSql('duron_app'))
-        const adapter = database.open({ schema: 'duron_app', migrateOnStart: false })
-        const client = clientFor(adapter)
+    for (const off of ['adapter', 'Client'] as const) {
+      it(`runs a job on tables created from createSchema() with migrateOnStart: false on the ${off}`, async () => {
+        const database = await engine.empty()
         try {
-          expect(await client.start()).toBe(true)
-          const result = await client.runActionAndWait('echo', { value: 'app' })
-          expect(result.status).toBe(JOB_STATUS_COMPLETED)
-          expect(result.output).toEqual({ value: 'app' })
-          const [jobs] = await query(
-            adapter,
-            sql`SELECT count(*)::int AS count FROM duron_app.jobs_archive`,
+          await database.apply(await createSchemaSql('duron_app'))
+          const adapter = database.open(
+            off === 'adapter'
+              ? { schema: 'duron_app', migrateOnStart: false }
+              : { schema: 'duron_app' },
           )
-          expect(jobs!['count']).toBe(1)
+          const client = clientFor(adapter, off === 'Client' ? { migrateOnStart: false } : {})
+          try {
+            expect(await client.start()).toBe(true)
+            const result = await client.runActionAndWait('echo', { value: 'app' })
+            expect(result.status).toBe(JOB_STATUS_COMPLETED)
+            expect(result.output).toEqual({ value: 'app' })
+            const [jobs] = await query(
+              adapter,
+              sql`SELECT count(*)::int AS count FROM duron_app.jobs_archive`,
+            )
+            expect(jobs!['count']).toBe(1)
+          } finally {
+            await client.stop()
+          }
+          expect(await database.schemas()).toEqual(['duron_app'])
         } finally {
-          await client.stop()
+          await database.remove()
         }
-        expect(await database.schemas()).toEqual(['duron_app'])
-      } finally {
-        await database.remove()
-      }
-    })
+      })
+    }
 
     it('applies a migrationsFolder generated from createSchema() and runs a job', async () => {
       // A drizzle-kit migration creates its schema without IF NOT EXISTS: it applies only when

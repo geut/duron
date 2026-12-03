@@ -214,12 +214,19 @@ await client.start()
 
 client.logger.info(`✅ Worker ${workerId} started and ready to process jobs`)
 
-// Keep the process alive
-process.on('SIGINT', async () => {
+// Stop gracefully on Ctrl+C and on SIGTERM (sent by `worker.kill()`, process managers and
+// orchestrators): unfinished jobs return to the queue for the other workers.
+const shutdown = async () => {
   client.logger.info(`Shutting down worker ${workerId}...`)
-  await client.stop()
+  try {
+    await client.stop()
+  } catch (error) {
+    client.logger.error({ error }, 'Worker did not stop cleanly')
+  }
   process.exit(0)
-})
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)
 ```
 
 ## Claim Admission and Group Capacity
@@ -271,7 +278,7 @@ Limits:
 
 - The guarantees hold when the effective transaction isolation is `READ COMMITTED` (the PostgreSQL default) and only for the built-in writers. Duron does not set the isolation level. Under a different `default_transaction_isolation`, these locks can raise serialization errors earlier, and behavior has not been analyzed. Workers on an older Duron version, custom adapter overrides and direct SQL do not participate.
 - They describe the stored result as of the cancellation's commit, until a later time travel, prune or reset changes the job. A time travel that returns `false` (for example for an unknown step) rolls back completely: the job and its steps stay archived as they were, so the job can still be retried, time-traveled to an existing step or pruned.
-- A call that waited checks expiry against its transaction's start time, not the time it acquired the lock. Archived `finishedAt` and `updatedAt` are the application time taken before any wait.
+- A call that waited checks expiry against its transaction's start time, not the time it acquired the lock. Archived `finishedAt` and `updatedAt` are the database time at the transaction's start (`now()`), before any wait.
 - Lock waits have no deadline. A cancellation can wait for in-flight step creations, other terminators, recovery and claims (including claims holding candidate rows they did not select). `completeJob` and `failJob` can wait for step creations, cancellation and recovery. A step creation can wait for terminators and recovery. Step creations can keep overtaking a waiting cancellation, completion or failure, so a busy job can delay them. `client.stop()` observes such waits within its shutdown budgets but does not cut them short; an unfinished wait is reported as an incomplete drain.
 - Recovery's own step handling, including steps created while recovery runs, is described in [Recovery and concurrent steps](#recovery-and-concurrent-steps).
 - This is storage behavior only. `client.cancelJob()` aborts a job that this Client is running in memory; otherwise it cancels in the database. A database cancellation does not stop a handler that is already running elsewhere: it continues until a step write returns "not active". A job this Client has claimed but not yet started (claim reply pending or queued locally) never starts its handler once a `cancelJob()` call is admitted on this same Client; see [`cancelJob`](/docs/client-api#canceljobjobid). Cancellations made through another Client or directly on the adapter do not suppress this Client's claimed or queued jobs: such a handler can still start and then fail when step creation returns `null`.
@@ -316,7 +323,7 @@ The initial heartbeat must succeed before Client startup can succeed. Startup fa
 
 SQL `now()` is transaction-start time, not continuously advancing wall time or commit time. Using it removes the application-clock offset from new heartbeat writes, but does not provide an execution lease or prevent duplicate effects. Delayed or failed writes, event-loop stalls and SQL clock movement can still affect recovery. Native SQL precision and the strict freshness comparison are preserved. Existing rows are not migrated; an ordinary heartbeat can replace a legacy future timestamp with an earlier SQL timestamp.
 
-This change does not normalize other timestamps. Job complete/fail/cancel timestamps and relative prune cutoffs remain application-sourced; SQL claim, step and recovery timestamps retain their existing sources and distinct guards. Recorded timestamps need not be monotonically ordered under clock offset or movement.
+Job complete/fail/cancel timestamps (`finishedAt`) also use SQL `now()`, like claim, step and recovery timestamps. The cutoff of a relative prune duration (`olderThan: '30d'`) is computed from the application clock. Recorded timestamps need not be monotonically ordered under clock offset or movement.
 
 ## Notification Hints
 
@@ -416,8 +423,6 @@ PORT=3000
 WORKER_COUNT=2
 WORKER_ID=worker-1  # Set automatically for each worker
 
-# Process timeout (milliseconds)
-PROCESS_TIMEOUT=300000
 ```
 
 ## See Also

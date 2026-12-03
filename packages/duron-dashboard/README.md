@@ -34,11 +34,13 @@ function App() {
 }
 ```
 
-The `url` prop should point to your Duron server API endpoint (typically `/api`).
+The `url` prop should point to your Duron server API endpoint (typically `/api`). Other props: `enableLogin` (default `false`), `showLogo` and `showThemeToggle` (default `true`), `theme` (default `'system'`), `customFetch`, `className` and `pollingInterval` (default `2000` ms).
 
 ### As an Inline HTML Application
 
 Use the `getHTML` function to render a fully inlined HTML application. This is useful for server-side rendering where you want to serve a complete HTML page with all assets inlined.
+
+`getHTML` options: `url` (the Duron API base URL), `enableLogin` and `showLogo` (both required), and `theme` (`'light'`, `'dark'` or `'system'`, default `'system'`). The HTML is built once and cached, so the options of the first call apply to every call.
 
 #### Elysia
 
@@ -49,7 +51,11 @@ import { Elysia } from 'elysia'
 const app = new Elysia()
 
 app.get('/', async () => {
-  const html = await getHTML({ url: 'http://localhost:3000/api' })
+  const html = await getHTML({
+    url: 'http://localhost:3000/api',
+    enableLogin: false,
+    showLogo: true,
+  })
   return new Response(html, {
     headers: { 'Content-Type': 'text/html' },
   })
@@ -67,7 +73,11 @@ import { Hono } from 'hono'
 const app = new Hono()
 
 app.get('/dashboard', async (c) => {
-  const html = await getHTML({ url: 'https://api.example.com/api' })
+  const html = await getHTML({
+    url: 'https://api.example.com/api',
+    enableLogin: false,
+    showLogo: true,
+  })
   return c.html(html)
 })
 ```
@@ -81,7 +91,11 @@ import express from 'express'
 const app = express()
 
 app.get('/dashboard', async (req, res) => {
-  const html = await getHTML({ url: 'https://api.example.com/api' })
+  const html = await getHTML({
+    url: 'https://api.example.com/api',
+    enableLogin: false,
+    showLogo: true,
+  })
   res.send(html)
 })
 ```
@@ -95,7 +109,11 @@ import Fastify from 'fastify'
 const app = Fastify()
 
 app.get('/dashboard', async (request, reply) => {
-  const html = await getHTML({ url: 'https://api.example.com/api' })
+  const html = await getHTML({
+    url: 'https://api.example.com/api',
+    enableLogin: false,
+    showLogo: true,
+  })
   reply.type('text/html').send(html)
 })
 ```
@@ -112,7 +130,7 @@ app.get('/dashboard', async (request, reply) => {
 
 ## Authentication
 
-The dashboard requires authentication if your Duron server has login configured. Users will be prompted to log in when accessing the dashboard.
+If your Duron server has `login` configured, set `enableLogin: true` (in `getHTML` or as a `DuronDashboard` prop, where it defaults to `false`). Users are then prompted to log in.
 
 ## Development
 

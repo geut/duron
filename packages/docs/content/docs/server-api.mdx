@@ -252,7 +252,7 @@ strings (or `null` for nullable timestamps); `durationMs` is a number or `null`.
 
 #### `GET /jobs/:id`
 
-Get a job by its ID.
+Get a job by its ID (all job fields, as in `GET /jobs`; `404` when it does not exist).
 
 **Response:**
 
@@ -286,7 +286,7 @@ Get job status and updatedAt timestamp.
 
 #### `POST /jobs/:id/cancel`
 
-Cancel a job.
+Cancel a job with [`client.cancelJob()`](/docs/client-api#canceljobjobid). `success` is `true` whenever the call does not fail; it does not tell whether the job was still running or waiting.
 
 **Response:**
 
@@ -299,7 +299,7 @@ Cancel a job.
 
 #### `POST /jobs/:id/retry`
 
-Retry a failed job.
+Retry a failed job. When the job cannot be retried, the response is `500` with an error message.
 
 **Response:**
 
@@ -313,7 +313,7 @@ Retry a failed job.
 
 #### `POST /jobs/:id/time-travel`
 
-Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status. Which steps are kept is described in [`timeTravelJob`](/docs/client-api#timetraveljobjobid-stepid).
+Time travel a job to restart from a specific step. The job must be in completed, failed, or cancelled status. Which steps are kept is described in [`timeTravelJob`](/docs/client-api#timetraveljobjobid-stepid). When the time travel is not possible, the response is `500` with an error message.
 
 **Request Body:**
 
@@ -422,7 +422,6 @@ Get a step by its ID.
   "jobId": "job-uuid",
   "name": "fetchUser",
   "status": "completed",
-  "input": {},
   "output": { "id": "123", "name": "John" },
   "createdAt": "2024-01-01T00:00:00Z",
   "startedAt": "2024-01-01T00:00:01Z",
@@ -531,17 +530,18 @@ Get action statistics.
 **Response:**
 
 ```json
-[
-  {
-    "name": "sendEmail",
-    "total": 100,
-    "completed": 95,
-    "failed": 3,
-    "active": 2,
-    "cancelled": 0,
-    "lastJobCreatedAt": "2024-01-01T00:00:00Z"
-  }
-]
+{
+  "actions": [
+    {
+      "name": "sendEmail",
+      "lastJobCreated": "2024-01-01T00:00:00Z",
+      "active": 2,
+      "completed": 95,
+      "failed": 3,
+      "cancelled": 0
+    }
+  ]
+}
 ```
 
 #### `GET /actions/metadata`

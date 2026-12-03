@@ -97,7 +97,9 @@ In every enabled mode, a Client with actions starts one background discovery pas
 **Optional.** Time budget in milliseconds for each read of a job's result by `waitForJob()` and `runActionAndWait()` (status and detail, active and archive). Defaults to `5000`. Values must be integers from `1` through `2,147,483,647`; other values are rejected. A wait whose first read does not finish in time resolves `null` (`waitForJob`) or rejects with `WaitReadTimeoutError` (`runActionAndWait`). See [How it works: wait results](/docs/how-it-works#wait-results).
 
 ```ts
-const client = new Client({ database, waitReadTimeout: 3000 })
+{
+  waitReadTimeout: 3_000,
+}
 ```
 
 ### `pullInterval`
@@ -147,11 +149,11 @@ See [How it works: worker discovery](/docs/how-it-works#worker-discovery) for cl
 
 ### `migrateOnStart`
 
-**Optional.** Whether to run database migrations on startup. Defaults to `true`.
+**Optional.** Defaults to `true`. The built-in PostgreSQL and PGLite adapters do not read this Client option: set [`migrateOnStart`](/docs/adapters#available-adapters) on the adapter to turn their migrations off.
 
 ```ts
 {
-  migrateOnStart: true,
+  database: postgresAdapter({ connection, migrateOnStart: false }),
 }
 ```
 
@@ -255,6 +257,8 @@ Start the Duron instance. Initializes the database, recovers stuck jobs, and set
 await client.start()
 ```
 
+**Returns:** Promise resolving to `true` when the Client is running, `false` when it cannot start (for example after `stop()`). Other methods also start the Client on their first call. A Client that failed to start or was stopped cannot start again: create a new adapter and a new Client.
+
 ### `stop()`
 
 Stop the Duron instance. Stops worker discovery, aborts all running jobs, returns the jobs that did not finish to the queue, waits for that work to drain, and stops the database.
@@ -262,6 +266,8 @@ Stop the Duron instance. Stops worker discovery, aborts all running jobs, return
 ```ts
 await client.stop()
 ```
+
+**Returns:** Promise resolving to `true`. It rejects when a phase does not finish within [`shutdownTimeout`](#shutdowntimeout) or a cleanup step fails (one error, or an `AggregateError`). Concurrent and repeated calls share one stop. After `stop()` began, every other method rejects with `Lifecycle is not accepting work` and `start()` resolves `false`.
 
 Unfinished jobs are returned to the queue, not cancelled: a handler that still resolves after the abort completes its job; other jobs, and claimed jobs that did not start, become `created` again for any worker. An explicit `cancelJob()` still cancels. `stop()` can also be awaited inside a handler or step; that job is then cancelled. See [How it works: shutdown](/docs/how-it-works#shutdown).
 
@@ -596,16 +602,16 @@ const result = await client.getJobs({
 
 **Filter Options:**
 
-- `status` - Array of job statuses
-- `actionName` - Array of action names
-- `groupKey` - Array of group keys
-- `clientId` - Array of client IDs
-- `description` - Filter by job description (fuzzy match)
-- `createdAt` - Date range `[start, end]`
-- `startedAt` - Date range `[start, end]`
-- `finishedAt` - Date range `[start, end]`
-- `updatedAfter` - Jobs updated after this date
-- `search` - Fuzzy search in job data
+- `status` - A job status or an array of statuses
+- `actionName` - An action name or an array of action names
+- `groupKey` - An array of group keys (exact match), or one string (case-insensitive substring match)
+- `clientId` - A client ID or an array of client IDs
+- `description` - Case-insensitive substring match on the job description
+- `createdAt` - A date (on or after it) or a range `[start, end]` (inclusive), compared at second precision
+- `startedAt` - Same as `createdAt`
+- `finishedAt` - Same as `createdAt`
+- `updatedAfter` - Jobs updated strictly after this date (millisecond precision)
+- `search` - Case-insensitive match on action name, group key, description, client ID or job ID, or English full-text search in input and output
 - `inputFilter` - JSONB filter on input data
 - `outputFilter` - JSONB filter on output data
 

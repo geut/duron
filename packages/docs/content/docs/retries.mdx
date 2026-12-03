@@ -4,7 +4,7 @@ description: Learn how to configure retries for actions and steps
 icon: RefreshCw
 ---
 
-Duron provides built-in retry functionality for handling transient failures. You can configure retries at both the action and step levels.
+Duron provides built-in retry functionality for handling transient failures. Retries apply to steps: you set defaults for all steps of an action and override them per step. A job itself is not retried automatically: when a step error reaches the handler and the handler throws, the job fails. Use [`retryJob`](/docs/client-api#retryjobjobid) to run a failed job again.
 
 ## Retry Configuration
 
@@ -37,7 +37,7 @@ Maximum number of retry attempts. Defaults to `4`.
 
 #### `factor`
 
-Exponential backoff factor. The delay between retries is calculated as: `minTimeout * (factor ^ attemptNumber)`. Defaults to `2`.
+Exponential backoff factor. The delay before retry N is `minTimeout * factor^(N-1)`, capped at `maxTimeout`. Defaults to `2`.
 
 ```ts
 {
@@ -162,7 +162,11 @@ Example with `minTimeout: 1000`, `factor: 2`:
 - Attempt 1: 1000ms
 - Attempt 2: 2000ms
 - Attempt 3: 4000ms
-- Attempt 4: 8000ms (capped at `maxTimeout`)
+- Attempt 4: 8000ms
+
+With `maxTimeout: 5000`, the fourth delay would be capped at 5000ms.
+
+The retry count is stored with the step. When a graceful stop returns a job to the queue, a step that was running or waiting for a retry runs again with its count back at 0.
 
 ### Non-Retriable Errors
 
@@ -255,7 +259,7 @@ await ctx.step('fetchData', async () => {
       throw error
     }
     // Don't retry validation errors
-    throw new NonRetriableError(error)
+    throw new NonRetriableError('Invalid request', { cause: error })
   }
 })
 ```

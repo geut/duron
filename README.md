@@ -11,7 +11,7 @@ Duron is a modern, type-safe background job processing system built with TypeScr
 
 📖 **[View Full Documentation →](https://duron-docs.pages.dev/)**
 
-The complete documentation includes detailed guides on actions, adapters, client API, server API, error handling, retries, and more.
+The complete documentation includes detailed guides on actions, adapters, client API, server API, error handling, retries, and more. Upgrading from an earlier version? See [Upgrading](https://duron-docs.pages.dev/docs/upgrading).
 
 ## ✨ Features
 
@@ -125,9 +125,9 @@ const variables = {
 }
 
 const client = duron({
-  id: 'my-app',
+  id: 'my-app', // unique per running process (omit it for a random UUID)
   database: postgresAdapter({
-    connection: process.env.DATABASE_URL, // PostgreSQL connection string
+    connection: process.env.DATABASE_URL!, // PostgreSQL connection string
   }),
   actions: {
     sendEmail,
@@ -151,7 +151,9 @@ const jobId = await client.runAction('sendEmail', {
 The server includes authentication and can serve the dashboard as standalone HTML:
 
 ```typescript
+import { duron } from 'duron'
 import { getHTML } from 'duron-dashboard/get-html'
+import { postgresAdapter } from 'duron/adapters/postgres'
 import { createServer } from 'duron/server'
 import { Elysia } from 'elysia'
 
@@ -163,7 +165,7 @@ const variables = {
 // Create the Duron client
 const client = duron({
   database: postgresAdapter({
-    connection: process.env.DATABASE_URL,
+    connection: process.env.DATABASE_URL!,
   }),
   actions: {
     sendEmail,
@@ -171,8 +173,8 @@ const client = duron({
   variables, // Pass the variables object
 })
 
-// Create the API server with authentication
-const app = createServer({
+// Create the API server with authentication (its routes are under /api)
+const api = createServer({
   client,
   prefix: '/api',
   login: {
@@ -188,21 +190,24 @@ const app = createServer({
   },
 })
 
-// Serve the dashboard
-app.get('/', async () => {
-  const html = await getHTML({ url: 'http://localhost:3000/api' })
+// Serve the API and the dashboard
+const app = new Elysia().use(api).get('/', async () => {
+  const html = await getHTML({
+    url: 'http://localhost:3000/api',
+    enableLogin: true, // the server has `login` configured
+    showLogo: true,
+  })
   return new Response(html, {
     headers: { 'Content-Type': 'text/html' },
   })
 })
 
-// Start the server
 app.listen(3000)
 ```
 
 #### Dashboard Authentication Setup
 
-The dashboard requires authentication to access. Here's how to set it up:
+With `login` on the server and `enableLogin: true` in `getHTML`, the dashboard asks for credentials. Here's how to set it up:
 
 1. **Configure Login Handler**: The `onLogin` function in the server configuration is called when users attempt to log in. You should implement your own authentication logic here:
 

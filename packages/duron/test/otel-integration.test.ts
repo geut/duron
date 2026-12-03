@@ -24,10 +24,17 @@ import {
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
-import { Client } from '../src/client.js'
+import { Client, type TelemetryContext as ClientTelemetryContext } from '../src/client.js'
 import { JOB_STATUS_COMPLETED } from '../src/constants.js'
+import type { TelemetryContext } from '../src/step-manager.js'
 
 import { pgliteFactory } from './adapters.js'
+
+// `duron/client` exports the TelemetryContext type that handlers get as `ctx.telemetry`.
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+const clientTelemetryContextIsHandlerContext: Equal<ClientTelemetryContext, TelemetryContext> = true
+void clientTelemetryContextIsHandlerContext
 
 /**
  * The application owns the OpenTelemetry SDK. It builds a provider with its own

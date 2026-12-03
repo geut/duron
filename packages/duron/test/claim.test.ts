@@ -528,6 +528,8 @@ import { getPostgresConnection } from './docker.js'
     expires?: 'past' | 'future' | null
     created: number
     limit: number
+    /** The action concurrency limit (`action_concurrency_limit`); null or absent: no limit. */
+    actionLimit?: number | null
   }
 
   const expiresAt: Record<NonNullable<Row['expires']> | 'none', SQL> = {
@@ -641,6 +643,83 @@ import { getPostgresConnection } from './docker.js'
       ],
       claimed: [1, 2],
     },
+    {
+      name: 'the action limit caps the jobs of an action across its groups',
+      batch: 10,
+      rows: [
+        { id: 1, group: 'g1', created: 1, limit: 5, actionLimit: 3, status: 'active' },
+        ...[2, 3, 4].map((n) => ({ id: n, group: 'g1', created: n, limit: 5, actionLimit: 3 })),
+        ...[5, 6, 7].map((n) => ({ id: n, group: 'g2', created: n, limit: 5, actionLimit: 3 })),
+      ],
+      claimed: [2, 3],
+    },
+    {
+      name: 'a job needs room in both its group and its action',
+      batch: 10,
+      rows: [
+        ...[1, 2, 3].map((n) => ({ id: n, group: 'g1', created: n, limit: 1, actionLimit: 3 })),
+        ...[4, 5, 6].map((n) => ({ id: n, group: 'g2', created: n, limit: 1, actionLimit: 3 })),
+      ],
+      claimed: [1, 4],
+    },
+    {
+      name: 'older jobs of an action at its limit do not block a younger job of another action',
+      batch: 1,
+      rows: [
+        { id: 1, action: 'x', created: 1, limit: 5, actionLimit: 1, status: 'active' },
+        ...[2, 3, 4].map((n) => ({ id: n, action: 'x', created: n, limit: 5, actionLimit: 1 })),
+        { id: 5, action: 'y', created: 5, limit: 5, actionLimit: 1 },
+      ],
+      claimed: [5],
+    },
+    {
+      name: 'the latest unexpired job of the action supplies the action limit',
+      batch: 10,
+      rows: [
+        { id: 1, group: 'g1', created: 1, limit: 5, actionLimit: 5 },
+        { id: 2, group: 'g2', created: 2, limit: 5, actionLimit: 5 },
+        { id: 3, group: 'g1', created: 3, limit: 5, actionLimit: 1, status: 'completed' },
+        {
+          id: 4,
+          group: 'g2',
+          created: 4,
+          limit: 5,
+          actionLimit: 5,
+          status: 'completed',
+          expires: 'past',
+        },
+      ],
+      claimed: [1],
+    },
+    {
+      name: 'a latest job without an action limit lifts the limit',
+      batch: 10,
+      rows: [
+        { id: 1, created: 1, limit: 5, actionLimit: 1 },
+        { id: 2, created: 2, limit: 5, actionLimit: 1 },
+        { id: 3, created: 3, limit: 5, actionLimit: null },
+      ],
+      claimed: [1, 2, 3],
+    },
+    {
+      name: 'expired active jobs do not count toward the action limit',
+      batch: 10,
+      rows: [
+        { id: 1, group: 'g1', created: 1, limit: 5, actionLimit: 2, status: 'active' },
+        {
+          id: 2,
+          group: 'g2',
+          created: 2,
+          limit: 5,
+          actionLimit: 2,
+          status: 'active',
+          expires: 'past',
+        },
+        { id: 3, group: 'g1', created: 3, limit: 5, actionLimit: 2 },
+        { id: 4, group: 'g2', created: 4, limit: 5, actionLimit: 2 },
+      ],
+      claimed: [3],
+    },
   ]
 
   function runClaimSelectionTests(factory: AdapterFactory) {
@@ -659,11 +738,11 @@ import { getPostgresConnection } from './docker.js'
               await db.execute(sql`
               INSERT INTO duron.jobs_active (id, action_name, group_key, status, checksum,
                 timeout_ms, expires_at, client_id, concurrency_limit, concurrency_step_limit,
-                created_at)
+                action_concurrency_limit, created_at)
               VALUES (${id(row.id)}, ${row.action ?? 'x'}, ${row.group ?? 'g'},
                 ${row.status ?? 'created'}, 'claim-selection', 60000, ${expires},
                 ${row.status === 'active' ? 'other-client' : null}, ${row.limit}, 1,
-                timestamptz '2026-01-01T00:00:00Z' + ${row.created} * interval '1 second')
+                ${row.actionLimit ?? null}, timestamptz '2026-01-01T00:00:00Z' + ${row.created} * interval '1 second')
             `)
             }
             const jobs = await adapter.fetch({ batch: fixture.batch })

@@ -432,10 +432,13 @@ export interface ActionDefinitionInput<
   steps?: StepsConfigInput
 
   /**
-   * Maximum number of jobs for this action that can run concurrently across all workers.
-   * This limit is enforced per action, regardless of group.
+   * Maximum number of jobs of this action that run at the same time across all workers,
+   * whatever their group. A job is claimed only when both its group (`groups.concurrency`)
+   * and its action have a free slot. The limit is stored with each job; the limit of the
+   * action's latest unexpired job applies to the whole action. A positive integer.
    *
-   * @default 100
+   * Without it (the default), the action has no limit of its own: only the group limits and
+   * each worker's `actionConcurrencyLimit` apply.
    */
   concurrency?: number
 
@@ -588,7 +591,7 @@ export function createActionDefinitionSchema<
           expire: 5 * 60 * 1000,
         },
       ),
-      concurrency: z._default(z.number(), 100),
+      concurrency: z.optional(z.number().check(z.int(), z.positive())),
       expire: z._default(z.number(), 15 * 60 * 1000),
       description: z.optional(
         z.custom<(ctx: ConcurrencyHandlerContext<TInput, TVariables>) => Promise<string>>((val) => {

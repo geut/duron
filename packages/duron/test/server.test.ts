@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 
 import { type SQL, sql } from 'drizzle-orm'
+import { SignJWT } from 'jose'
 import { z } from 'zod/mini'
 
 import { defineAction } from '../src/action.js'
@@ -539,6 +540,109 @@ function runServerTests(adapterFactory: AdapterFactory) {
           new Request('http://localhost/api/jobs?pageSize=10000'),
         ) // Exceeds max
         expect(response.status).toBe(400)
+      })
+    })
+
+    describe('Authentication', () => {
+      const credentials = { email: 'admin@example.com', password: 'secret' }
+
+      function createAuthServer() {
+        return createServer({
+          client,
+          login: {
+            jwtSecret: 'test-jwt-secret',
+            onLogin: async ({ email, password }) =>
+              email === credentials.email && password === credentials.password,
+          },
+        })
+      }
+
+      async function login(app: ReturnType<typeof createAuthServer>) {
+        const response = await app.handle(
+          new Request('http://localhost/api/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(credentials),
+          }),
+        )
+        expect(response.status).toBe(200)
+        return (await response.json()) as { accessToken: string; refreshToken: string }
+      }
+
+      function getActions(app: ReturnType<typeof createAuthServer>, token?: string) {
+        return app.handle(
+          new Request('http://localhost/api/actions', {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+          }),
+        )
+      }
+
+      it('rejects a request without a token', async () => {
+        const app = createAuthServer()
+        expect((await getActions(app)).status).toBe(401)
+      })
+
+      it('accepts an access token on a protected route', async () => {
+        const app = createAuthServer()
+        const { accessToken } = await login(app)
+        expect((await getActions(app, accessToken)).status).toBe(200)
+      })
+
+      it('rejects a refresh token on a protected route', async () => {
+        const app = createAuthServer()
+        const { refreshToken } = await login(app)
+        expect((await getActions(app, refreshToken)).status).toBe(401)
+        const jobResponse = await app.handle(
+          new Request(`http://localhost/api/jobs/${crypto.randomUUID()}`, {
+            headers: { authorization: `Bearer ${refreshToken}` },
+          }),
+        )
+        expect(jobResponse.status).toBe(401)
+      })
+
+      it('rejects a token signed with another algorithm or without the access type', async () => {
+        const app = createAuthServer()
+        const secret = new TextEncoder().encode('test-jwt-secret')
+        const sign = (payload: Record<string, unknown>, alg: string) =>
+          new SignJWT(payload)
+            .setProtectedHeader({ alg })
+            .setIssuedAt()
+            .setExpirationTime('1h')
+            .sign(secret)
+
+        // The control: the same secret and claims with HS256 is accepted.
+        const valid = await sign({ email: credentials.email, type: 'access' }, 'HS256')
+        expect((await getActions(app, valid)).status).toBe(200)
+
+        const hs512 = await sign({ email: credentials.email, type: 'access' }, 'HS512')
+        expect((await getActions(app, hs512)).status).toBe(401)
+        const untyped = await sign({ email: credentials.email }, 'HS256')
+        expect((await getActions(app, untyped)).status).toBe(401)
+        const noEmail = await sign({ email: 42, type: 'access' }, 'HS256')
+        expect((await getActions(app, noEmail)).status).toBe(401)
+      })
+
+      it('exchanges only a refresh token for a new access token', async () => {
+        const app = createAuthServer()
+        const { accessToken, refreshToken } = await login(app)
+
+        const refresh = (token: string) =>
+          app.handle(
+            new Request('http://localhost/api/refresh', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ refreshToken: token }),
+            }),
+          )
+
+        const refreshed = await refresh(refreshToken)
+        expect(refreshed.status).toBe(200)
+        const { accessToken: newAccessToken } = (await refreshed.json()) as {
+          accessToken: string
+        }
+        expect((await getActions(app, newAccessToken)).status).toBe(200)
+
+        expect((await refresh(accessToken)).status).toBe(401)
       })
     })
 

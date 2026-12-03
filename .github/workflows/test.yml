@@ -33,6 +33,10 @@ jobs:
       # scripts/test-parallel.ts: files in parallel processes, timing-sensitive files serially.
       - name: Run tests
         run: bun run test
+      # getHTML inlines the built dist/ assets, so this runs after Build (CI=true: never skipped).
+      - name: Run dashboard tests
+        working-directory: packages/duron-dashboard
+        run: bun test
 
   # The native PostgreSQL suite (POSTGRES_TEST=true) on every supported server major.
   # test/docker.ts provisions the server itself: it runs DURON_TEST_POSTGRES_IMAGE as the

@@ -1,5 +1,3 @@
-import { join } from 'node:path'
-
 import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { migrate } from 'drizzle-orm/postgres-js/migrator'
@@ -146,16 +144,7 @@ export class PostgresAdapter extends PostgresBaseAdapter<DB, PostgresOptions<any
    * @returns Promise resolving to `true` if started successfully, `false` otherwise
    */
   protected override async _start() {
-    if (this.migrateOnStart) {
-      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
-      await this._migrateLocked('duron', (tx) =>
-        migrate(tx as unknown as typeof this.db, {
-          migrationsFolder: join(import.meta.dirname, '..', '..', '..', 'migrations', 'postgres'),
-          migrationsTable: 'migrations',
-          migrationsSchema: 'duron',
-        }),
-      )
-    }
+    await this._migrateOnStart((tx, config) => migrate(tx as unknown as typeof this.db, config))
     await super._start()
   }
 

@@ -1,11 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-import {
-  ProxyTracerProvider,
-  type Span,
-  type Tracer,
-  type TracerProvider,
-} from '@opentelemetry/api'
+import { ProxyTracerProvider, type Tracer, type TracerProvider } from '@opentelemetry/api'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import pino, { type Logger } from 'pino'
 import * as z from 'zod/mini'
@@ -75,35 +70,7 @@ export interface TypedJobResult<TAction extends Action<any, any, any>> {
   error: Job['error']
 }
 
-/**
- * Telemetry context provided to action and step handlers.
- * Provides access to OpenTelemetry APIs for recording traces and metrics.
- */
-export interface TelemetryContext {
-  /**
-   * Get the active OpenTelemetry span for the current job/step.
-   * Use standard OTel Span methods: setAttribute, addEvent, recordException, etc.
-   */
-  getActiveSpan(): Span
-
-  /**
-   * Get an OpenTelemetry tracer for creating custom spans.
-   *
-   * @param name - The name of the tracer (typically your service or library name)
-   */
-  getTracer(name: string): Tracer
-
-  /**
-   * Record a custom metric as a span event.
-   * This is a convenience method that records metrics as span events
-   * on the current OpenTelemetry span.
-   *
-   * @param name - The metric name (e.g., 'tokens.input', 'latency.ms')
-   * @param value - The metric value
-   * @param attributes - Optional attributes for the metric
-   */
-  recordMetric(name: string, value: number, attributes?: Record<string, any>): void
-}
+export type { TelemetryContext } from './step-manager.js'
 
 /**
  * Telemetry configuration options.
@@ -258,8 +225,11 @@ export interface BaseOptionsInput {
 
   /**
    * Whether to run database migrations on startup.
-   * When enabled, Duron will automatically apply pending migrations when the adapter starts.
+   * When enabled, Duron applies pending migrations when the adapter starts.
    * Disable this if you manage migrations separately or use a read-only database connection.
+   *
+   * The adapter has an option of the same name. Migrations run at start only when neither
+   * option is `false`: `false` on the Client or on the adapter disables them.
    *
    * @default true
    */
@@ -499,6 +469,7 @@ export class Client<
     this.#database.setId(this.#id)
     markClientAdapter(this.#database)
     this.#database.setLogger(this.#logger)
+    this.#database.setMigrateOnStart(this.#options.migrateOnStart)
     this.#cancellation = new LocalCancellation(this)
     if (this.#actions) {
       const actions = this.#actions
@@ -646,6 +617,7 @@ export class Client<
         checksum: action.checksum,
         concurrencyLimit,
         concurrencyStepLimit: action.steps.concurrency,
+        actionConcurrencyLimit: action.concurrency ?? null,
         description,
       })
 

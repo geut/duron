@@ -19,7 +19,6 @@ export {
 } from './errors.js'
 export * from './server.js'
 export { validateSchema, isStandardSchema } from './standard-schema.js'
-export type { TelemetryContext } from './step-manager.js'
 
 export const duron = <
   TActions extends Record<string, Action<any, any, TVariables>>,

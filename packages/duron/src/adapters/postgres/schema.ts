@@ -47,6 +47,7 @@ export default function createSchema(schemaName: string) {
       client_id: text('client_id'),
       concurrency_limit: integer('concurrency_limit').notNull(),
       concurrency_step_limit: integer('concurrency_step_limit').notNull(),
+      action_concurrency_limit: integer('action_concurrency_limit'),
       created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
       updated_at: timestamp('updated_at', { withTimezone: true })
         .notNull()
@@ -156,6 +157,7 @@ export default function createSchema(schemaName: string) {
       client_id: text('client_id'),
       concurrency_limit: integer('concurrency_limit').notNull(),
       concurrency_step_limit: integer('concurrency_step_limit').notNull(),
+      action_concurrency_limit: integer('action_concurrency_limit'),
       created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
       updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },

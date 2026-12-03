@@ -58,6 +58,8 @@ export const JobSchema = z.object({
   updatedAt: DateSchema,
   concurrencyLimit: z.coerce.number(),
   concurrencyStepLimit: z.coerce.number(),
+  /** The action concurrency limit stored with the job; `null`: no action limit. */
+  actionConcurrencyLimit: z._default(z.nullable(z.number()), null),
   clientId: z.optional(z.nullable(z.string())),
   /** Duration in milliseconds (finishedAt - startedAt). Null if job hasn't finished. */
   durationMs: z._default(z.nullable(z.coerce.number()), null),
@@ -167,6 +169,11 @@ export const CreateJobOptionsSchema = z.object({
   concurrencyLimit: z.number(),
   /** The concurrency limit for steps within this job */
   concurrencyStepLimit: z.number(),
+  /**
+   * The action concurrency limit: the maximum number of running jobs of this action across
+   * all workers. `null` or absent: no action limit.
+   */
+  actionConcurrencyLimit: z.optional(z.nullable(z.number())),
   /** Optional description for the job */
   description: z.optional(z.nullable(z.string())),
 })

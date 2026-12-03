@@ -39,11 +39,47 @@ export interface GetHTMLOptions {
   theme?: ThemeOption
 }
 
-let cachedHTML: string | null = null
+interface Assets {
+  favicon: string
+  css: string
+  js: string
+}
+
+/** The inlined assets: read once per process, and again after a failed read. */
+let cachedAssets: Promise<Assets> | null = null
+
+async function readAssets(): Promise<Assets> {
+  const dist = path.join(import.meta.dirname, '..', 'dist')
+
+  const cssContent = await fs.readFile(path.join(dist, 'init.css'), 'utf-8')
+  // Escape </style> to prevent breaking the style tag
+  const css = `<style>${cssContent.replace(/<\/style>/gi, '<\\/style>')}</style>`
+
+  const jsContent = await fs.readFile(path.join(dist, 'init.js'), 'utf-8')
+  // Escape </script> to prevent breaking the script tag
+  const js = `<script type="module">${jsContent.replace(/<\/script>/gi, '<\\/script>')}</script>`
+
+  const faviconFile = await fs.readFile(path.join(dist, 'favicon.svg'))
+  const mimeType = 'image/svg+xml'
+  const dataUri = `data:${mimeType};base64,${faviconFile.toString('base64')}`
+  const favicon = `<link rel="icon" href="${dataUri}" type="${mimeType}" />`
+
+  return { favicon, css, js }
+}
+
+function getAssets(): Promise<Assets> {
+  if (!cachedAssets) {
+    cachedAssets = readAssets()
+    cachedAssets.catch(() => {
+      cachedAssets = null
+    })
+  }
+  return cachedAssets
+}
 
 /**
  * Generate the HTML for the Duron Dashboard.
- * The HTML is cached after the first call.
+ * The bundled assets are read once and cached; the page is built with the options of each call.
  *
  * @param options - Configuration options for the dashboard
  * @returns The complete HTML string for the dashboard
@@ -66,46 +102,15 @@ export async function getHTML({
   showLogo,
   theme,
 }: GetHTMLOptions): Promise<string> {
-  if (cachedHTML) return cachedHTML
+  const { favicon, css, js } = await getAssets()
 
-  let css = ''
-  {
-    const fullPath = path.join(import.meta.dirname, '..', 'dist', 'init.css')
-    const cssContent = await fs.readFile(fullPath, 'utf-8')
-    // Escape </style> to prevent breaking the style tag
-    const escapedCss = cssContent.replace(/<\/style>/gi, '<\\/style>')
-    // Use replace with a function to avoid template literal issues
-    css = `<style>${escapedCss}</style>`
-  }
+  // `<` is escaped so that a value cannot close the script tag (for example `</script>`).
+  const config = JSON.stringify({ url, enableLogin, showLogo, theme }, null, 2).replace(
+    /</g,
+    '\\u003c',
+  )
 
-  let js = ''
-  {
-    const fullPath = path.join(import.meta.dirname, '..', 'dist', 'init.js')
-    const jsContent = await fs.readFile(fullPath, 'utf-8')
-    // Escape </script> to prevent breaking the script tag
-    const escapedJs = jsContent.replace(/<\/script>/gi, '<\\/script>')
-    // Use replace with a function to avoid template literal issues
-    js = `<script type="module">${escapedJs}</script>`
-  }
-
-  let favicon = ''
-  {
-    const fullPath = path.join(import.meta.dirname, '..', 'dist', 'favicon.svg')
-    const faviconFile = await fs.readFile(fullPath)
-    const base64 = faviconFile.toString('base64')
-    const mimeType = 'image/svg+xml'
-    const dataUri = `data:${mimeType};base64,${base64}`
-    favicon = `<link rel="icon" href="${dataUri}" type="${mimeType}" />`
-  }
-
-  const config = {
-    url,
-    enableLogin,
-    showLogo,
-    theme,
-  }
-
-  cachedHTML = `
+  return `
     <!doctype html>
     <html lang="en">
       <head>
@@ -117,7 +122,7 @@ export async function getHTML({
         ${js}
         <script>
           function autoInit() {
-            globalThis.initDuron('#root', ${JSON.stringify(config, null, 2)})
+            globalThis.initDuron('#root', ${config})
           }
 
           if (document.readyState === 'loading') {
@@ -132,5 +137,4 @@ export async function getHTML({
       </body>
     </html>
   `
-  return cachedHTML
 }

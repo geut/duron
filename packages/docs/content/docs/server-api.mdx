@@ -240,6 +240,7 @@ strings (or `null` for nullable timestamps); `durationMs` is a number or `null`.
       "updatedAt": "2024-01-01T00:00:05.000Z",
       "concurrencyLimit": 1,
       "concurrencyStepLimit": 1,
+      "actionConcurrencyLimit": null,
       "clientId": "worker-1",
       "durationMs": 4000
     }
@@ -620,6 +621,8 @@ The authentication system uses a two-token approach:
 
 - **Access Token**: Short-lived token used for API requests (default: `'1h'`)
 - **Refresh Token**: Long-lived token used to obtain new access tokens (default: `'7d'`)
+
+The protected endpoints accept only an access token: a refresh token in the `Authorization` header gets `401`. `POST /refresh` accepts only a refresh token.
 
 Token expiration times can be configured via:
 

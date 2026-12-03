@@ -79,6 +79,8 @@ await tracerProvider.shutdown()
 
 If you start a `NodeSDK`, pass its provider explicitly (`telemetry: { tracerProvider: trace.getTracerProvider() }`), or Duron's spans disappear. See [Migration from `traceExporter`](/docs/telemetry#migration-from-traceexporter).
 
+The `TelemetryContext` type exported by `duron/client` is now the type of `ctx.telemetry` (the one `duron` exports): `getActiveSpan()` returns `Span | undefined`, and `startSpan()` is included. Code that typed `ctx.telemetry` with the old `duron/client` type may need `?.` on `getActiveSpan()`.
+
 ## Client lifecycle
 
 ### One adapter instance per Client
@@ -243,7 +245,25 @@ See [`runActionAndWait`](/docs/client-api#runactionandwaitactionname-input-optio
 
 ## Database migrations
 
-The adapter applies Duron's new migrations on startup when its `migrateOnStart` option is `true` (the default; `postgresAdapter({ migrateOnStart })`). The Client option of the same name currently has no effect (a known bug, see [`migrateOnStart`](/docs/client-api#migrateonstart)): if you run migrations yourself and set `duron({ migrateOnStart: false })`, set `migrateOnStart: false` on the adapter too, or the upgrade runs the index migration below on startup and blocks writes while it builds the indexes. Two of the new migrations need attention on existing databases.
+The adapter applies Duron's new migrations on startup unless `migrateOnStart` is `false` (see below). Two of the new migrations need attention on existing databases; the action concurrency column (`20261203025959`) needs nothing.
+
+### The Client's `migrateOnStart` applies
+
+**What changed.** `duron({ migrateOnStart: false })` now turns off the migrations at start. Before, only the adapter option (`postgresAdapter({ migrateOnStart })`) did, and the Client option had no effect. Migrations run at start only when neither option is `false`.
+
+**What to do.** If you set `migrateOnStart: false` on the Client but relied on the adapter to migrate, remove it from the Client. See [`migrateOnStart`](/docs/client-api#migrateonstart).
+
+### Built-in migrations for a custom `schema`
+
+**What changed.** With an adapter `schema` other than `duron`, the built-in migrations now create the tables in that schema and record themselves in `<schema>.migrations`, under an advisory lock per schema. Before, they always created the `duron` schema, and startup failed. Databases that use the `duron` schema keep their migrations: nothing is applied again.
+
+**What to do.** If you created a custom schema's tables with your own migrations, set `migrateOnStart: false` on the adapter (or the Client). Before, the built-in migrations went to a separate `duron` schema and startup worked; now they run against your tables, and startup fails with an error such as `relation "clients" already exists`. Otherwise nothing. See [Migrations](/docs/adapters#migrations).
+
+### The adapter option `migrationsFolder` applies
+
+**What changed.** The adapters accepted a `migrationsFolder` option but ignored it. It now replaces the built-in migrations: the adapter applies that folder's migrations at start and records them in `<schema>.migrations`.
+
+**What to do.** If you pass `migrationsFolder`, check that it points to migrations that create every Duron table, or remove it to use the built-in migrations. See [PostgreSQL Adapter](/docs/adapters#postgresql-adapter).
 
 ### Job listing indexes (`20261130153037`)
 
@@ -263,6 +283,12 @@ GRANT UPDATE ON "duron"."claim_lock" TO <worker_role>;
 
 Old and new workers can run together during a rolling upgrade. See [Upgrading to the claim lock](/docs/adapters#upgrading-to-the-claim-lock).
 
+### Action `concurrency` applies (`20261203025959`)
+
+**What changed.** The action option [`concurrency`](/docs/actions#concurrency) was accepted (default `100`) but not applied. It is now the maximum number of running jobs of the action across all workers, and it has no default: an action without it has no limit of its own, as before. The migration adds the nullable column `action_concurrency_limit` to `jobs_active` and `jobs_archive` (no table rewrite). Each job stores its action's limit, and the claim admits a job only when both its group and its action have a free slot. Jobs also have the new field `actionConcurrencyLimit`.
+
+**What to do.** If an action sets `concurrency`, check the value: it now caps that action's running jobs in the whole fleet. Remove it to keep the previous behaviour. During a rolling upgrade, the limit holds only once every worker runs the new version: older workers do not apply it in their claims, and the jobs they create (or retry) have no action limit. The claim takes the limit of the action's latest unexpired job, so a job created by an old worker lifts the limit for the whole action, also on upgraded workers, until a newer job of that action is created by an upgraded worker.
+
 ### Locked migrations
 
 **What changed.** Each instance runs its migrations in one `READ COMMITTED` transaction behind an advisory lock, so instances that start at the same time migrate one at a time instead of failing.
@@ -271,7 +297,7 @@ Old and new workers can run together during a rolling upgrade. See [Upgrading to
 
 ### Own Drizzle migrations
 
-If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from `createSchema()` and generate a migration: the generated SQL contains the new indexes and the `claim_lock` table. See [Integrating Duron Schema](/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema).
+If you manage Duron's tables with your own Drizzle migrations, export `claimLockTable` from `createSchema()` and generate a migration: the generated SQL contains the new indexes, the `claim_lock` table and the `action_concurrency_limit` columns. See [Integrating Duron Schema](/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema).
 
 ## Archive retention and timestamps
 
@@ -287,6 +313,30 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 
 **What to do.** Nothing, unless your application and database clocks differ: the cutoff of a duration in `pruneArchive({ olderThan: '30d' })` is still computed from the application clock.
 
+## Server
+
+### Only access tokens authorize API requests
+
+**What changed.** With `login`, the protected endpoints of `createServer` accepted any token signed with `jwtSecret`, including a refresh token. They now accept only an access token, and a refresh token gets `401`. `POST /refresh` still accepts only a refresh token. The tokens are verified as `HS256` only.
+
+**Why.** A leaked refresh token (valid 7 days by default) worked as a bearer token for every endpoint.
+
+**What to do.** Nothing if you use the dashboard or send the access token. A client that sends the refresh token as a bearer token must send the access token and call `POST /refresh` when it expires. See [Authentication](/docs/server-api#authentication).
+
+## Dashboard
+
+### React is a peer dependency
+
+**What changed.** `duron-dashboard` declares `react` and `react-dom` as optional peer dependencies (`^19.0.0`) instead of dependencies (`^19.3.1`). The `DuronDashboard` component uses your application's React, so an application on React 19.0 to 19.2 no longer gets a second copy of React (an "invalid hook call" error).
+
+**What to do.** If you render `<DuronDashboard>`, install `react` and `react-dom` 19 in your application (optional peers are not installed for you). `getHTML` bundles its own React and needs nothing.
+
+### `getHTML` uses the options of each call
+
+**What changed.** `getHTML` cached the page of its first call, so later calls with other options got the first page. It now caches only the bundled assets and builds the page with the options of each call. The embedded options are escaped, so a value cannot close the script tag.
+
+**What to do.** Nothing.
+
 ## Custom adapters
 
 If you extend `Adapter` (or the PostgreSQL or PGlite adapter), review these changes. Details are in [Custom Adapters](/docs/adapters#custom-adapters).
@@ -294,6 +344,7 @@ If you extend `Adapter` (or the PostgreSQL or PGlite adapter), review these chan
 - **`_releaseJob(options)`** (new, optional): a graceful `stop()` returns unfinished jobs through it. The default releases nothing: those jobs stay `active` until recovery requeues them, and the Client logs a warning for each one. Before, `stop()` cancelled them.
 - **`_finishesStepsWithJob`** (new protected getter, default `false`): return `true` once your `_completeJob` and `_failJob` write `options.steps` in the transaction that ends the job.
 - **`_heldJobIds(options)`** (new protected helper): tells a custom `_recoverJobs` which jobs of the adapter's own ID its Client holds, so that it leaves them alone.
+- **`clientMigrateOnStart`** (new protected getter, set by the Client with `setMigrateOnStart()`): an adapter that migrates in `_start()` must skip its migrations when it is `false`, or the Client's `migrateOnStart: false` has no effect on it.
 - **`_transaction(work, config?)`** (PostgreSQL and PGlite subclasses): open your own transactions with it instead of `this.db.transaction()`, so that a transaction that ends after `stop()` rolls back.
 - **Locking:** the claim lock, the row locks of cancel/complete/fail and recovery's per-phase locks cover only the built-in methods. An override that does not delegate to the built-in method does not take part.
 
@@ -316,3 +367,5 @@ These are fixes, not breaking changes, but stored data or results can differ fro
 5. Handle `WaitReadTimeoutError` and `WaitReadFailedError` where you matched `Job not found`.
 6. On large job tables, pre-build the listing indexes. With a separate worker role, grant `UPDATE` on `claim_lock`.
 7. Custom adapters: implement `_releaseJob`, and review `_finishesStepsWithJob`, `_heldJobIds` and `_transaction`.
+8. Check the actions that set `concurrency`: it now caps their running jobs across all workers.
+9. If you set `migrateOnStart: false` on the Client, check that you run the migrations yourself. API clients must send the access token, not the refresh token.

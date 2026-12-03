@@ -52,7 +52,11 @@ const [indexResult, initResult] = await Promise.all([
     define: {
       'process.env.NODE_ENV': '"production"',
     },
-    external: [...Object.keys(pkg.dependencies), ...Object.keys(pkg.devDependencies)],
+    external: [
+      ...Object.keys(pkg.dependencies),
+      ...Object.keys(pkg.peerDependencies),
+      ...Object.keys(pkg.devDependencies),
+    ],
   }),
   Bun.build({
     entrypoints: ['src/init.tsx'],

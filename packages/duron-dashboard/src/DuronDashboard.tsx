@@ -26,7 +26,7 @@ interface AppContentProps {
 }
 
 function AppContent({
-  enableLogin = true,
+  enableLogin = false,
   showLogo = true,
   showThemeToggle = true,
   className,
@@ -54,7 +54,8 @@ export interface DuronDashboardProps {
   /**
    * Enable authentication flow (login/logout) in the dashboard.
    * When disabled, the dashboard is always considered authenticated and no login screen is shown.
-   * Defaults to true.
+   * Enable it when the server uses `createServer({ login })`.
+   * Defaults to false.
    */
   enableLogin?: boolean
   /**

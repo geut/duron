@@ -1,0 +1,63 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "85647da9-b3b7-4dc2-be06-ac952ed1a053",
+  "prevIds": ["3de32736-2926-4cd9-9a27-99ddbaac5da3"],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "duron", "jobs_active", "action_concurrency_limit"],
+      "writes": [
+        "s|col|duron.jobs_active.action_concurrency_limit",
+        "n|col|duron.jobs_active.action_concurrency_limit",
+        "e|col|duron.jobs_active.action_concurrency_limit"
+      ],
+      "reads": ["n|tbl|duron.jobs_active", "n|sch|duron"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "duron", "jobs_archive", "action_concurrency_limit"],
+      "writes": [
+        "s|col|duron.jobs_archive.action_concurrency_limit",
+        "n|col|duron.jobs_archive.action_concurrency_limit",
+        "e|col|duron.jobs_archive.action_concurrency_limit"
+      ],
+      "reads": ["n|tbl|duron.jobs_archive", "n|sch|duron"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_active",
+        "name": "action_concurrency_limit",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "duron",
+        "table": "jobs_archive",
+        "name": "action_concurrency_limit",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

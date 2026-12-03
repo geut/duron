@@ -467,6 +467,59 @@ const deletedCount = await client.deleteJobs({
 
 **Returns:** Promise resolving to the number of jobs deleted
 
+## Archive Methods
+
+Finished jobs (completed, failed or cancelled) move to archive storage. These methods inspect and clean it up. To prune on a schedule instead, use the adapters' [`pruneArchive`](/docs/adapters#archive-retention) option.
+
+### `getArchiveStats()`
+
+Get statistics about the archive.
+
+```ts
+const stats = await client.getArchiveStats()
+// { jobsCount, stepsCount, oldestJobDate, totalSizeBytes, lastPrunedAt }
+```
+
+**Returns:** Promise resolving to:
+
+- `jobsCount` - Number of archived jobs
+- `stepsCount` - Number of archived steps
+- `oldestJobDate` - The oldest archived job's date, or `null` when the archive is empty
+- `totalSizeBytes` - Size of the archive tables in bytes, or `null` when unknown
+- `lastPrunedAt` - When a scheduled prune pass last completed, or `null`
+
+### `pruneArchive(options)`
+
+Delete archived jobs that finished before a cutoff, together with their steps. Jobs that are waiting or running are never touched.
+
+```ts
+// Keep the last 30 days
+const deleted = await client.pruneArchive({ olderThan: '30d' })
+```
+
+**Parameters:**
+
+- `options.olderThan` - The cutoff. One of:
+  - a duration before now: a whole number followed by `ms`, `s`, `m`, `h` or `d` (for example `'30d'`, `'12h'`, `'500ms'`)
+  - a `Date`
+  - a timestamp in milliseconds
+- `options.batchSize` - Optional. Jobs deleted per statement. Defaults to `1000`.
+- `options.maxBatches` - Optional. Statements per call. Defaults to `100`, so one call deletes at most `batchSize × maxBatches` jobs (100,000 by default). Call again to delete the rest.
+
+**Returns:** Promise resolving to the number of deleted jobs
+
+A job is deleted when its `finished_at` is before the cutoff. The cutoff of a duration is computed from the application's clock, while `finished_at` comes from the database clock. Each batch commits on its own: if a later batch fails, the earlier ones stay deleted. A manual call does not take the scheduled pruning lock, so it can run at the same time as a scheduled pass (see [How it works: archive retention](/docs/how-it-works#archive-retention)).
+
+### `truncateArchive()`
+
+Delete every archived job and step at once. This cannot be undone.
+
+```ts
+await client.truncateArchive()
+```
+
+**Returns:** Promise resolving when the archive is empty
+
 ## Query Methods
 
 ### `getJobById(jobId)`

@@ -74,12 +74,21 @@ Retention is opt-in for both adapters. Without `pruneArchive`, the adapter creat
 const adapter = postgresAdapter({
   connection: process.env.DATABASE_URL!,
   pruneArchive: {
-    olderThan: '7d',
-    intervalMs: 60_000,
+    olderThan: '30d', // Keep the last 30 days
+    intervalMs: 3_600_000, // Check once an hour
     batchSize: 1000, // Default
     maxBatches: 100, // Default per pass
   },
 })
+```
+
+Each pass deletes the archived jobs (completed, failed or cancelled) whose `finished_at` is before the cutoff, together with their steps; waiting and running jobs are never touched. `olderThan` is a duration before now (a whole number followed by `ms`, `s`, `m`, `h` or `d`, for example `'30d'`), a `Date`, or a timestamp in milliseconds. A pass deletes at most `batchSize × maxBatches` jobs; the rest goes in the next pass.
+
+The scheduler runs at a fixed interval, not at a time of day. To prune only in a window, for example at night, leave `pruneArchive` out and call [`client.pruneArchive()`](/docs/client-api#prunearchiveoptions) from your own scheduler:
+
+```ts
+// For example from a cron job that runs at 3:00
+await client.pruneArchive({ olderThan: '30d' })
 ```
 
 The scheduler attempts a pass immediately during startup, then at the configured interval; adapters of one schema coordinate with an advisory lock, so one of them prunes at a time. `adapter.pruneArchive()` prunes directly, outside that coordination. See [How it works: archive retention](/docs/how-it-works#archive-retention) for the lock session, its key, failure handling and manual pruning.

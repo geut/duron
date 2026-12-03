@@ -444,6 +444,70 @@ Get step status and updatedAt timestamp.
 }
 ```
 
+### Archive
+
+These endpoints call the Client's [archive methods](/docs/client-api#archive-methods). They require authentication.
+
+#### `GET /archive/stats`
+
+Get archive statistics.
+
+**Response:**
+
+```json
+{
+  "jobsCount": 1200,
+  "stepsCount": 5400,
+  "oldestJobDate": "2024-01-01T00:00:00Z",
+  "totalSizeBytes": 1048576,
+  "lastPrunedAt": "2024-02-01T03:00:00Z"
+}
+```
+
+#### `POST /archive/prune`
+
+Delete archived jobs that finished before a cutoff, with their steps.
+
+**Request Body:**
+
+```json
+{
+  "olderThan": "30d",
+  "batchSize": 1000,
+  "maxBatches": 100
+}
+```
+
+`olderThan` is a duration (`"30d"`, `"12h"`, ...), an ISO date string, or a timestamp in milliseconds. `batchSize` and `maxBatches` are optional.
+
+**Response:**
+
+```json
+{
+  "deletedJobs": 250
+}
+```
+
+#### `POST /archive/truncate`
+
+Delete every archived job and step. The body must confirm the request.
+
+**Request Body:**
+
+```json
+{
+  "confirm": true
+}
+```
+
+**Response:**
+
+```json
+{
+  "success": true
+}
+```
+
 ### Config
 
 #### `GET /config`

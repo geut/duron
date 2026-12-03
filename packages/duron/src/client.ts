@@ -1130,7 +1130,7 @@ export class Client<
   }
 
   /**
-   * Truncate all archive data (jobs, steps, spans).
+   * Truncate all archive data (jobs and steps).
    * This is a destructive operation - use with caution.
    *
    * @returns Promise resolving when complete

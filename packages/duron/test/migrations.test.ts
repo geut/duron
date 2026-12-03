@@ -102,16 +102,22 @@ function idleClientFor(database: Adapter, options: { migrateOnStart?: boolean } 
   })
 }
 
+interface OpenOptions {
+  schema?: string
+  migrateOnStart?: boolean
+  migrationsFolder?: string
+}
+
 interface Engine {
   name: string
   /** A database with only the first migration applied (in the `duron` schema). */
   partlyMigrated: () => Promise<{
-    open: (options: { schema?: string; migrateOnStart?: boolean }) => Adapter
+    open: (options: OpenOptions) => Adapter
     remove: () => Promise<void>
   }>
   /** An empty database (no Duron schema). */
   empty: () => Promise<{
-    open: (options: { schema?: string; migrateOnStart?: boolean }) => Adapter
+    open: (options: OpenOptions) => Adapter
     remove: () => Promise<void>
   }>
 }
@@ -199,6 +205,23 @@ function runMigrationTests(engine: Engine) {
         }
       })
     }
+  })
+
+  describe(`migrationsFolder with ${engine.name}`, () => {
+    it('applies the migrations of the given folder', async () => {
+      const first = await firstMigrationOnly()
+      const database = await engine.empty()
+      const adapter = database.open({ migrationsFolder: first.folder })
+      const client = idleClientFor(adapter)
+      try {
+        expect(await client.start()).toBe(true)
+        expect(await appliedMigrations(adapter, 'duron')).toEqual(MIGRATION_NAMES.slice(0, 1))
+      } finally {
+        await client.stop()
+        await database.remove()
+        await first.remove()
+      }
+    })
   })
 
   describe(`Adapter schema other than duron with ${engine.name}`, () => {

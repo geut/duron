@@ -190,6 +190,13 @@ export interface AdapterOptions<Connection> {
    * @default true
    */
   migrateOnStart?: boolean
+  /**
+   * A folder of Drizzle migrations to apply at start instead of the bundled ones. Its SQL is
+   * applied unchanged (it is not adapted to `schema`), and the applied migrations are recorded
+   * in `<schema>.migrations`. The folder must create every table the adapter uses.
+   *
+   * @default the package's `migrations/postgres` folder
+   */
   migrationsFolder?: string
   pruneArchive?: PruneSchedulerConfig
 }
@@ -203,6 +210,8 @@ export abstract class PostgresBaseAdapter<
   protected tables: Schema
   protected schema: string = 'duron'
   protected migrateOnStart: boolean = true
+  /** The `migrationsFolder` option: migrations to apply instead of the bundled ones. */
+  protected migrationsFolder: string | undefined
 
   /** The scheduled archive prune (see prune-scheduler.ts). */
   private readonly pruneScheduler: PruneScheduler
@@ -234,6 +243,7 @@ export abstract class PostgresBaseAdapter<
     this.connection = options.connection
     this.schema = options.schema ?? 'duron'
     this.migrateOnStart = options.migrateOnStart ?? true
+    this.migrationsFolder = options.migrationsFolder
     this.pruneScheduler = new PruneScheduler(options.pruneArchive ?? null, {
       lifecycle: lifecycleFor(this),
       logger: () => this.logger,
@@ -370,10 +380,11 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
-   * Apply the pending built-in migrations to this adapter's schema, unless the adapter's or
-   * the Client's `migrateOnStart` option is `false`. `migrate` is the driver's Drizzle
-   * migrator. The migrations create the tables in `schema` and record themselves in
-   * `<schema>.migrations`, under the advisory lock of `schema` (see _migrateLocked).
+   * Apply the pending built-in migrations (or those of the `migrationsFolder` option) to this
+   * adapter's schema, unless the adapter's or the Client's `migrateOnStart` option is `false`.
+   * `migrate` is the driver's Drizzle migrator. The built-in migrations create the tables in
+   * `schema`; the migrations record themselves in `<schema>.migrations`, under the advisory
+   * lock of `schema` (see _migrateLocked).
    */
   protected async _migrateOnStart(
     migrate: (
@@ -382,7 +393,10 @@ export abstract class PostgresBaseAdapter<
     ) => Promise<unknown>,
   ): Promise<void> {
     if (!this.migrateOnStart || !this.clientMigrateOnStart) return
-    await withSchemaMigrations(this.schema, (migrationsFolder) =>
+    const custom = this.migrationsFolder
+    const withFolder = <T>(run: (migrationsFolder: string) => Promise<T>) =>
+      custom === undefined ? withSchemaMigrations(this.schema, run) : run(custom)
+    await withFolder((migrationsFolder) =>
       // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
       this._migrateLocked(this.schema, (tx) =>
         migrate(tx, {

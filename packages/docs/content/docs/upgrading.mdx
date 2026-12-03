@@ -79,6 +79,8 @@ await tracerProvider.shutdown()
 
 If you start a `NodeSDK`, pass its provider explicitly (`telemetry: { tracerProvider: trace.getTracerProvider() }`), or Duron's spans disappear. See [Migration from `traceExporter`](/docs/telemetry#migration-from-traceexporter).
 
+The `TelemetryContext` type exported by `duron/client` is now the type of `ctx.telemetry` (the one `duron` exports): `getActiveSpan()` returns `Span | undefined`, and `startSpan()` is included. Code that typed `ctx.telemetry` with the old `duron/client` type may need `?.` on `getActiveSpan()`.
+
 ## Client lifecycle
 
 ### One adapter instance per Client
@@ -257,6 +259,12 @@ The adapter applies Duron's new migrations on startup unless `migrateOnStart` is
 
 **What to do.** Nothing. If you created a custom schema's tables with your own migrations, keep `migrateOnStart: false`. See [Migrations](/docs/adapters#migrations).
 
+### The adapter option `migrationsFolder` applies
+
+**What changed.** The adapters accepted a `migrationsFolder` option but ignored it. It now replaces the built-in migrations: the adapter applies that folder's migrations at start and records them in `<schema>.migrations`.
+
+**What to do.** If you pass `migrationsFolder`, check that it points to migrations that create every Duron table, or remove it to use the built-in migrations. See [PostgreSQL Adapter](/docs/adapters#postgresql-adapter).
+
 ### Job listing indexes (`20261130153037`)
 
 **What changed.** Six indexes on `jobs_active` and `jobs_archive` serve the job listing sorts.
@@ -308,6 +316,20 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 **Why.** A leaked refresh token (valid 7 days by default) worked as a bearer token for every endpoint.
 
 **What to do.** Nothing if you use the dashboard or send the access token. A client that sends the refresh token as a bearer token must send the access token and call `POST /refresh` when it expires. See [Authentication](/docs/server-api#authentication).
+
+## Dashboard
+
+### React is a peer dependency
+
+**What changed.** `duron-dashboard` declares `react` and `react-dom` as peer dependencies (`^19.0.0`) instead of dependencies (`^19.3.1`). The `DuronDashboard` component uses your application's React, so an application on React 19.0 to 19.2 no longer gets a second copy of React (an "invalid hook call" error).
+
+**What to do.** If you render `<DuronDashboard>`, install `react` and `react-dom` 19 in your application (most package managers report a missing peer). `getHTML` bundles its own React and needs nothing.
+
+### `getHTML` uses the options of each call
+
+**What changed.** `getHTML` cached the page of its first call, so later calls with other options got the first page. It now caches only the bundled assets and builds the page with the options of each call. The embedded options are escaped, so a value cannot close the script tag.
+
+**What to do.** Nothing.
 
 ## Custom adapters
 

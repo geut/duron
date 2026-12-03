@@ -22,6 +22,8 @@ pnpm add duron-dashboard
 yarn add duron-dashboard
 ```
 
+`react` and `react-dom` (`^19.0.0`) are peer dependencies: the React component uses your application's React. `getHTML` bundles its own React and needs neither.
+
 ## Usage
 
 ### As an Inline HTML Application
@@ -101,7 +103,7 @@ function App() {
 
 ## getHTML Options
 
-The `getHTML` function accepts the following options. It builds the page once and returns the cached HTML on later calls, so the options of the first call apply to every call in the process.
+The `getHTML` function accepts the following options. It reads the bundled assets once and caches them; each call builds the page with its own options.
 
 ### `url`
 

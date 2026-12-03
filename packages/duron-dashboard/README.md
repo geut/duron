@@ -18,6 +18,8 @@ pnpm add duron-dashboard
 yarn add duron-dashboard
 ```
 
+`react` and `react-dom` (`^19.0.0`) are peer dependencies: the React component uses your application's React. `getHTML` bundles its own React and needs neither.
+
 ## Usage
 
 ### As a React Component
@@ -40,7 +42,7 @@ The `url` prop should point to your Duron server API endpoint (typically `/api`)
 
 Use the `getHTML` function to render a fully inlined HTML application. This is useful for server-side rendering where you want to serve a complete HTML page with all assets inlined.
 
-`getHTML` options: `url` (the Duron API base URL), `enableLogin` and `showLogo` (both required), and `theme` (`'light'`, `'dark'` or `'system'`, default `'system'`). The HTML is built once and cached, so the options of the first call apply to every call.
+`getHTML` options: `url` (the Duron API base URL), `enableLogin` and `showLogo` (both required), and `theme` (`'light'`, `'dark'` or `'system'`, default `'system'`). The bundled assets are read once and cached; each call builds the page with its own options.
 
 #### Elysia
 

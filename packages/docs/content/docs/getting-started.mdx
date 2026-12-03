@@ -6,6 +6,8 @@ icon: Rocket
 
 Duron is a powerful, type-safe job queue system built for Node.js and Bun.js. It provides a robust way to manage background jobs, handle concurrency, retries, and more.
 
+Upgrading from an earlier version? Read [Upgrading](/docs/upgrading) first.
+
 ## Installation
 
 Install Duron using your preferred package manager:
@@ -30,7 +32,7 @@ Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0. Install that
 
 Duron is tested with PostgreSQL 16 and 19.
 
-Install postgres for the current database:
+Install the driver of your database. For PostgreSQL, install postgres.js (`^4.1.1`):
 
 ```bash
 # Using npm
@@ -46,7 +48,7 @@ yarn add postgres
 bun add postgres
 ```
 
-Install pglite for the current database:
+For PGlite (an embedded PostgreSQL for development and tests), install `@electric-sql/pglite` (`^0.5.17 || ^0.6.0`):
 
 ```bash
 # Using npm
@@ -152,6 +154,9 @@ const jobId = await client.runAction('sendEmail', {
 })
 
 console.log(`Job created with ID: ${jobId}`)
+
+// On shutdown: running jobs that do not finish return to the queue
+await client.stop()
 ```
 
 ## What's Next?

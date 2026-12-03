@@ -86,9 +86,22 @@ function App() {
 }
 ```
 
+`DuronDashboard` props:
+
+| Prop              | Default    | Description                                                              |
+| ----------------- | ---------- | ------------------------------------------------------------------------ |
+| `url`             | (required) | The base URL of the Duron API (`createServer`)                           |
+| `enableLogin`     | `false`    | Show the login screen and send the access token; set `true` with `login` |
+| `showLogo`        | `true`     | Show the Duron logo in the navbar                                        |
+| `showThemeToggle` | `true`     | Show the theme toggle in the navbar                                      |
+| `theme`           | `'system'` | `'light'`, `'dark'` or `'system'`                                        |
+| `customFetch`     | `fetch`    | A fetch function to wrap or modify API requests                          |
+| `className`       | -          | Extra classes for the root container                                     |
+| `pollingInterval` | `2000`     | Milliseconds between refreshes                                           |
+
 ## getHTML Options
 
-The `getHTML` function accepts the following options:
+The `getHTML` function accepts the following options. It builds the page once and returns the cached HTML on later calls, so the options of the first call apply to every call in the process.
 
 ### `url`
 

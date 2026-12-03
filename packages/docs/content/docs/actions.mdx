@@ -169,10 +169,10 @@ handler: async (ctx) => {
   // Record a custom metric
   ctx.telemetry.recordMetric('custom.counter', 1)
 
-  // Access the active span for attributes and events
+  // Access the active span for attributes and events (undefined without a span)
   const span = ctx.telemetry.getActiveSpan()
-  span.setAttribute('customKey', 'value')
-  span.addEvent('custom.event')
+  span?.setAttribute('customKey', 'value')
+  span?.addEvent('custom.event')
 }
 ```
 
@@ -269,7 +269,7 @@ import * as v from 'valibot'
 
 ### `expire`
 
-**Optional.** Timeout in milliseconds for the entire action. Defaults to `15 minutes`.
+**Optional.** Timeout in milliseconds for the entire action. Defaults to `15 minutes`. A job that runs longer fails with an `ActionTimeoutError`.
 
 ```ts
 {
@@ -302,12 +302,12 @@ The function receives the same context as `groupKey` with `ctx.input` and `ctx.v
 
 ### `concurrency`
 
-**Optional.** Maximum number of jobs that can run concurrently for this action. Defaults to `100`.
+**Optional.** Defaults to `100`. This option is accepted but currently not applied: the number of jobs of one action that run at once on a worker is the Client's [`actionConcurrencyLimit`](/docs/client-api#actionconcurrencylimit), and the limit across workers is [`groups.concurrency`](#groupsconcurrency).
 
 ```ts
 {
   name: 'sendEmail',
-  concurrency: 50, // Allow up to 50 concurrent jobs
+  concurrency: 50,
 }
 ```
 
@@ -318,6 +318,8 @@ The function receives the same context as `groupKey` with `ctx.input` and `ctx.v
 #### `groups.groupKey`
 
 A function that determines the group key for a job. Jobs of this action with the same group key share the group concurrency limit. The key does not deduplicate jobs, and jobs run one at a time only when the limit is `1`.
+
+Without `groupKey`, every job of the action uses the group key `@default`, so they all share one group: the group limit (`groups.concurrency`, or the Client's [`groupConcurrencyLimit`](/docs/client-api#groupconcurrencylimit), default `10`) then caps the running jobs of the whole action across all workers.
 
 ```ts
 {
@@ -333,7 +335,7 @@ A function that determines the group key for a job. Jobs of this action with the
 
 #### `groups.concurrency`
 
-A function that determines the concurrency limit for a job's group. Defaults to `10`.
+A function that determines the concurrency limit for a job's group, across all workers. Without it, the Client's [`groupConcurrencyLimit`](/docs/client-api#groupconcurrencylimit) applies (default `10`). The limit of the group's latest unexpired job applies to the whole group (see [Claim Admission](/docs/multi-worker#claim-admission-and-group-capacity)).
 
 ```ts
 {
@@ -354,7 +356,7 @@ A function that determines the concurrency limit for a job's group. Defaults to 
 
 #### `steps.concurrency`
 
-Maximum number of steps that can run concurrently for this action. Defaults to `100`.
+Maximum number of steps of one job that can run concurrently. Defaults to `100`.
 
 ```ts
 {

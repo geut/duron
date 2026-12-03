@@ -20,7 +20,7 @@ yarn add duron postgres drizzle-orm@1.0.0-rc.6 @opentelemetry/api
 
 Duron is tested with `drizzle-orm` 1.0.0-rc.6 and `postgres` 4.2.0, on PostgreSQL 16 and 19, and with PGlite 0.6.1. Install that exact `drizzle-orm` version: Duron's peer range is `1.0.0-rc.6 || ^1.0.0`, and a later release candidate (such as `drizzle-orm@rc` once rc.7 ships) does not satisfy it. `drizzle-orm` 1.0 is ESM-only, so on Node.js use version `^20.19.0` or `>=22.12.0`.
 
-`@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](https://duron.dev/docs/telemetry).
+`@opentelemetry/api` (`^1.9.0`) is a peer dependency: Duron uses only the OpenTelemetry API, and your application chooses the SDK. See [Telemetry](https://duron-docs.pages.dev/docs/telemetry).
 
 ## Quick Start
 
@@ -74,7 +74,7 @@ import { postgresAdapter } from 'duron/adapters/postgres'
 
 const client = duron({
   database: postgresAdapter({
-    connection: process.env.DATABASE_URL,
+    connection: process.env.DATABASE_URL!,
   }),
   actions: {
     sendEmail,
@@ -88,8 +88,8 @@ await client.start()
 ### 3. Run Actions
 
 ```typescript
-// Run an action
-const jobId = await client.runAction('send-email', {
+// Run an action (by its key in `actions`)
+const jobId = await client.runAction('sendEmail', {
   to: 'user@example.com',
   subject: 'Hello',
   body: 'Welcome!',
@@ -98,6 +98,9 @@ const jobId = await client.runAction('send-email', {
 // Wait for the job to complete
 const job = await client.waitForJob(jobId)
 console.log('Job completed:', job?.output)
+
+// On shutdown: running jobs that do not finish return to the queue
+await client.stop()
 ```
 
 ## Key Features
@@ -113,15 +116,19 @@ console.log('Job completed:', job?.output)
 
 ## Documentation
 
-- [Getting Started](https://duron.dev/docs/getting-started)
-- [Actions](https://duron.dev/docs/actions)
-- [Jobs and Steps](https://duron.dev/docs/jobs-and-steps)
-- [Client API](https://duron.dev/docs/client-api)
-- [Server API](https://duron.dev/docs/server-api)
-- [Adapters](https://duron.dev/docs/adapters)
-- [Retries](https://duron.dev/docs/retries)
-- [Error Handling](https://duron.dev/docs/error-handling)
-- [Examples](https://duron.dev/docs/examples)
+- [Getting Started](https://duron-docs.pages.dev/docs/getting-started)
+- [Upgrading](https://duron-docs.pages.dev/docs/upgrading)
+- [Actions](https://duron-docs.pages.dev/docs/actions)
+- [Jobs and Steps](https://duron-docs.pages.dev/docs/jobs-and-steps)
+- [Client API](https://duron-docs.pages.dev/docs/client-api)
+- [Server API](https://duron-docs.pages.dev/docs/server-api)
+- [Adapters](https://duron-docs.pages.dev/docs/adapters)
+- [Telemetry](https://duron-docs.pages.dev/docs/telemetry)
+- [Multi-Worker Setup](https://duron-docs.pages.dev/docs/multi-worker)
+- [How it works](https://duron-docs.pages.dev/docs/how-it-works)
+- [Retries](https://duron-docs.pages.dev/docs/retries)
+- [Error Handling](https://duron-docs.pages.dev/docs/error-handling)
+- [Examples](https://duron-docs.pages.dev/docs/examples)
 
 ## Development
 
@@ -129,8 +136,8 @@ console.log('Job completed:', job?.output)
 # Install dependencies
 bun install
 
-# Run tests
-bun test
+# Run tests (PGlite; set POSTGRES_TEST=true for PostgreSQL)
+bun run test
 
 # Build
 bun run build

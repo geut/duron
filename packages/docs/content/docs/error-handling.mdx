@@ -330,7 +330,7 @@ await ctx.step('parent', async ({ step }) => {
 
 ### StepAlreadyExecutedError
 
-Thrown when attempting to execute a step that has already been executed (same step name within the same job).
+Thrown when a job runs a step whose name was already used by another step under the same parent step (or at the top level). Use distinct names, or a [dynamic step name](/docs/jobs-and-steps#dynamic-step-names) for a step definition that runs more than once.
 
 ```ts
 // This error is thrown automatically when you try to run the same step twice
@@ -378,10 +378,10 @@ await ctx.step(
 
 ### ActionCancelError
 
-Thrown when an action is cancelled (e.g., via `client.cancelJob()`). This is a non-retriable error.
+The reason of the step `signal` when a running job is aborted: by `client.cancelJob()`, or by a graceful `client.stop()`. This is a non-retriable error. After `cancelJob()` the job ends `cancelled`; after a stop, a job whose handler rejects returns to the queue instead (see [Releasing unfinished jobs](/docs/how-it-works#releasing-unfinished-jobs)).
 
 ```ts
-// When you cancel a job, the action receives this error
+// When you cancel a job, its steps' signal aborts with this error
 await client.cancelJob(jobId)
 ```
 

@@ -24,9 +24,10 @@ const adapter = postgresAdapter({
 
 **Options:**
 
-- `connection` - PostgreSQL connection string or postgres.js options object
-- `schema` - Database schema name (default: `'duron'`)
+- `connection` - PostgreSQL connection string, or a postgres.js options object (for example `{ host, port, database, username, password, max }`). Not a `postgres()` instance: the adapter creates its own clients.
+- `schema` - Database schema name (default: `'duron'`). The built-in migrations create the `duron` schema only: for another schema, manage the tables with your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)).
 - `migrateOnStart` - Whether to run migrations on startup (default: `true`)
+- `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ### PGLite Adapter
 
@@ -45,8 +46,9 @@ const adapter = pgliteAdapter({
 **Options:**
 
 - `connection` - `':memory:'` for in-memory database, or a file path for persistence
-- `schema` - Database schema name (default: `'duron'`)
+- `schema` - Database schema name (default: `'duron'`; see the PostgreSQL adapter for other schemas)
 - `migrateOnStart` - Whether to run migrations on startup (default: `true`)
+- `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ## Using Adapters
 
@@ -95,15 +97,16 @@ The scheduler attempts a pass immediately during startup, then at the configured
 
 ## Database Schema
 
-Duron creates the following tables in your database:
+Duron creates the following tables in its schema (`duron` by default). Jobs and steps live in active tables while they wait or run, and move to archive tables when they finish (completed, failed or cancelled). Queries such as `getJobs` read both.
 
-### `jobs` Table
+### `jobs_active` and `jobs_archive` Tables
 
-Stores job information.
+Store job information. Both tables have the same columns.
 
 - `id` - UUID primary key
 - `action_name` - Name of the action
 - `group_key` - Group key for concurrency control
+- `description` - Job description (nullable)
 - `checksum` - Checksum of the action definition
 - `input` - JSONB input data
 - `output` - JSONB output data (nullable)
@@ -119,14 +122,14 @@ Stores job information.
 - `finished_at` - Timestamp (nullable)
 - `updated_at` - Timestamp
 
-### `job_steps` Table
+### `job_steps_active` and `job_steps_archive` Tables
 
-Stores step information.
+Store step information. The archive table also has `job_finished_at`, the time its job was archived.
 
 - `id` - UUID primary key
-- `job_id` - Foreign key to jobs table
+- `job_id` - The step's job
 - `parent_step_id` - Parent step ID for nested steps (nullable)
-- `parallel` - Whether this step runs in parallel with siblings (column name: `branch`)
+- `parallel` - Whether this step runs in parallel with siblings
 - `name` - Step name
 - `output` - JSONB output data (nullable)
 - `error` - JSONB error data (nullable)
@@ -142,17 +145,21 @@ Stores step information.
 - `finished_at` - Timestamp (nullable)
 - `updated_at` - Timestamp
 
+### `clients` Table
+
+One liveness row per running Client: `client_id` and `last_seen_at`, written by the heartbeat. Recovery uses it to find dead workers (see [Job Recovery](/docs/multi-worker#job-recovery)).
+
 ### `claim_lock` Table
 
 An empty table without columns. Each claim transaction locks it (`LOCK TABLE ... IN EXCLUSIVE MODE`) so that the claims of all workers on the schema run one at a time; it never holds rows. See [Claim Admission and Group Capacity](/docs/multi-worker#claim-admission-and-group-capacity).
 
 ### Migrations
 
-Duron automatically runs migrations on startup if `migrateOnStart` is enabled. Migrations are located in the `migrations/postgres` directory.
+The adapter runs Duron's migrations on startup when its `migrateOnStart` option is `true` (the default). The migrations ship in the package's `migrations/postgres` directory, create the `duron` schema and its tables, and record what was applied in the `duron.migrations` table. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
 
 Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:duron', 0)`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
 
-To generate new migrations:
+Contributors generate new migrations from `packages/duron` with:
 
 ```bash
 bun run generate:postgres
@@ -343,7 +350,8 @@ drizzle-kit migrate
 
 - Make sure the `schema` option in the adapter matches the schema name you pass to `createSchema()`
 - Always set `migrateOnStart: false` when using this approach
-- The `jobsTable` and `jobStepsTable` must be exported from your schema file for Duron to work correctly
+- Export all six tables (`jobsActiveTable`, `jobsArchiveTable`, `jobStepsActiveTable`, `jobStepsArchiveTable`, `clientsTable` and `claimLockTable`) from your schema file, so that Drizzle Kit creates every table the adapter uses
+- This is also the way to use a schema other than `duron`: the built-in migrations always create their tables in the `duron` schema
 
 ## Custom Adapters
 
@@ -353,17 +361,19 @@ You can create custom adapters by extending the `Adapter` class:
 import { Adapter } from 'duron/adapter'
 import type {
   CreateJobOptions,
+  FetchOptions,
   Job,
+  ReleaseJobOptions,
   // ... other types
 } from 'duron/adapter'
 
 export class MyCustomAdapter extends Adapter {
-  async _start() {
+  protected async _start() {
     // Initialize your database connection
   }
 
-  async _stop() {
-    // Close your database connection
+  protected async _stop() {
+    // Database cleanup while SQL is still usable (for example delete the liveness row)
   }
 
   protected async _createJob(options: CreateJobOptions): Promise<string | null> {
@@ -371,20 +381,48 @@ export class MyCustomAdapter extends Adapter {
   }
 
   protected async _fetch(options: FetchOptions): Promise<Job[]> {
-    // Implement job fetching
+    // Claim up to options.batch jobs
   }
 
-  // ... implement other required methods
+  protected async _releaseJob(options: ReleaseJobOptions): Promise<boolean> {
+    // Optional: return an active job of this adapter's id to the queue (see below)
+  }
+
+  // ... implement the other abstract methods
 }
 ```
 
-See the [Adapter API Reference](/docs/adapters) for all required methods.
+### Adapter methods
 
-`Adapter.fetch()` dispatches to your `_fetch` override, and so does `Client.fetch()` when the Client has actions configured. A custom `_fetch` is responsible for its own cross-worker capacity safety; it only receives the built-in `SERIALIZABLE` claim protection when it delegates to the built-in PostgreSQL/PGLite `_fetch` (see [Multi-Worker Setup](/docs/multi-worker#claim-admission-and-group-capacity)).
+The public methods validate their options and results, start the adapter on first use, refuse work after `stop()`, log errors and send notifications. Each calls the protected method of the same name with a leading underscore, which a custom adapter implements.
+
+| Group     | Public method (calls `_<name>`)                                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Lifecycle | `start()`, `stop()`, `heartbeat()`                                                                                                               |
+| Jobs      | `createJob`, `completeJob`, `failJob`, `cancelJob`, `releaseJob`, `retryJob`, `timeTravelJob`, `deleteJob`, `deleteJobs`, `fetch`, `recoverJobs` |
+| Steps     | `createOrRecoverJobStep`, `completeJobStep`, `failJobStep`, `delayJobStep`, `cancelJobStep`                                                      |
+| Queries   | `getJobById`, `getJobSteps`, `getJobs`, `getJobStepById`, `getJobStatus`, `getJobStepStatus`, `getActions`                                       |
+| Archive   | `pruneArchive`, `truncateArchive`, `getArchiveStats`                                                                                             |
+
+All these `_<name>` methods are abstract except `_releaseJob`, and so is `_notify(event, data)`, which sends a notification. Optional protected hooks:
+
+- `_releaseJob(options)` - default releases nothing and returns `false` (see below)
+- `_finishesStepsWithJob` - getter, default `false` (see below)
+- `_heldJobIds(options)` - helper for a custom `_recoverJobs` (see below)
+- `_close()` - releases owned resources (connections) after database cleanup, also when cleanup fails
+- `_canCleanup()` - whether `_stop()` can still run SQL
+
+The adapter also has `setId(id)`, `setLogger(logger)`, the `id` and `logger` getters, and emits `job-available` and `job-status-changed` events. The Client calls `setId` and `setLogger`; do not call them on an adapter that a Client uses.
+
+### Claims, locking and recovery
+
+`Adapter.fetch()` dispatches to your `_fetch` override, and so does `Client.fetch()` when the Client has actions configured. A custom `_fetch` is responsible for its own cross-worker capacity safety; it only receives the built-in claim lock and `SERIALIZABLE` protection when it delegates to the built-in PostgreSQL/PGLite `_fetch` (see [Multi-Worker Setup](/docs/multi-worker#claim-admission-and-group-capacity)).
 
 Likewise, the built-in cancellation storage locking covers only `_cancelJob`, `_completeJob`, `_failJob` and `_createOrRecoverJobStep` as shipped. An override of any of them that does not delegate to the built-in method does not take part in that locking (see [Cancellation and Stored Steps](/docs/multi-worker#cancellation-and-stored-steps)). A custom `_recoverJobs` likewise does not take part in recovery's per-phase locking (see [Recovery and concurrent steps](/docs/multi-worker#recovery-and-concurrent-steps)). For its own recoveries, the Client tells the built-in `_recoverJobs` which jobs it holds locally, through an internal channel tied to the options object (not an option field): the built-in method leaves those jobs alone while it rescues the adapter's other own jobs. A custom `_recoverJobs` keeps its own behavior for the adapter's own jobs; one that calls the built-in method with the same options object keeps the Client's held jobs, and one that passes a new options object gets the default of a direct call. A custom `_recoverJobs` that does not delegate can apply the same exclusion with the protected `_heldJobIds(options)`, passing the options object it received: an array means "include the adapter's own id, except these held jobs" (`[]` for a direct call on an adapter without a Client), and `null` means "skip the adapter's own id". A direct `recoverJobs()` call on an adapter used by a Client skips the adapter's own id; on an adapter without a Client it includes the adapter's own id entirely, including jobs that adapter claimed and still runs.
 
 A subclass of the PostgreSQL or PGLite adapter that opens its own transactions must use the protected `this._transaction(work, config?)`, as every built-in transaction does. It checks the adapter's stop gates before `BEGIN`, at the start of `work` and after `work`, so a transaction whose callback completes after `stop()` drained the adapter rolls back instead of committing. A direct `this.db.transaction()` does not get these checks. Nested `tx.transaction()` savepoints run inside the outer callback and are not checked separately.
+
+### Shutdown: releases and final step statuses
 
 A graceful `Client.stop()` returns the jobs it did not finish to the queue through `releaseJob()`, which calls `_releaseJob({ jobId })`. The built-in adapters set the job back to `created` (start, expiry and owner cleared) when it is still `active`, owned by this adapter's id and not expired, and keep its steps. The default `_releaseJob` of the `Adapter` class releases nothing and returns `false`, and the Client logs a warning for each job it could not release. This changes the behavior of a custom adapter that does not override it: before releases existed, `stop()` cancelled the running jobs (`_cancelJob`), and only claimed jobs that had not started stayed `active`. Now neither kind is cancelled: both stay `active` with this adapter's id until recovery requeues them (another worker's recovery once this adapter's liveness row is deleted or stale, or a startup recovery with the same id). Override `_releaseJob` to return them to the queue at once.
 
@@ -415,34 +453,29 @@ const adapter = postgresAdapter({
 
 ### Connection Pooling
 
-For PostgreSQL, use connection pooling:
+The PostgreSQL adapter creates a postgres.js connection pool from its `connection` option. Pass postgres.js options to size it:
 
 ```ts
-import postgres from 'postgres'
-
-const sql = postgres(process.env.DATABASE_URL!, {
-  max: 10, // Connection pool size
-})
-
 const adapter = postgresAdapter({
-  connection: sql,
+  connection: {
+    host: 'localhost',
+    port: 5432,
+    database: 'app',
+    username: 'app',
+    password: process.env.PGPASSWORD,
+    max: 10, // Connection pool size
+  },
 })
 ```
 
-### Schema Isolation
+The adapter also opens one connection for notifications and, with `pruneArchive`, one for the prune lock.
 
-Use different schemas for different environments:
+### Environment Isolation
+
+Use a separate database for each environment (development, staging, production). A schema other than `duron` needs your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)): the built-in migrations always create the `duron` schema.
 
 ```ts
-// Development
 const adapter = postgresAdapter({
-  connection: process.env.DATABASE_URL!,
-  schema: 'duron_dev',
-})
-
-// Production
-const adapter = postgresAdapter({
-  connection: process.env.DATABASE_URL!,
-  schema: 'duron_prod',
+  connection: process.env.DATABASE_URL!, // a different database per environment
 })
 ```

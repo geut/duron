@@ -94,6 +94,11 @@ const jobId = await client.runAction('sendEmail', {
     description="Learn how to get started with Duron"
     href="/docs/getting-started"
   />
+  <Card
+    title="Upgrading"
+    description="Breaking and behaviour changes, and what to change"
+    href="/docs/upgrading"
+  />
   <Card title="Actions" description="Learn how to define and use actions" href="/docs/actions" />
   <Card
     title="Jobs and Steps"
@@ -110,7 +115,17 @@ const jobId = await client.runAction('sendEmail', {
     description="Create HTTP API endpoints for Duron"
     href="/docs/server-api"
   />
+  <Card
+    title="Dashboard"
+    description="Monitor and manage jobs in the browser"
+    href="/docs/dashboard"
+  />
   <Card title="Adapters" description="Learn about database adapters" href="/docs/adapters" />
+  <Card
+    title="Telemetry"
+    description="Trace jobs and steps with OpenTelemetry"
+    href="/docs/telemetry"
+  />
   <Card
     title="Retries"
     description="Configure retries for actions and steps"
@@ -120,6 +135,16 @@ const jobId = await client.runAction('sendEmail', {
     title="Error Handling"
     description="Learn how to handle errors in Duron"
     href="/docs/error-handling"
+  />
+  <Card
+    title="Multi-Worker Setup"
+    description="Run several worker processes on one database"
+    href="/docs/multi-worker"
+  />
+  <Card
+    title="How it works"
+    description="Guarantees behind discovery, recovery and shutdown"
+    href="/docs/how-it-works"
   />
   <Card title="Examples" description="Real-world examples and use cases" href="/docs/examples" />
 </Cards>

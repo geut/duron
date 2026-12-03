@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { join } from 'node:path'
 
 import {
   type SQL,
@@ -65,7 +66,6 @@ import {
 } from '../adapter.js'
 
 import { JOB_COLUMNS, STEP_COLUMNS, columnNames, copiedColumns } from './columns.js'
-import { withSchemaMigrations } from './migrations.js'
 import { pruneLockKeyText } from './prune-key.js'
 import {
   type PruneLockReplacement,
@@ -174,11 +174,41 @@ function sqlStateError(error: unknown, code: string): Error | undefined {
 
 export type { PruneLockReplacement, PruneSchedulerConfig }
 
+/**
+ * The schema that the built-in migrations create, and that records the applied migrations
+ * (`duron.migrations`).
+ */
+const MIGRATIONS_SCHEMA = 'duron'
+
+/** The migrations folder bundled with the package (`migrations/postgres`). */
+const BUNDLED_MIGRATIONS_FOLDER = join(
+  import.meta.dirname,
+  '..',
+  '..',
+  '..',
+  'migrations',
+  'postgres',
+)
+
+/** The start error for an adapter `schema` other than duron with the built-in migrations. */
+function customSchemaMigrationsMessage(schema: string): string {
+  return (
+    `Duron: the adapter schema is "${schema}", but Duron's built-in migrations only create the ` +
+    `default "duron" schema. Include Duron's tables in your own Drizzle schema with ` +
+    `createSchema('${schema}'), generate the migrations with drizzle-kit, and set ` +
+    'migrateOnStart: false. See ' +
+    'https://duron-docs.pages.dev/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema'
+  )
+}
+
 export interface AdapterOptions<Connection> {
   connection: Connection
   /**
-   * The PostgreSQL schema of Duron's tables. The built-in migrations create the tables in this
-   * schema, and record the applied migrations in `<schema>.migrations`.
+   * The PostgreSQL schema of Duron's tables. The built-in migrations create only the `duron`
+   * schema: for another schema, include Duron's tables in your own Drizzle schema with
+   * `createSchema(schema)`, generate their migrations with drizzle-kit, and set
+   * `migrateOnStart: false` (or pass `migrationsFolder`). With the built-in migrations and
+   * another schema, `start()` fails before it changes the database.
    *
    * @default 'duron'
    */
@@ -191,9 +221,11 @@ export interface AdapterOptions<Connection> {
    */
   migrateOnStart?: boolean
   /**
-   * A folder of Drizzle migrations to apply at start instead of the bundled ones. Its SQL is
-   * applied unchanged (it is not adapted to `schema`), and the applied migrations are recorded
-   * in `<schema>.migrations`. The folder must create every table the adapter uses.
+   * A folder of Drizzle migrations to apply at start instead of the bundled ones, for example
+   * migrations generated from `createSchema(schema)`. Its SQL is applied unchanged, and the
+   * applied migrations are recorded in `duron.migrations`: with another `schema`, this creates
+   * a `duron` schema that holds only the `migrations` table. The folder must create every table
+   * the adapter uses, in `schema`.
    *
    * @default the package's `migrations/postgres` folder
    */
@@ -355,7 +387,8 @@ export abstract class PostgresBaseAdapter<
   /**
    * Run Duron's migrations (`migrate` gets a transaction to run them on) inside one
    * transaction that first takes a transaction-level advisory lock keyed by the migrations
-   * schema (`hashtextextended('duron:migrate:<schema>', 0)`). Concurrent cold starts then
+   * schema `migrationsSchema` (`hashtextextended('duron:migrate:' || migrationsSchema, 0)`; the
+   * adapters always pass `duron`, so the key is `'duron:migrate:duron'`). Concurrent cold starts then
    * migrate one at a time: each later one waits, then sees the migrations the first one
    * applied (READ COMMITTED: every statement after the lock sees them) and applies nothing.
    * The transaction sets READ COMMITTED explicitly: with a default isolation of REPEATABLE READ
@@ -380,11 +413,13 @@ export abstract class PostgresBaseAdapter<
   }
 
   /**
-   * Apply the pending built-in migrations (or those of the `migrationsFolder` option) to this
-   * adapter's schema, unless the adapter's or the Client's `migrateOnStart` option is `false`.
-   * `migrate` is the driver's Drizzle migrator. The built-in migrations create the tables in
-   * `schema`; the migrations record themselves in `<schema>.migrations`, under the advisory
-   * lock of `schema` (see _migrateLocked).
+   * Apply the pending built-in migrations (or those of the `migrationsFolder` option), unless
+   * the adapter's or the Client's `migrateOnStart` option is `false`. `migrate` is the driver's
+   * Drizzle migrator. The migrations record themselves in `duron.migrations`, under the
+   * advisory lock of `duron` (see _migrateLocked).
+   *
+   * The built-in migrations create only the `duron` schema. With another `schema` and no
+   * `migrationsFolder`, this throws before any SQL runs, so the database is left unchanged.
    */
   protected async _migrateOnStart(
     migrate: (
@@ -393,18 +428,17 @@ export abstract class PostgresBaseAdapter<
     ) => Promise<unknown>,
   ): Promise<void> {
     if (!this.migrateOnStart || !this.clientMigrateOnStart) return
-    const custom = this.migrationsFolder
-    const withFolder = <T>(run: (migrationsFolder: string) => Promise<T>) =>
-      custom === undefined ? withSchemaMigrations(this.schema, run) : run(custom)
-    await withFolder((migrationsFolder) =>
-      // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
-      this._migrateLocked(this.schema, (tx) =>
-        migrate(tx, {
-          migrationsFolder,
-          migrationsTable: 'migrations',
-          migrationsSchema: this.schema,
-        }),
-      ),
+    if (this.migrationsFolder === undefined && this.schema !== MIGRATIONS_SCHEMA) {
+      throw new Error(customSchemaMigrationsMessage(this.schema))
+    }
+    const migrationsFolder = this.migrationsFolder ?? BUNDLED_MIGRATIONS_FOLDER
+    // One migrator at a time (see _migrateLocked); the transaction runs the migrations.
+    await this._migrateLocked(MIGRATIONS_SCHEMA, (tx) =>
+      migrate(tx, {
+        migrationsFolder,
+        migrationsTable: 'migrations',
+        migrationsSchema: MIGRATIONS_SCHEMA,
+      }),
     )
   }
 

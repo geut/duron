@@ -25,9 +25,9 @@ const adapter = postgresAdapter({
 **Options:**
 
 - `connection` - PostgreSQL connection string, or a postgres.js options object (for example `{ host, port, database, username, password, max }`). Not a `postgres()` instance: the adapter creates its own clients.
-- `schema` - Database schema name (default: `'duron'`). The built-in migrations create the tables in this schema (see [Migrations](#migrations)).
+- `schema` - Database schema name (default: `'duron'`). The built-in migrations create the `duron` schema only: for another schema, include Duron's tables in your own Drizzle schema and set `migrateOnStart: false` (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)). With another schema and the built-in migrations, `start()` fails before it changes the database.
 - `migrateOnStart` - Whether to run migrations on startup (default: `true`). The [Client option](/docs/client-api#migrateonstart) of the same name also applies: migrations run only when neither is `false`.
-- `migrationsFolder` - A folder of Drizzle migrations to apply on startup instead of the built-in ones. Its SQL runs unchanged (it is not adapted to `schema`) and must create every table the adapter uses. The applied migrations are recorded in `<schema>.migrations`.
+- `migrationsFolder` - A folder of Drizzle migrations to apply on startup instead of the built-in ones, for example migrations generated from `createSchema()` for your `schema`. Its SQL runs unchanged and must create every table the adapter uses. The applied migrations are recorded in `duron.migrations`, whatever the `schema`: with another `schema`, this creates a `duron` schema that holds only the `migrations` table.
 - `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
 
 ### PGLite Adapter
@@ -47,7 +47,7 @@ const adapter = pgliteAdapter({
 **Options:**
 
 - `connection` - `':memory:'` for in-memory database, or a file path for persistence
-- `schema` - Database schema name (default: `'duron'`)
+- `schema` - Database schema name (default: `'duron'`; see the PostgreSQL adapter for other schemas)
 - `migrateOnStart` - Whether to run migrations on startup (default: `true`; see the PostgreSQL adapter)
 - `migrationsFolder` - Migrations to apply instead of the built-in ones (see the PostgreSQL adapter)
 - `pruneArchive` - Optional scheduled pruning of archived jobs (see [Archive retention](#archive-retention))
@@ -158,9 +158,9 @@ An empty table without columns. Each claim transaction locks it (`LOCK TABLE ...
 
 ### Migrations
 
-The adapter runs Duron's migrations on startup unless its `migrateOnStart` option or the Client's `migrateOnStart` option is `false` (both default to `true`). The migrations ship in the package's `migrations/postgres` directory. They create the adapter's `schema` (default `duron`) and its tables, and record what was applied in the `<schema>.migrations` table. Each schema has its own tables and migrations, so several Duron schemas can share one database. For a schema other than `duron`, the adapter writes a copy of the migrations with the schema name to a temporary directory (`os.tmpdir()`) at each start and removes it after; it needs a writable temporary directory, or set `migrateOnStart: false` and run the migrations yourself. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
+The adapter runs Duron's migrations on startup unless its `migrateOnStart` option or the Client's `migrateOnStart` option is `false` (both default to `true`). The migrations ship in the package's `migrations/postgres` directory. They create the `duron` schema and its tables, and record what was applied in the `duron.migrations` table. They are only for the default `duron` schema: for another `schema`, manage the tables with your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)). If migrations would run at start with the built-in migrations and another `schema`, `start()` fails before it changes the database. New versions can add migrations; [Upgrading](/docs/upgrading#database-migrations) lists the ones that need attention.
 
-Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:<schema>', 0)`, for example `'duron:migrate:duron'`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
+Instances that start at the same time migrate one at a time: each runs its migrations in one transaction that first takes a transaction-level advisory lock for the migrations schema (key `hashtextextended('duron:migrate:duron', 0)`). A later instance waits for the first one to commit, then finds the migrations applied and applies nothing, instead of failing on the concurrent creation of the same schema or tables. The lock is released when that transaction ends. The transaction is `READ COMMITTED` whatever `default_transaction_isolation` is, so the later instance sees the migrations that the first one committed while it waited. On PGLite the same transaction and lock run on its single session.
 
 Contributors generate new migrations from `packages/duron` with:
 
@@ -257,27 +257,30 @@ If you manage Duron's tables with your own Drizzle migrations, export `claimLock
 
 ## Integrating Duron Schema into Your Own Drizzle Schema
 
-If you're already using Drizzle ORM in your project and want to manage all migrations together, you can include Duron's schema in your own Drizzle schema instead of using Duron's automatic migrations.
+If you're already using Drizzle ORM in your project and want to manage all migrations together, you can include Duron's schema in your own Drizzle schema instead of using Duron's automatic migrations. This is also the way to use a schema other than `duron`: the built-in migrations create only the `duron` schema.
 
 ### Step 1: Import and Include Duron's Schema
 
 In your Drizzle schema file (e.g., `schema.ts`), import `createSchema` from Duron and include the tables:
 
 ```ts
+import { pgTable } from 'drizzle-orm/pg-core'
 import createSchema from 'duron/adapters/postgres/schema'
 
 // Create Duron's schema with your desired schema name
 const {
+  schema: jobsSchema,
   jobsActiveTable,
   jobsArchiveTable,
   jobStepsActiveTable,
   jobStepsArchiveTable,
   clientsTable,
   claimLockTable,
-} = createSchema('public')
+} = createSchema('jobs')
 
-// Export all of them so Drizzle Kit creates every table the adapter uses
+// Export all of them so Drizzle Kit creates the schema and every table the adapter uses
 export {
+  jobsSchema,
   jobsActiveTable,
   jobsArchiveTable,
   jobStepsActiveTable,
@@ -292,7 +295,7 @@ export const users = pgTable('users', {
 })
 ```
 
-**Note:** The schema name you pass to `createSchema()` (e.g., `'public'`) must match the `schema` option you provide to the adapter.
+**Note:** The schema name you pass to `createSchema()` (e.g., `'jobs'`) must match the `schema` option you provide to the adapter. `createSchema()` uses a Drizzle `pgSchema()`, so the name cannot be `'public'`.
 
 ### Step 2: Configure the Adapter
 
@@ -305,7 +308,7 @@ import { postgresAdapter } from 'duron/adapters/postgres'
 const client = duron({
   database: postgresAdapter({
     connection: process.env.DATABASE_URL!,
-    schema: 'public', // Match the schema name used in createSchema
+    schema: 'jobs', // Match the schema name used in createSchema
     migrateOnStart: false, // Disable automatic migrations
   }),
   actions: {
@@ -313,6 +316,8 @@ const client = duron({
   },
 })
 ```
+
+With a schema other than `duron` and `migrateOnStart` left on, `start()` fails before it changes the database, with an error that points to this section.
 
 ### Step 3: Generate and Run Migrations
 
@@ -343,6 +348,8 @@ drizzle-kit generate
 drizzle-kit migrate
 ```
 
+When you upgrade Duron, generate a migration again: new versions can change Duron's tables (see [Upgrading](/docs/upgrading#own-drizzle-migrations)).
+
 ### Benefits
 
 - **Unified migrations**: All your database migrations (including Duron's) are managed in one place
@@ -353,7 +360,7 @@ drizzle-kit migrate
 
 - Make sure the `schema` option in the adapter matches the schema name you pass to `createSchema()`
 - Always set `migrateOnStart: false` when using this approach
-- Export all six tables (`jobsActiveTable`, `jobsArchiveTable`, `jobStepsActiveTable`, `jobStepsArchiveTable`, `clientsTable` and `claimLockTable`) from your schema file, so that Drizzle Kit creates every table the adapter uses
+- Export the `schema` object and all six tables (`jobsActiveTable`, `jobsArchiveTable`, `jobStepsActiveTable`, `jobStepsArchiveTable`, `clientsTable` and `claimLockTable`) from your schema file, so that Drizzle Kit creates the schema and every table the adapter uses
 
 ## Custom Adapters
 
@@ -476,11 +483,10 @@ The adapter also opens one connection for notifications and, with `pruneArchive`
 
 ### Environment Isolation
 
-Use a separate database for each environment (development, staging, production), or a separate schema in one database. The built-in migrations create the tables in the adapter's `schema`.
+Use a separate database for each environment (development, staging, production). A schema other than `duron` needs your own migrations (see [Integrating Duron Schema](#integrating-duron-schema-into-your-own-drizzle-schema)): the built-in migrations create only the `duron` schema.
 
 ```ts
 const adapter = postgresAdapter({
-  connection: process.env.DATABASE_URL!,
-  schema: process.env.NODE_ENV === 'production' ? 'duron' : 'duron_dev',
+  connection: process.env.DATABASE_URL!, // a different database per environment
 })
 ```

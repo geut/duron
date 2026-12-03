@@ -253,15 +253,15 @@ The adapter applies Duron's new migrations on startup unless `migrateOnStart` is
 
 **What to do.** If you set `migrateOnStart: false` on the Client but relied on the adapter to migrate, remove it from the Client. See [`migrateOnStart`](/docs/client-api#migrateonstart).
 
-### Built-in migrations for a custom `schema`
+### A custom `schema` needs your own migrations
 
-**What changed.** With an adapter `schema` other than `duron`, the built-in migrations now create the tables in that schema and record themselves in `<schema>.migrations`, under an advisory lock per schema. Before, they always created the `duron` schema, and startup failed. Databases that use the `duron` schema keep their migrations: nothing is applied again.
+**What changed.** The built-in migrations are only for the default `duron` schema. With an adapter `schema` other than `duron`, `start()` now fails fast, before it changes the database, when the built-in migrations would run at start (`migrateOnStart` is not `false` and there is no `migrationsFolder`). The error names the schema and points to [Integrating Duron Schema](/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema). Before, the built-in migrations created a separate `duron` schema that the adapter did not use.
 
-**What to do.** If you created a custom schema's tables with your own migrations, set `migrateOnStart: false` on the adapter (or the Client). Before, the built-in migrations went to a separate `duron` schema and startup worked; now they run against your tables, and startup fails with an error such as `relation "clients" already exists`. Otherwise nothing. See [Migrations](/docs/adapters#migrations).
+**What to do.** If you use another schema, include Duron's tables in your own Drizzle schema with `createSchema('<name>')`, generate their migrations with drizzle-kit, and set `migrateOnStart: false` (on the adapter or the Client). If an old version created an unused `duron` schema next to yours, you can drop it. Nothing changes for the `duron` schema.
 
 ### The adapter option `migrationsFolder` applies
 
-**What changed.** The adapters accepted a `migrationsFolder` option but ignored it. It now replaces the built-in migrations: the adapter applies that folder's migrations at start and records them in `<schema>.migrations`.
+**What changed.** The adapters accepted a `migrationsFolder` option but ignored it. It now replaces the built-in migrations: the adapter applies that folder's migrations at start and records them in `duron.migrations`, like the built-in ones.
 
 **What to do.** If you pass `migrationsFolder`, check that it points to migrations that create every Duron table, or remove it to use the built-in migrations. See [PostgreSQL Adapter](/docs/adapters#postgresql-adapter).
 
@@ -369,3 +369,4 @@ These are fixes, not breaking changes, but stored data or results can differ fro
 7. Custom adapters: implement `_releaseJob`, and review `_finishesStepsWithJob`, `_heldJobIds` and `_transaction`.
 8. Check the actions that set `concurrency`: it now caps their running jobs across all workers.
 9. If you set `migrateOnStart: false` on the Client, check that you run the migrations yourself. API clients must send the access token, not the refresh token.
+10. With an adapter `schema` other than `duron`, manage Duron's tables with your own migrations and set `migrateOnStart: false`.

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'bun:test'
-import { cp, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api-postgres'
 import { sql } from 'drizzle-orm'
 import { drizzle as drizzlePglite } from 'drizzle-orm/pglite'
 import { migrate as migratePglite } from 'drizzle-orm/pglite/migrator'
@@ -14,13 +15,15 @@ import { defineAction } from '../src/action.js'
 import type { Adapter } from '../src/adapters/adapter.js'
 import { PGLiteAdapter } from '../src/adapters/postgres/pglite.js'
 import { PostgresAdapter } from '../src/adapters/postgres/postgres.js'
+import createSchema from '../src/adapters/postgres/schema.js'
 import { Client } from '../src/client.js'
 import { JOB_STATUS_COMPLETED } from '../src/constants.js'
 
 import { getPostgresConnection } from './docker.js'
 
-// Migrations at start: the Client and the adapter `migrateOnStart` options, and the built-in
-// migrations applied to the adapter's schema.
+// Migrations at start: the Client and the adapter `migrateOnStart` options, the
+// `migrationsFolder` option, and an adapter schema other than duron (the built-in migrations
+// create only the duron schema).
 
 const MIGRATIONS = join(import.meta.dirname, '..', 'migrations', 'postgres')
 const MIGRATION_NAMES = (await readdir(MIGRATIONS))
@@ -55,13 +58,45 @@ async function appliedMigrations(adapter: Adapter, schema: string): Promise<stri
   return rows.map((row) => row['name'] as string)
 }
 
-async function schemaExists(adapter: Adapter, schema: string): Promise<boolean> {
-  const [row] = await query(
-    adapter,
-    sql`SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = ${schema}) AS present`,
+/** The start error for a schema other than duron with the built-in migrations. */
+function customSchemaMessage(schema: string): string {
+  return (
+    `Duron: the adapter schema is "${schema}", but Duron's built-in migrations only create the ` +
+    `default "duron" schema. Include Duron's tables in your own Drizzle schema with ` +
+    `createSchema('${schema}'), generate the migrations with drizzle-kit, and set ` +
+    'migrateOnStart: false. See ' +
+    'https://duron-docs.pages.dev/docs/adapters#integrating-duron-schema-into-your-own-drizzle-schema'
   )
-  return row!['present'] as boolean
 }
+
+/** The SQL statements that drizzle-kit generates for `createSchema(schema)` on an empty database. */
+async function createSchemaSql(schema: string): Promise<string[]> {
+  return generateMigration(
+    await generateDrizzleJson({}),
+    await generateDrizzleJson({ ...createSchema(schema) }),
+  )
+}
+
+/** A migrations folder with one migration generated from `createSchema(schema)`. */
+async function generatedMigrations(
+  schema: string,
+): Promise<{ folder: string; name: string; remove: () => Promise<void> }> {
+  const root = await mkdtemp(join(tmpdir(), 'duron-app-migrations-'))
+  const name = '20270101000000_duron_app'
+  await mkdir(join(root, name))
+  await writeFile(
+    join(root, name, 'migration.sql'),
+    (await createSchemaSql(schema)).join('\n--> statement-breakpoint\n'),
+  )
+  return { folder: root, name, remove: () => rm(root, { recursive: true, force: true }) }
+}
+
+/** The schemas of a database, without the system schemas and `public`. */
+const SCHEMAS_QUERY = sql`
+  SELECT nspname AS name FROM pg_namespace
+  WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('information_schema', 'public')
+  ORDER BY nspname
+`
 
 /** A copy of the migrations folder with only the first migration. */
 async function firstMigrationOnly(): Promise<{ folder: string; remove: () => Promise<void> }> {
@@ -118,6 +153,10 @@ interface Engine {
   /** An empty database (no Duron schema). */
   empty: () => Promise<{
     open: (options: OpenOptions) => Adapter
+    /** Run SQL statements in order, outside an adapter (no adapter may be open). */
+    apply: (statements: string[]) => Promise<void>
+    /** The database's schemas (see SCHEMAS_QUERY; no adapter may be open). */
+    schemas: () => Promise<string[]>
     remove: () => Promise<void>
   }>
 }
@@ -138,8 +177,25 @@ const pgliteEngine: Engine = {
   },
   empty: async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'duron-pglite-'))
+    // One PGlite engine per data directory at a time: each call opens and closes its own.
+    const withDb = async <T>(run: (db: ReturnType<typeof drizzlePglite>) => Promise<T>) => {
+      const db = drizzlePglite({ connection: dataDir })
+      try {
+        return await run(db)
+      } finally {
+        await db.$client.close()
+      }
+    }
     return {
       open: (options) => new PGLiteAdapter({ connection: dataDir, ...options }),
+      apply: (statements) =>
+        withDb(async (db) => {
+          for (const statement of statements) await db.execute(sql.raw(statement))
+        }),
+      schemas: () =>
+        withDb(async (db) =>
+          rowsOf(await db.execute(SCHEMAS_QUERY)).map((row) => row['name'] as string),
+        ),
       remove: () => rm(dataDir, { recursive: true, force: true }),
     }
   },
@@ -164,32 +220,30 @@ const postgresEngine: Engine = {
   },
   empty: async () => {
     const { CONNECTION_URL, deleteDb } = await getPostgresConnection()
+    const withDb = async <T>(run: (db: ReturnType<typeof drizzlePostgres>) => Promise<T>) => {
+      const db = drizzlePostgres({
+        connection: { url: CONNECTION_URL, max: 1, onnotice: () => {} },
+      })
+      try {
+        return await run(db)
+      } finally {
+        await db.$client.end()
+      }
+    }
     return {
       open: (options) => new PostgresAdapter({ connection: CONNECTION_URL, ...options }),
+      apply: (statements) =>
+        withDb(async (db) => {
+          for (const statement of statements) await db.execute(sql.raw(statement))
+        }),
+      schemas: () =>
+        withDb(async (db) =>
+          rowsOf(await db.execute(SCHEMAS_QUERY)).map((row) => row['name'] as string),
+        ),
       remove: deleteDb,
     }
   },
 }
-
-// For another schema, the bundled SQL is applied with every "duron" identifier replaced
-// (see src/adapters/postgres/migrations.ts). That is only correct while "duron" appears only
-// as the schema of a qualified name or as the CREATE SCHEMA target, not in a literal or comment.
-describe('Bundled migration SQL', () => {
-  it('uses the quoted "duron" token only as a schema', async () => {
-    for (const name of MIGRATION_NAMES) {
-      const migration = await readFile(join(MIGRATIONS, name, 'migration.sql'), 'utf8')
-      const tokens = migration.match(/"duron"/g) ?? []
-      const schemaPositions =
-        migration.match(/"duron"\.(?="[^"]+")|CREATE SCHEMA IF NOT EXISTS "duron";/g) ?? []
-      expect({ name, tokens: schemaPositions.length }).toEqual({ name, tokens: tokens.length })
-      // The unquoted word appears nowhere else (a comment, a literal or an unquoted name).
-      expect({ name, words: migration.match(/duron/g)?.length ?? 0 }).toEqual({
-        name,
-        words: tokens.length,
-      })
-    }
-  })
-})
 
 function runMigrationTests(engine: Engine) {
   describe(`migrateOnStart with ${engine.name}`, () => {
@@ -245,66 +299,83 @@ function runMigrationTests(engine: Engine) {
   })
 
   describe(`Adapter schema other than duron with ${engine.name}`, () => {
-    it('migrates the schema, runs a job and stops', async () => {
+    it('fails at start with the built-in migrations, before it changes the database', async () => {
       const database = await engine.empty()
-      const adapter = database.open({ schema: 'duron_dev' })
-      const client = clientFor(adapter)
       try {
-        expect(await client.start()).toBe(true)
-        const result = await client.runActionAndWait('echo', { value: 'dev' })
-        expect(result.status).toBe(JOB_STATUS_COMPLETED)
-        expect(result.output).toEqual({ value: 'dev' })
-        expect(await appliedMigrations(adapter, 'duron_dev')).toEqual(MIGRATION_NAMES)
-        expect(await schemaExists(adapter, 'duron')).toBe(false)
-        const [jobs] = await query(
-          adapter,
-          sql`SELECT count(*)::int AS count FROM duron_dev.jobs_archive`,
-        )
-        expect(jobs!['count']).toBe(1)
-        expect(await client.stop()).toBe(true)
+        const client = clientFor(database.open({ schema: 'duron_app' }))
+        try {
+          const error = await client.start().then(
+            () => null,
+            (reason: unknown) => reason,
+          )
+          expect(error).toBeInstanceOf(Error)
+          expect((error as Error).message).toBe(customSchemaMessage('duron_app'))
+        } finally {
+          await client.stop().catch(() => undefined)
+        }
+        expect(await database.schemas()).toEqual([])
       } finally {
-        await client.stop().catch(() => undefined)
         await database.remove()
       }
     })
 
-    it('keeps two schemas in one database independent', async () => {
-      const database = await engine.empty()
-      try {
-        // One schema after the other: a PGlite data directory has one engine at a time.
-        for (const [schema, value] of [
-          ['duron_a', 'a'],
-          ['Duron "b"', 'b'],
-        ] as const) {
-          const adapter = database.open({ schema })
-          const client = clientFor(adapter)
+    for (const off of ['adapter', 'Client'] as const) {
+      it(`runs a job on tables created from createSchema() with migrateOnStart: false on the ${off}`, async () => {
+        const database = await engine.empty()
+        try {
+          await database.apply(await createSchemaSql('duron_app'))
+          const adapter = database.open(
+            off === 'adapter'
+              ? { schema: 'duron_app', migrateOnStart: false }
+              : { schema: 'duron_app' },
+          )
+          const client = clientFor(adapter, off === 'Client' ? { migrateOnStart: false } : {})
           try {
-            const result = await client.runActionAndWait('echo', { value })
-            expect(result.output).toEqual({ value })
-            const { jobs } = await client.getJobs()
-            expect(jobs.map((job) => job.input)).toEqual([{ value }])
-            expect(await appliedMigrations(adapter, schema)).toEqual(MIGRATION_NAMES)
+            expect(await client.start()).toBe(true)
+            const result = await client.runActionAndWait('echo', { value: 'app' })
+            expect(result.status).toBe(JOB_STATUS_COMPLETED)
+            expect(result.output).toEqual({ value: 'app' })
+            const [jobs] = await query(
+              adapter,
+              sql`SELECT count(*)::int AS count FROM duron_app.jobs_archive`,
+            )
+            expect(jobs!['count']).toBe(1)
           } finally {
             await client.stop()
           }
+          expect(await database.schemas()).toEqual(['duron_app'])
+        } finally {
+          await database.remove()
         }
-        // The first schema keeps its own job and migrations.
-        const adapter = database.open({ schema: 'duron_a' })
+      })
+    }
+
+    it('applies a migrationsFolder generated from createSchema() and runs a job', async () => {
+      // A drizzle-kit migration creates its schema without IF NOT EXISTS: it applies only when
+      // the migrations table is in another schema.
+      const generated = await generatedMigrations('duron_app')
+      const database = await engine.empty()
+      try {
+        const adapter = database.open({ schema: 'duron_app', migrationsFolder: generated.folder })
         const client = clientFor(adapter)
         try {
-          await client.start()
-          const { jobs } = await client.getJobs()
-          expect(jobs.map((job) => job.input)).toEqual([{ value: 'a' }])
-          expect(await appliedMigrations(adapter, 'duron_a')).toEqual(MIGRATION_NAMES)
-          expect(await schemaExists(adapter, 'duron')).toBe(false)
+          expect(await client.start()).toBe(true)
+          const result = await client.runActionAndWait('echo', { value: 'app' })
+          expect(result.output).toEqual({ value: 'app' })
+          // The applied migrations are recorded in duron.migrations, whatever the schema.
+          expect(await appliedMigrations(adapter, 'duron')).toEqual([generated.name])
         } finally {
           await client.stop()
         }
+        expect(await database.schemas()).toEqual(['duron', 'duron_app'])
       } finally {
         await database.remove()
+        await generated.remove()
       }
     })
+  })
 
+  describe(`Default schema with ${engine.name}`, () => {
     it('does not apply the migrations again on a migrated duron schema', async () => {
       const database = await engine.empty()
       try {
@@ -322,6 +393,7 @@ function runMigrationTests(engine: Engine) {
             await client.stop()
           }
         }
+        expect(await database.schemas()).toEqual(['duron'])
       } finally {
         await database.remove()
       }
